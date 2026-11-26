@@ -1,0 +1,21 @@
+# 5D Volumetric (T, Z, C, Y, X) Post-Spectral Z-Stack Wave Projection
+# Preserves out-of-phase 3D oscillations across Z planes instead of collapsing raw Z MIP
+# Run with: cellstream run examples/workflows/zstack_3d_waves.toml
+
+[defaults]
+images = "./images_5d"
+output = "./results_zstack_3d"
+d_channel = 0
+e_channel = 1
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+register = false
+segment_isofreq = true
+z_thresh = 5.0
+z_policy = "spectral_3d"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "vocoder"

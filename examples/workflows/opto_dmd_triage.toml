@@ -1,0 +1,24 @@
+# OptoMinDE DMD Stimulation Triage Workflow
+# Can also be shortened to just `preset = "opto_dmd_triage"` + [defaults] paths!
+# Run with: cellstream run examples/workflows/opto_dmd_triage.toml
+
+[defaults]
+images = "./images"
+# masks = "./masks"          # Optional: auto-segments morphology + oscillatory SD
+output = "./results_opto_triage"
+carrier_channel = 0
+cargo_channel = 1
+min_freq_mhz = 5.0
+max_freq_mhz = 80.0
+register = true
+drift_threshold_px = 2.5
+temporal_block_s = 60.0
+target_stream_dt_s = 1.5
+guard_dilation_px = 8
+z_policy = "max"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "opto_triage"

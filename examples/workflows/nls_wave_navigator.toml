@@ -1,0 +1,24 @@
+# NLS / Nuclear-Cytoplasmic Streaming Wave Navigator & Isochron Workflow
+# Run with: cellstream run examples/workflows/nls_wave_navigator.toml
+
+[defaults]
+images = "./images"
+# masks = "./masks"                 # Optional: auto-segmented if omitted
+# whole_cell_masks = "./wc_masks"   # Optional: nuclear/cyto annulus or area-split if omitted
+output = "./results_navigator"
+carrier_channel = 0
+secondary_channel = 1
+window_s = 720.0
+step_s = 360.0
+min_freq_mhz = 5.0
+max_freq_mhz = 60.0
+demodulate_envelope = true
+window_mode = "hann2"
+prefetch = true
+z_policy = "max"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "navigator"

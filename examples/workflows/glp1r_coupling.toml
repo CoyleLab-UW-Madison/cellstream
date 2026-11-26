@@ -1,0 +1,24 @@
+# GLP1R / PKA / ERK Carrier-Coupled Split-CWT Responder Workflow
+# Run with: cellstream run examples/workflows/glp1r_coupling.toml
+
+[defaults]
+images = "./images"
+# masks = "./masks"          # Optional: omit to auto-segment oscillatory cells
+output = "./results_glp1r"
+carrier_channel = 0
+signal_channels = [1, 2]
+min_freq_mhz = 8.0
+max_freq_mhz = 60.0
+register = true
+auto_detect_perturbation = true
+control_pattern = "control|water|neg"
+fp_alpha = 0.02
+min_run_frames = 4
+z_policy = "max"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "coupling"
+save_traces = true

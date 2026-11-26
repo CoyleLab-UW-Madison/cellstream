@@ -48,6 +48,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
+from ..io import create_zarr_array, save_dataframe_safely
 from .utils import generate_phase_features
 
 
@@ -179,11 +180,13 @@ def process_cell(
         wn_4d = _expand_to_4d(wn_np)
         if 'winding_number' in defects_group:
             del defects_group['winding_number']
-        defects_group.create_dataset(
-            'winding_number', 
-            data=wn_4d, 
+        create_zarr_array(
+            defects_group,
+            name='winding_number',
+            data=wn_4d,
             chunks=(1, 1, wn_4d.shape[2], wn_4d.shape[3]),
-            compressor=zarr.Blosc(cname='zstd', clevel=3, shuffle=1)
+            compressor='default',
+            overwrite=True,
         )
     
     # --- Write Flow ---
@@ -204,9 +207,23 @@ def process_cell(
             del flow_group[name]
             
     if v_np is not None:
-        flow_group.create_dataset('velocity', data=v_np, chunks=(1, 2, v_np.shape[2], v_np.shape[3]))
+        create_zarr_array(
+            flow_group,
+            name='velocity',
+            data=v_np,
+            chunks=(1, 2, v_np.shape[2], v_np.shape[3]),
+            compressor='default',
+            overwrite=True,
+        )
     if pstreams_np is not None:
-        flow_group.create_dataset('phase_streamlines', data=pstreams_np, chunks=(1, 3, pstreams_np.shape[2], pstreams_np.shape[3]))
+        create_zarr_array(
+            flow_group,
+            name='phase_streamlines',
+            data=pstreams_np,
+            chunks=(1, 3, pstreams_np.shape[2], pstreams_np.shape[3]),
+            compressor='default',
+            overwrite=True,
+        )
     
     # P0: Write scalar fields with singleton bank dim to match CWT convention
     for name, arr in [('speed', speed_np), ('wavenumber', wavenumber_np),
@@ -214,7 +231,14 @@ def process_cell(
                       ('streamlines', streams_np)]:
         if arr is not None:
             arr_4d = _expand_to_4d(arr)
-            flow_group.create_dataset(name, data=arr_4d, chunks=(1, 1, arr_4d.shape[2], arr_4d.shape[3]))
+            create_zarr_array(
+                flow_group,
+                name=name,
+                data=arr_4d,
+                chunks=(1, 1, arr_4d.shape[2], arr_4d.shape[3]),
+                compressor='default',
+                overwrite=True,
+            )
             
     # --- Inline Aggregation ---
     if mask is not None:
@@ -367,8 +391,8 @@ def process_zarr_store(zarr_path: str, force: bool = False, **kwargs):
         if all_df_rows:
             df = pd.DataFrame(all_df_rows)
             out_pq = zarr_path.replace('.zarr', '_phase_features.parquet')
-            df.to_parquet(out_pq)
-            logger.info(f"Saved aggregated dataframe to {out_pq}")
+            saved = save_dataframe_safely(df, out_pq)
+            logger.info(f"Saved aggregated dataframe to {saved}")
             
     else:
         all_df_rows = []
@@ -386,7 +410,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, **kwargs):
         if all_df_rows:
             df = pd.DataFrame(all_df_rows)
             out_pq = zarr_path.replace('.zarr', '_phase_features.parquet')
-            df.to_parquet(out_pq)
-            logger.info(f"Saved aggregated dataframe to {out_pq}")
+            saved = save_dataframe_safely(df, out_pq)
+            logger.info(f"Saved aggregated dataframe to {saved}")
             
     return True

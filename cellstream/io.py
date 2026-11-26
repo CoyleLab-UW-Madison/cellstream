@@ -6,6 +6,7 @@ Loading and saving images, masks, Zarr stores, and memory-bounded streaming read
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import shutil
@@ -1121,3 +1122,65 @@ def write_unified_zarr(
         )
 
     return root
+
+
+def _has_parquet_engine() -> bool:
+    return (
+        importlib.util.find_spec("pyarrow") is not None
+        or importlib.util.find_spec("fastparquet") is not None
+    )
+
+
+def save_dataframe_safely(
+    df,
+    output_path: Union[str, os.PathLike],
+    fallback_csv: bool = True,
+) -> Path:
+    """
+    Save a pandas DataFrame to Parquet, CSV, or TSV cleanly.
+    When `.parquet` is requested in an environment without `pyarrow`/`fastparquet`,
+    logs a warning and falls back to writing a sibling `.csv` file when `fallback_csv=True`.
+    """
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_p.suffix.lower()
+
+    if suffix == ".parquet":
+        if _has_parquet_engine():
+            df.to_parquet(out_p, index=False)
+            return out_p
+        if fallback_csv:
+            csv_p = out_p.with_suffix(".csv")
+            logger.warning(
+                f"No parquet engine (pyarrow/fastparquet) available; writing CSV fallback to {csv_p}"
+            )
+            df.to_csv(csv_p, index=False)
+            return csv_p
+        raise ImportError("Saving .parquet requires `pyarrow` or `fastparquet`.")
+
+    if suffix == ".tsv":
+        df.to_csv(out_p, sep="\t", index=False)
+        return out_p
+
+    df.to_csv(out_p, index=False)
+    return out_p
+
+
+def load_dataframe_safely(path: Union[str, os.PathLike]):
+    """Load a DataFrame from Parquet, CSV, or TSV, checking sibling `.csv` fallback if needed."""
+    import pandas as pd
+
+    p = Path(path)
+    if p.exists():
+        if p.suffix.lower() == ".parquet" and _has_parquet_engine():
+            return pd.read_parquet(p)
+        if p.suffix.lower() == ".tsv":
+            return pd.read_csv(p, sep="\t")
+        if p.suffix.lower() == ".csv":
+            return pd.read_csv(p)
+    csv_alt = p.with_suffix(".csv")
+    if csv_alt.exists():
+        return pd.read_csv(csv_alt)
+    if p.exists() and p.suffix.lower() == ".parquet":
+        return pd.read_parquet(p)
+    raise FileNotFoundError(f"DataFrame file not found: {path}")

@@ -1112,14 +1112,12 @@ def build_folder_manifest(
     df = pd.DataFrame(rows)
     out_target = output_path or dataframe_output_path
     if out_target is not None:
+        from .io import save_dataframe_safely
+
         out_p = Path(out_target)
         if out_p.is_dir():
             out_p = out_p / "manifest.parquet"
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        if out_p.suffix.lower() == ".parquet":
-            df.to_parquet(out_p, index=False)
-        else:
-            df.to_csv(out_p, index=False)
+        save_dataframe_safely(df, out_p, fallback_csv=True)
     return df
 
 

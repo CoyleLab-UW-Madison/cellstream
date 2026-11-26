@@ -54,7 +54,25 @@ JOB_DISPATCH = {
         "folder": ("cellstream.pixels", "batch_profile_pixels"),
         "zarr": None,
     },
+    "coupling": {
+        "folder": ("cellstream.workflows", "run_carrier_coupling_workflow"),
+        "zarr": None,
+    },
+    "opto_triage": {
+        "folder": ("cellstream.workflows", "run_opto_triage_workflow"),
+        "zarr": None,
+    },
+    "vocoder": {
+        "folder": ("cellstream.workflows", "run_vocoder_atlas_workflow"),
+        "zarr": None,
+    },
+    "navigator": {
+        "folder": ("cellstream.workflows", "run_wave_navigator_workflow"),
+        "zarr": None,
+    },
 }
+
+OPTIONAL_MASKS_JOBS = {"manifest", "pixels", "coupling", "opto_triage", "vocoder", "navigator"}
 
 
 def load_job_config(config_path: str | Path) -> Dict[str, Any]:
@@ -87,11 +105,25 @@ def load_job_config(config_path: str | Path) -> Dict[str, Any]:
         except Exception as e:
             raise ValueError(f"Error parsing TOML file '{config_path}': {e}")
 
+    if "preset" in config or (isinstance(config.get("defaults"), dict) and "preset" in config["defaults"]):
+        from .workflows.templates import expand_preset_config
+        config = expand_preset_config(config)
+
     if "jobs" not in config or not isinstance(config["jobs"], list) or len(config["jobs"]) == 0:
         raise ValueError(f"Configuration file '{config_path}' must contain a non-empty [[jobs]] array.")
 
     base_dir = config_path.resolve().parent
-    path_keys = {"images", "masks", "output", "input", "crop_output_path", "dataframe_output_path"}
+    path_keys = {
+        "images",
+        "masks",
+        "whole_cell_masks",
+        "whole_cell_masks_directory",
+        "output",
+        "input",
+        "crop_output_path",
+        "dataframe_output_path",
+        "output_path",
+    }
 
     def resolve_paths(d: Dict[str, Any]) -> None:
         for k, v in d.items():
@@ -154,6 +186,8 @@ def resolve_job_params(
             merged["carrier_index"] = merged["carrier_channel"]
         if job_type == "pixels" and "filter_channel" not in merged:
             merged["filter_channel"] = merged["carrier_channel"]
+        if job_type == "vocoder" and "d_channel" not in merged:
+            merged["d_channel"] = merged["carrier_channel"]
 
     # Parse channel_outputs to ensure dictionary with integer keys
     if "channel_outputs" in merged:
@@ -172,7 +206,7 @@ def resolve_job_params(
     job_has_masks = "masks" in job_dict and job_dict["masks"]
     job_has_input = "input" in job_dict and job_dict["input"]
 
-    if job_type == "manifest" and (job_has_images or "images" in merged):
+    if job_type in OPTIONAL_MASKS_JOBS and (job_has_images or ("images" in merged and not job_has_input)):
         mode = "folder"
     elif job_has_images and job_has_masks:
         mode = "folder"
@@ -182,7 +216,7 @@ def resolve_job_params(
         # Chained step: use previous output Zarr store if supported
         mode = "zarr"
         merged["input"] = previous_output
-    elif "images" in merged and ("masks" in merged or job_type == "manifest"):
+    elif "images" in merged and ("masks" in merged or job_type in OPTIONAL_MASKS_JOBS):
         mode = "folder"
     elif "input" in merged:
         mode = "zarr"
@@ -273,14 +307,21 @@ def run_job(
 
     # Lazy-import target module and function
     import importlib
+    import inspect
     mod = importlib.import_module(module_path)
     fn = getattr(mod, fn_name)
 
-    # Dispatch invocation based on mode and function signature requirements
-    
+    def _filter_kwargs(target_fn, kwargs_dict: Dict[str, Any]) -> Dict[str, Any]:
+        sig = inspect.signature(target_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            return kwargs_dict
+        return {k: v for k, v in kwargs_dict.items() if k in sig.parameters}
+
     # Always pop routing/configuration keys that shouldn't be passed to inner compute functions
     images_dir = fn_kwargs.pop("images", None)
     masks_dir = fn_kwargs.pop("masks", None)
+    wc_masks_dir = fn_kwargs.pop("whole_cell_masks", None) or fn_kwargs.pop("whole_cell_masks_directory", None)
     out_dir = fn_kwargs.pop("output", None)
     
     if mode == "folder":
@@ -290,6 +331,8 @@ def run_job(
             raise FileNotFoundError(f"Images directory not found: {images_dir}")
         if masks_dir and not Path(masks_dir).exists():
             raise FileNotFoundError(f"Masks directory not found: {masks_dir}")
+        if wc_masks_dir and not Path(wc_masks_dir).exists():
+            raise FileNotFoundError(f"Whole-cell masks directory not found: {wc_masks_dir}")
 
         if out_dir:
             Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -297,18 +340,34 @@ def run_job(
         if job_type == "manifest":
             if out_dir and "output_path" not in fn_kwargs and "dataframe_output_path" not in fn_kwargs:
                 fn_kwargs["output_path"] = str(Path(out_dir) / "manifest.parquet")
-            result = fn(images_directory=images_dir, masks_directory=masks_dir, **fn_kwargs)
+            call_kw = _filter_kwargs(fn, {"images_directory": images_dir, "masks_directory": masks_dir, **fn_kwargs})
+            result = fn(**call_kw)
+        elif job_type in ("coupling", "opto_triage", "vocoder", "navigator"):
+            if job_type == "navigator" and wc_masks_dir:
+                fn_kwargs["whole_cell_masks_directory"] = wc_masks_dir
+            if out_dir:
+                fn_kwargs["output"] = out_dir
+            call_kw = _filter_kwargs(fn, {"images_directory": images_dir, "masks_directory": masks_dir, **fn_kwargs})
+            result = fn(**call_kw)
         elif job_type == "pixels":
-            # batch_profile_pixels requires file_paths list
-            search_pattern_tif = os.path.join(images_dir, "*.tif")
-            search_pattern_nd2 = os.path.join(images_dir, "*.nd2")
-            file_paths = glob.glob(search_pattern_tif) + glob.glob(search_pattern_nd2)
+            # batch_profile_pixels requires file_paths list (works on single file or folder)
+            img_p = Path(images_dir)
+            if img_p.is_file():
+                file_paths = [str(img_p)]
+            else:
+                search_pattern_tif = os.path.join(images_dir, "*.tif")
+                search_pattern_nd2 = os.path.join(images_dir, "*.nd2")
+                file_paths = sorted(glob.glob(search_pattern_tif) + glob.glob(search_pattern_nd2))
             if not file_paths:
                 raise FileNotFoundError(f"No .tif or .nd2 files found in images directory: {images_dir}")
             fn_kwargs["file_paths"] = file_paths
-            if out_dir and "dataframe_output_path" not in fn_kwargs:
-                fn_kwargs["dataframe_output_path"] = str(Path(out_dir) / "pixel_profiles.parquet")
-            result = fn(**fn_kwargs)
+            df_out = fn_kwargs.pop("dataframe_output_path", None)
+            if out_dir and not df_out:
+                df_out = str(Path(out_dir) / "pixel_profiles.parquet")
+            result = fn(**_filter_kwargs(fn, fn_kwargs))
+            if df_out is not None and hasattr(result, "to_csv"):
+                from .io import save_dataframe_safely
+                save_dataframe_safely(result, df_out, fallback_csv=True)
         else:
             if out_dir:
                 if "dataframe_output_path" not in fn_kwargs:
@@ -318,7 +377,8 @@ def run_job(
                 # Pass output explicitly back to fn_kwargs so the folder handler can use it
                 fn_kwargs["output"] = out_dir
 
-            result = fn(images_directory=images_dir, masks_directory=masks_dir, **fn_kwargs)
+            call_kw = _filter_kwargs(fn, {"images_directory": images_dir, "masks_directory": masks_dir, **fn_kwargs})
+            result = fn(**call_kw)
 
     elif mode == "zarr":
         input_zarr = fn_kwargs.pop("input", None)

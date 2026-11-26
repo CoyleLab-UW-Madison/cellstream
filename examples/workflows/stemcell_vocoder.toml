@@ -1,0 +1,25 @@
+# Stem-Cell / Syncytial 2-Channel (MinD, MinE) Phase Vocoder & Manifold Atlas
+# Run with: cellstream run examples/workflows/stemcell_vocoder.toml
+
+[defaults]
+images = "./images"
+output = "./results_vocoder"
+d_channel = 0
+e_channel = 1
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+register = true
+segment_isofreq = true
+z_thresh = 5.0
+e_z_thresh = 4.0
+freq_cliff_mhz = 2.25
+reference_pattern = "ctrl|control"
+coherence_radius_um = 45.0
+z_policy = "max"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "vocoder"
+save_pixel_table = false

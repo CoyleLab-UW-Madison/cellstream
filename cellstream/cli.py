@@ -4,9 +4,9 @@ cellstream.cli
 Command Line Interface entry point for cellstream.
 """
 
-import sys
 import argparse
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
+import sys
 
 
 def _get_version() -> str:
@@ -54,21 +54,46 @@ def main():
     inspect_parser.add_argument("--downsample-by", type=float, default=None, help="Optional spatial downsample factor for memory planning")
     inspect_parser.add_argument("--z-policy", default="max", help="Z-stack reduction policy for memory planning")
 
+    # Subcommand: cellstream templates
+    subparsers.add_parser(
+        "templates",
+        help="List built-in declarative workflow presets for `.toml` pipelines",
+    )
+
+    # Subcommand: cellstream init <preset>
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Generate a ready-to-run .toml workflow configuration from a preset",
+    )
+    init_parser.add_argument("preset", help="Workflow preset name (see `cellstream templates`)")
+    init_parser.add_argument("--output", "-o", default="pipeline.toml", help="Output .toml path (use '-' to print to stdout)")
+    init_parser.add_argument("--images", default="./images", help="Images directory or file path")
+    init_parser.add_argument("--masks", default=None, help="Optional masks directory or file path")
+    init_parser.add_argument("--results-dir", default="./results", help="Output results directory path")
+
+    # Subcommand: cellstream mcp
+    subparsers.add_parser(
+        "mcp",
+        help="Start the zero-dependency stdio MCP server exposing cellstream tools for agents",
+    )
+
     args = parser.parse_args()
 
     if args.command == "run":
         from .runner import run_pipeline
+
         try:
             run_pipeline(args.config, dry_run=args.dry_run)
         except Exception as e:
             import traceback
+
             traceback.print_exc()
             print(f"Error executing pipeline: {e}", file=sys.stderr)
             sys.exit(1)
     elif args.command == "inspect":
         from pathlib import Path
-        from .metadata import inspect_file_metadata, build_folder_manifest
         from .io import plan_memory_strategy
+        from .metadata import build_folder_manifest, inspect_file_metadata
 
         target = Path(args.path)
         if not target.exists():
@@ -79,7 +104,19 @@ def main():
             df = build_folder_manifest(target, output_path=args.output)
             print(f"Manifested {len(df)} dataset(s) under {target}")
             if not df.empty:
-                cols = [c for c in ["filename", "raw_axes", "raw_shape", "dt_s", "max_channel_delay_s", "n_stim_pulses", "status"] if c in df.columns]
+                cols = [
+                    c
+                    for c in [
+                        "filename",
+                        "raw_axes",
+                        "raw_shape",
+                        "dt_s",
+                        "max_channel_delay_s",
+                        "n_stim_pulses",
+                        "status",
+                    ]
+                    if c in df.columns
+                ]
                 print(df[cols].to_string(index=False))
         else:
             meta = inspect_file_metadata(target)
@@ -98,6 +135,36 @@ def main():
                 print("Warnings:")
                 for w in meta.warnings:
                     print(f"  - {w}")
+    elif args.command == "templates":
+        from .workflows.templates import list_workflow_templates
+
+        for item in list_workflow_templates():
+            print(f"{item['name']}: {item['description']}")
+    elif args.command == "init":
+        from .workflows.templates import get_workflow_template, write_workflow_template
+
+        if args.output == "-":
+            print(
+                get_workflow_template(
+                    name=args.preset,
+                    images=args.images,
+                    masks=args.masks,
+                    output=args.results_dir,
+                )
+            )
+        else:
+            written = write_workflow_template(
+                name=args.preset,
+                output_path=args.output,
+                images=args.images,
+                masks=args.masks,
+                output=args.results_dir,
+            )
+            print(f"Wrote workflow template '{args.preset}' to {written}")
+    elif args.command == "mcp":
+        from .mcp_server import serve_stdio
+
+        serve_stdio()
     else:
         parser.print_help()
         sys.exit(1)

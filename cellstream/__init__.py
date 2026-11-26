@@ -26,6 +26,10 @@ from . import stft
 from . import hilbert
 from . import filters
 from . import registration
+from . import spectral
+from . import compartments
+from . import manifolds
+from . import workflows
 from . import phase
 from .phase import phase_velocity
 from . import pixels
@@ -39,6 +43,8 @@ from .io import (
     load_zarr,
     write_to_zarr,
     write_unified_zarr,
+    save_dataframe_safely,
+    load_dataframe_safely,
     TorchZarrStore,
     MemoryPlan,
     MovieStream,
@@ -52,6 +58,10 @@ from .metadata import (
     build_folder_manifest,
     rasterize_dmd_rois,
 )
+from .registration import register_wave_safe, warp_label_masks
+from .spectral import generate_vocoder_features, compute_piecewise_coupled_cwt
+from .runner import run_pipeline
+from .workflows import list_workflow_templates, write_workflow_template
 from .zstack import reduce_z_stack, project_spectral_across_z, compute_z_focus_weights
 from .large_data import convert_to_t_chunked_zarr, process_t_chunked_zarr
 from .utils import (
@@ -84,6 +94,10 @@ __all__ = [
     "hilbert",
     "filters",
     "registration",
+    "spectral",
+    "compartments",
+    "manifolds",
+    "workflows",
     "phase",
     "pixels",
     "experimental",
@@ -93,6 +107,8 @@ __all__ = [
     "load_zarr",
     "write_to_zarr",
     "write_unified_zarr",
+    "save_dataframe_safely",
+    "load_dataframe_safely",
     "TorchZarrStore",
     "MemoryPlan",
     "MovieStream",
@@ -103,6 +119,13 @@ __all__ = [
     "inspect_file_metadata",
     "build_folder_manifest",
     "rasterize_dmd_rois",
+    "register_wave_safe",
+    "warp_label_masks",
+    "generate_vocoder_features",
+    "compute_piecewise_coupled_cwt",
+    "run_pipeline",
+    "list_workflow_templates",
+    "write_workflow_template",
     "reduce_z_stack",
     "project_spectral_across_z",
     "compute_z_focus_weights",
