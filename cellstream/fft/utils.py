@@ -55,13 +55,17 @@ def _infer_batch_size(
     T, C, X, Y = img_shape
     mem_to_use = 0
 
-    if device == 'cuda' and torch.cuda.is_available():
+    is_cuda = str(device).startswith("cuda")
+    if is_cuda and torch.cuda.is_available():
         torch.cuda.empty_cache()
-        total_mem = torch.cuda.get_device_properties(0).total_memory
-        available_mem = total_mem - torch.cuda.memory_allocated(0)
+        dev_idx = 0
+        if isinstance(device, torch.device) and device.index is not None:
+            dev_idx = device.index
+        total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
+        available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
         mem_to_use = available_mem * buffer_fraction
     else:
-        if device == 'cuda' and not torch.cuda.is_available():
+        if is_cuda and not torch.cuda.is_available():
             warnings.warn("GPU not available, falling back to CPU-based batch size inference.")
         
         try:

@@ -26,6 +26,10 @@ console = Console()
 
 # Registry of supported job types and their underlying module functions
 JOB_DISPATCH = {
+    "manifest": {
+        "folder": ("cellstream.metadata", "build_folder_manifest"),
+        "zarr": None,
+    },
     "preprocess": {
         "folder": ("cellstream.preprocess", "process_folder_preprocess"),
         "zarr": ("cellstream.preprocess", "process_zarr_store"),
@@ -168,7 +172,9 @@ def resolve_job_params(
     job_has_masks = "masks" in job_dict and job_dict["masks"]
     job_has_input = "input" in job_dict and job_dict["input"]
 
-    if job_has_images and job_has_masks:
+    if job_type == "manifest" and (job_has_images or "images" in merged):
+        mode = "folder"
+    elif job_has_images and job_has_masks:
         mode = "folder"
     elif job_has_input:
         mode = "zarr"
@@ -176,7 +182,7 @@ def resolve_job_params(
         # Chained step: use previous output Zarr store if supported
         mode = "zarr"
         merged["input"] = previous_output
-    elif "images" in merged and "masks" in merged:
+    elif "images" in merged and ("masks" in merged or job_type == "manifest"):
         mode = "folder"
     elif "input" in merged:
         mode = "zarr"
@@ -288,7 +294,11 @@ def run_job(
         if out_dir:
             Path(out_dir).mkdir(parents=True, exist_ok=True)
 
-        if job_type == "pixels":
+        if job_type == "manifest":
+            if out_dir and "output_path" not in fn_kwargs and "dataframe_output_path" not in fn_kwargs:
+                fn_kwargs["output_path"] = str(Path(out_dir) / "manifest.parquet")
+            result = fn(images_directory=images_dir, masks_directory=masks_dir, **fn_kwargs)
+        elif job_type == "pixels":
             # batch_profile_pixels requires file_paths list
             search_pattern_tif = os.path.join(images_dir, "*.tif")
             search_pattern_nd2 = os.path.join(images_dir, "*.nd2")

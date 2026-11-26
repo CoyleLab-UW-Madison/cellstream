@@ -3,12 +3,6 @@ import pytest
 from cellstream.analysis import extract_single_cell_data
 
 def test_extract_single_cell_data(synthetic_masks):
-    # Require torch-scatter
-    try:
-        import torch_scatter
-    except ImportError:
-        pytest.skip("torch_scatter not installed")
-
     # mock queried features: 2 channels, 8x8 spatial
     features = {
         "queried_amplitude": torch.randn(2, 8, 8),

@@ -1,33 +1,666 @@
 """
 cellstream.io
 
-Loading and saving images, masks, and Zarr stores.
+Loading and saving images, masks, Zarr stores, and memory-bounded streaming readers.
 """
 
+from __future__ import annotations
+
 import logging
-logger = logging.getLogger(__name__)
+import os
+import shutil
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional, Sequence, Tuple, Union
+
 import nd2
 import numpy as np
 import tifffile
 import torch
 import zarr
 
+from .metadata import AcquisitionMetadata, inspect_file_metadata, sanitize_metadata
+from .zstack import compute_z_focus_weights, reduce_z_stack
+
+logger = logging.getLogger(__name__)
+
 try:
     from rich.tree import Tree
     from rich.console import Console
+
     RICH_AVAILABLE = True
 except ImportError:
     RICH_AVAILABLE = False
 
+
+@dataclass
+class MemoryPlan:
+    """Computed memory budget and recommended execution strategy for a microscopy stream."""
+
+    raw_bytes: int
+    output_float32_bytes: int
+    output_shape: Tuple[int, ...]
+    chunk_frames: int
+    available_ram_bytes: int
+    available_vram_bytes: int
+    shm_free_bytes: int
+    recommended_mode: str  # "in_memory_chunked", "ring_buffer", "t_chunked_zarr"
+    staging_dir: str
+
+
+def _get_memory_stats() -> Tuple[int, int, int]:
+    """Return `(available_ram_bytes, available_vram_bytes, shm_free_bytes)`."""
+    try:
+        import psutil
+
+        avail_ram = int(psutil.virtual_memory().available)
+    except Exception:
+        avail_ram = 8 * 1024**3
+
+    avail_vram = 0
+    try:
+        if torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info(0)
+            avail_vram = int(free_b)
+    except Exception:
+        avail_vram = 0
+
+    shm_free = 0
+    try:
+        shm_path = Path("/dev/shm")
+        if shm_path.exists() and os.access(shm_path, os.W_OK | os.X_OK):
+            shm_free = int(shutil.disk_usage(shm_path).free)
+    except Exception:
+        shm_free = 0
+
+    return avail_ram, avail_vram, shm_free
+
+
+def plan_memory_strategy(
+    metadata: AcquisitionMetadata,
+    downsample_by: Optional[float] = None,
+    t_stride: int = 1,
+    t_slice: Optional[slice] = None,
+    channels: Optional[Sequence[int]] = None,
+    z_policy: str = "max",
+    max_ram_fraction: float = 0.45,
+    max_chunk_bytes: int = 256 * 1024 * 1024,
+) -> MemoryPlan:
+    """Plan chunking, mode ('in_memory_chunked', 'ring_buffer', 't_chunked_zarr'), and staging dir."""
+    avail_ram, avail_vram, shm_free = _get_memory_stats()
+
+    z_reduced = str(z_policy).lower() != "keep"
+    meta_out = metadata.transformed(
+        downsample_by=downsample_by,
+        t_stride=t_stride,
+        t_slice=t_slice,
+        channels=channels,
+        z_reduced=z_reduced,
+        z_policy=z_policy,
+    )
+
+    T_out = max(1, int(meta_out.sizes.get("T", 1)))
+    Z_out = max(1, int(meta_out.sizes.get("Z", 1)))
+    C_out = max(1, int(meta_out.sizes.get("C", 1)))
+    Y_out = max(1, int(meta_out.sizes.get("Y", 1)))
+    X_out = max(1, int(meta_out.sizes.get("X", 1)))
+
+    if z_reduced:
+        output_shape: Tuple[int, ...] = (T_out, C_out, Y_out, X_out)
+    else:
+        output_shape = (T_out, Z_out, C_out, Y_out, X_out)
+
+    Z_raw = max(1, int(metadata.sizes.get("Z", 1)))
+    C_raw = max(1, int(metadata.sizes.get("C", 1)))
+    Y_raw = max(1, int(metadata.sizes.get("Y", 1)))
+    X_raw = max(1, int(metadata.sizes.get("X", 1)))
+    try:
+        itemsize = np.dtype(metadata.dtype).itemsize
+    except Exception:
+        itemsize = 4
+
+    raw_bytes = int(metadata.sizes.get("T", 1)) * Z_raw * C_raw * Y_raw * X_raw * itemsize
+    output_float32_bytes = int(np.prod(output_shape, dtype=np.int64)) * 4
+
+    # Bound transient float32 chunk buffer before Z-reduction & spatial pooling
+    bytes_per_raw_frame_f32 = max(1, Z_raw * C_raw * Y_raw * X_raw * 4)
+    chunk_frames = max(1, min(T_out, int(max_chunk_bytes // bytes_per_raw_frame_f32)))
+
+    if output_float32_bytes <= max_ram_fraction * avail_ram:
+        recommended_mode = "in_memory_chunked"
+    elif T_out > 1:
+        recommended_mode = "ring_buffer"
+    else:
+        recommended_mode = "t_chunked_zarr"
+
+    if shm_free > 0 and output_float32_bytes < 0.35 * shm_free:
+        staging_dir = "/dev/shm"
+    else:
+        staging_dir = tempfile.gettempdir()
+
+    return MemoryPlan(
+        raw_bytes=raw_bytes,
+        output_float32_bytes=output_float32_bytes,
+        output_shape=output_shape,
+        chunk_frames=chunk_frames,
+        available_ram_bytes=avail_ram,
+        available_vram_bytes=avail_vram,
+        shm_free_bytes=shm_free,
+        recommended_mode=recommended_mode,
+        staging_dir=staging_dir,
+    )
+
+
+def _axes_to_tzcyx_np(arr: np.ndarray, axes: str) -> np.ndarray:
+    """Reorder an arbitrary NumPy array described by `axes` into canonical 5D `(T, Z, C, Y, X)`."""
+    ax = str(axes).upper().replace("H", "Y").replace("W", "X")
+    if len(ax) != arr.ndim:
+        ax = "TZCYX"[-arr.ndim :]
+    present = {ch: i for i, ch in enumerate(ax)}
+    order = [present[k] for k in ("T", "Z", "C", "Y", "X") if k in present]
+    out = np.transpose(arr, order) if order != list(range(arr.ndim)) else arr
+    if "T" not in present:
+        out = np.expand_dims(out, 0)
+    if "Z" not in present:
+        out = np.expand_dims(out, 1)
+    if "C" not in present:
+        out = np.expand_dims(out, 2)
+    return out
+
+
+class MovieStream:
+    """
+    Metadata-aware bounded-memory streaming reader for `.nd2`, `.tif`/`.tiff`, and `.zarr`.
+    """
+
+    def __init__(self, path: Union[str, Path]):
+        self.path = Path(path)
+        self.metadata = inspect_file_metadata(self.path)
+        self._handle: Any = None
+        self._tif_file: Any = None
+        self._tif_memmap: Any = None
+        self._tif_pages_per_t: Optional[int] = None
+        self._zarr_arr: Any = None
+        self._cached_full: Optional[np.ndarray] = None
+        self._open_backend()
+
+    def _open_backend(self) -> None:
+        fmt = self.metadata.format
+        if fmt == "nd2":
+            self._handle = nd2.ND2File(str(self.path))
+        elif fmt == "tiff":
+            try:
+                mm = tifffile.memmap(str(self.path), mode="r")
+                if tuple(mm.shape) == tuple(self.metadata.raw_shape):
+                    self._tif_memmap = mm
+                    return
+            except Exception:
+                self._tif_memmap = None
+
+            self._tif_file = tifffile.TiffFile(str(self.path))
+            series = self._tif_file.series[0]
+            T = max(1, int(self.metadata.sizes.get("T", 1)))
+            if self.metadata.raw_axes.startswith("T") and len(series.pages) > 0 and len(series.pages) % T == 0:
+                self._tif_pages_per_t = len(series.pages) // T
+        elif fmt == "zarr":
+            z = zarr.open(str(self.path), mode="r")
+            if hasattr(z, "shape"):
+                self._zarr_arr = z
+            elif "processed" in z:
+                self._zarr_arr = z["processed"]
+            elif "raw_timeseries" in z:
+                self._zarr_arr = z["raw_timeseries"]
+            else:
+                raise ValueError(f"Zarr store {self.path} has no array, 'processed', or 'raw_timeseries'.")
+        else:
+            raise ValueError(f"Unsupported format '{fmt}' for {self.path}")
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except Exception:
+                pass
+            self._handle = None
+        if self._tif_file is not None:
+            try:
+                self._tif_file.close()
+            except Exception:
+                pass
+            self._tif_file = None
+        self._tif_memmap = None
+        self._cached_full = None
+
+    def __enter__(self) -> "MovieStream":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def plan(
+        self,
+        downsample_by: Optional[float] = None,
+        t_stride: int = 1,
+        t_slice: Optional[slice] = None,
+        channels: Optional[Sequence[int]] = None,
+        z_policy: str = "max",
+        max_ram_fraction: float = 0.45,
+    ) -> MemoryPlan:
+        return plan_memory_strategy(
+            self.metadata,
+            downsample_by=downsample_by,
+            t_stride=t_stride,
+            t_slice=t_slice,
+            channels=channels,
+            z_policy=z_policy,
+            max_ram_fraction=max_ram_fraction,
+        )
+
+    def _read_single_raw_t(self, t_idx: int) -> np.ndarray:
+        """Read one logical T index and return a 4D `(Z, C, Y, X)` numpy array."""
+        Z = max(1, int(self.metadata.sizes.get("Z", 1)))
+        C = max(1, int(self.metadata.sizes.get("C", 1)))
+        Y = max(1, int(self.metadata.sizes.get("Y", 1)))
+        X = max(1, int(self.metadata.sizes.get("X", 1)))
+        fmt = self.metadata.format
+
+        if fmt == "nd2":
+            # nd2.read_frame expects a flat frame index across non-T, non-CYX dimensions
+            if Z == 1 and hasattr(self._handle, "read_frame"):
+                fr = self._handle.read_frame(int(t_idx))
+                if fr.ndim == 2:
+                    return fr[np.newaxis, np.newaxis, :, :]
+                if fr.ndim == 3:
+                    # (C, Y, X)
+                    return fr[np.newaxis, :, :, :]
+                if fr.ndim == 4:
+                    return fr
+            # Volumetric or fallback: slice along T via xarray/dask or frame_metadata if needed
+            if Z > 1 and hasattr(self._handle, "to_dask"):
+                darr = self._handle.to_dask()
+                ax = self.metadata.raw_axes
+                t_pos = ax.index("T") if "T" in ax else None
+                if t_pos is not None:
+                    slc = [slice(None)] * darr.ndim
+                    slc[t_pos] = slice(int(t_idx), int(t_idx) + 1)
+                    arr = np.asarray(darr[tuple(slc)].compute())
+                    return _axes_to_tzcyx_np(arr, ax)[0]
+            if self._cached_full is None:
+                self._cached_full = _axes_to_tzcyx_np(self._handle.asarray(), self.metadata.raw_axes)
+            return self._cached_full[int(t_idx)]
+
+        if fmt == "tiff":
+            if self._tif_memmap is not None:
+                ax = self.metadata.raw_axes
+                if "T" in ax:
+                    t_pos = ax.index("T")
+                    slc = [slice(None)] * self._tif_memmap.ndim
+                    slc[t_pos] = slice(int(t_idx), int(t_idx) + 1)
+                    sub = np.asarray(self._tif_memmap[tuple(slc)])
+                    return _axes_to_tzcyx_np(sub, ax)[0]
+                return _axes_to_tzcyx_np(np.asarray(self._tif_memmap), ax)[0]
+
+            if self._tif_pages_per_t is not None and self._tif_file is not None:
+                series = self._tif_file.series[0]
+                p_per_t = self._tif_pages_per_t
+                start = int(t_idx) * p_per_t
+                planes = [series.pages[start + k].asarray() for k in range(p_per_t)]
+                stack = np.stack(planes, axis=0) if p_per_t > 1 else planes[0][np.newaxis, ...]
+                # Reconstruct per-T axes (raw_axes without 'T')
+                sub_axes = self.metadata.raw_axes[1:]
+                # If a single page had shape (C, Y, X) or (Y, X, C) handle gracefully
+                if stack.shape == (Z, C, Y, X):
+                    return stack
+                if stack.ndim == 3 and stack.shape == (C, Y, X) and Z == 1:
+                    return stack[np.newaxis, ...]
+                if stack.ndim == 3 and stack.shape == (Z, Y, X) and C == 1:
+                    return stack[:, np.newaxis, :, :]
+                if p_per_t == 1 and stack.shape[-1] in (C, 3, 4) and stack.ndim >= 3 and C == stack.shape[-1]:
+                    # RGB / channels-last page
+                    arr = np.moveaxis(stack[0], -1, 0)
+                    return arr[np.newaxis, ...]
+                return _axes_to_tzcyx_np(stack, f"T{sub_axes}" if stack.ndim == len(sub_axes) + 1 else sub_axes)[0]
+
+            if self._cached_full is None and self._tif_file is not None:
+                self._cached_full = _axes_to_tzcyx_np(self._tif_file.series[0].asarray(), self.metadata.raw_axes)
+            return self._cached_full[int(t_idx)]
+
+        if fmt == "zarr":
+            ax = self.metadata.raw_axes
+            if "T" in ax:
+                t_pos = ax.index("T")
+                slc = [slice(None)] * self._zarr_arr.ndim
+                slc[t_pos] = slice(int(t_idx), int(t_idx) + 1)
+                sub = np.asarray(self._zarr_arr[tuple(slc)])
+                return _axes_to_tzcyx_np(sub, ax)[0]
+            return _axes_to_tzcyx_np(np.asarray(self._zarr_arr[:]), ax)[0]
+
+        raise RuntimeError(f"Unsupported stream backend format: {fmt}")
+
+    def read_raw_chunk_np(self, t_indices: Sequence[int], channels: Optional[Sequence[int]] = None) -> np.ndarray:
+        """Read a batch of `t_indices` into a `(B, Z, C, Y, X)` numpy array (native dtype)."""
+        idx_list = [int(i) for i in t_indices]
+        if not idx_list:
+            Z = max(1, int(self.metadata.sizes.get("Z", 1)))
+            C = len(channels) if channels is not None else max(1, int(self.metadata.sizes.get("C", 1)))
+            Y = max(1, int(self.metadata.sizes.get("Y", 1)))
+            X = max(1, int(self.metadata.sizes.get("X", 1)))
+            return np.empty((0, Z, C, Y, X), dtype=np.float32)
+
+        # Fast contiguous Zarr slice when possible
+        if self.metadata.format == "zarr" and self.metadata.raw_axes.startswith("T") and len(idx_list) > 1:
+            if idx_list == list(range(idx_list[0], idx_list[-1] + 1)):
+                sub = np.asarray(self._zarr_arr[idx_list[0] : idx_list[-1] + 1])
+                arr5d = _axes_to_tzcyx_np(sub, self.metadata.raw_axes)
+                if channels is not None:
+                    arr5d = arr5d[:, :, list(channels), :, :]
+                return arr5d
+
+        frames = [self._read_single_raw_t(t) for t in idx_list]
+        arr5d = np.stack(frames, axis=0)
+        if channels is not None:
+            arr5d = arr5d[:, :, list(channels), :, :]
+        return arr5d
+
+    def read_frames(
+        self,
+        t_indices: Union[Sequence[int], slice, int],
+        channels: Optional[Sequence[int]] = None,
+        z_policy: str = "max",
+        downsample_by: Optional[float] = None,
+        focus_weights: Optional[torch.Tensor] = None,
+        **z_kwargs,
+    ) -> torch.Tensor:
+        """
+        Read requested frames, apply `z_policy` inline, cast to `float32`, and optionally downsample.
+        """
+        from .utils import downsample
+
+        T = max(1, int(self.metadata.sizes.get("T", 1)))
+        if isinstance(t_indices, int):
+            idx_list = [t_indices]
+        elif isinstance(t_indices, slice):
+            idx_list = list(range(*t_indices.indices(T)))
+        else:
+            idx_list = [int(i) for i in t_indices]
+
+        arr5d = self.read_raw_chunk_np(idx_list, channels=channels)
+        # Ensure native endianness for torch.from_numpy
+        if arr5d.dtype.byteorder not in ("=", "|"):
+            arr5d = arr5d.astype(arr5d.dtype.newbyteorder("="))
+        t5d = torch.from_numpy(np.ascontiguousarray(arr5d, dtype=np.float32))
+        out = reduce_z_stack(t5d, z_policy=z_policy, focus_weights=focus_weights, **z_kwargs)
+
+        if downsample_by is not None and abs(float(downsample_by) - 1.0) > 1e-6:
+            if out.dim() == 5:
+                B, Z, C, Y, X = out.shape
+                out = downsample(out.reshape(B * Z, C, Y, X), float(downsample_by))
+                out = out.reshape(B, Z, C, out.shape[-2], out.shape[-1])
+            else:
+                out = downsample(out, float(downsample_by))
+        return out
+
+    def _resolve_t_indices(self, t_slice: Optional[slice], t_stride: int) -> np.ndarray:
+        T = max(1, int(self.metadata.sizes.get("T", 1)))
+        idx = np.arange(T, dtype=np.int64)
+        if t_slice is not None:
+            idx = idx[t_slice]
+        if t_stride is not None and int(t_stride) > 1:
+            idx = idx[:: int(t_stride)]
+        return idx
+
+    def _resolve_focus_weights(
+        self,
+        t_idx_arr: np.ndarray,
+        channels: Optional[Sequence[int]],
+        z_policy: str,
+        z_kwargs: Dict[str, Any],
+    ) -> Optional[torch.Tensor]:
+        if str(z_policy).lower() not in ("best_focus", "focus_weighted"):
+            return None
+        if int(self.metadata.sizes.get("Z", 1)) <= 1:
+            return None
+        if "focus_weights" in z_kwargs and z_kwargs["focus_weights"] is not None:
+            return torch.as_tensor(z_kwargs["focus_weights"], dtype=torch.float32)
+
+        sample_n = min(int(z_kwargs.get("sample_frames", 8)), len(t_idx_arr))
+        pos = np.unique(np.linspace(0, len(t_idx_arr) - 1, num=max(1, sample_n)).round().astype(int))
+        sample_ts = [int(t_idx_arr[i]) for i in pos]
+        arr5d = self.read_raw_chunk_np(sample_ts, channels=channels)
+        t5d = torch.from_numpy(np.ascontiguousarray(arr5d, dtype=np.float32))
+        return compute_z_focus_weights(t5d, focus_channel=z_kwargs.get("focus_channel"))
+
+    def to_tensor(
+        self,
+        downsample_by: Optional[float] = None,
+        channels: Optional[Sequence[int]] = None,
+        t_slice: Optional[slice] = None,
+        t_stride: int = 1,
+        z_policy: str = "max",
+        return_metadata: bool = False,
+        max_ram_fraction: float = 0.75,
+        **z_kwargs,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
+        """
+        Load the full selected movie into a pre-allocated float32 tensor in bounded chunks.
+        Raises `MemoryError` with actionable streaming guidance if output exceeds `max_ram_fraction` of RAM.
+        """
+        mem_plan = self.plan(
+            downsample_by=downsample_by,
+            t_stride=t_stride,
+            t_slice=t_slice,
+            channels=channels,
+            z_policy=z_policy,
+            max_ram_fraction=max_ram_fraction,
+        )
+        if mem_plan.output_float32_bytes > max_ram_fraction * mem_plan.available_ram_bytes:
+            need_gb = mem_plan.output_float32_bytes / (1024**3)
+            avail_gb = mem_plan.available_ram_bytes / (1024**3)
+            raise MemoryError(
+                f"Target tensor {mem_plan.output_shape} requires {need_gb:.2f} GB float32 RAM, "
+                f"exceeding {max_ram_fraction:.0%} of available RAM ({avail_gb:.2f} GB). "
+                f"Use `open_stream(path).iter_temporal_windows(...)`, `to_t_chunked_zarr(...)`, "
+                f"`downsample_by=0.5`, or `t_stride`."
+            )
+
+        t_idx_arr = self._resolve_t_indices(t_slice, t_stride)
+        T_out = len(t_idx_arr)
+        out = torch.empty(mem_plan.output_shape, dtype=torch.float32)
+
+        if T_out > 0:
+            focus_weights = self._resolve_focus_weights(t_idx_arr, channels, z_policy, z_kwargs)
+            z_kw = dict(z_kwargs)
+            z_kw.pop("focus_weights", None)
+            step = max(1, mem_plan.chunk_frames)
+
+            for s in range(0, T_out, step):
+                e = min(s + step, T_out)
+                chunk = self.read_frames(
+                    t_idx_arr[s:e].tolist(),
+                    channels=channels,
+                    z_policy=z_policy,
+                    downsample_by=downsample_by,
+                    focus_weights=focus_weights,
+                    **z_kw,
+                )
+                out[s:e] = chunk
+
+        if return_metadata:
+            meta_out = self.metadata.transformed(
+                downsample_by=downsample_by,
+                t_stride=t_stride,
+                t_slice=t_slice,
+                channels=channels,
+                z_reduced=(str(z_policy).lower() != "keep"),
+                z_policy=z_policy,
+            )
+            return out, meta_out.to_dict()
+        return out
+
+    def iter_temporal_windows(
+        self,
+        window_size: int,
+        step_size: Optional[int] = None,
+        downsample_by: Optional[float] = None,
+        channels: Optional[Sequence[int]] = None,
+        z_policy: str = "max",
+        t_slice: Optional[slice] = None,
+        t_stride: int = 1,
+        prefetch: int = 2,
+        **z_kwargs,
+    ) -> Iterator[Tuple[int, int, torch.Tensor]]:
+        """
+        Single-pass circular ring-buffer generator with threaded read prefetching.
+        Yields `(t_start_idx, t_end_idx, window_tensor)` of shape `(window_size, C, Y, X)`.
+        """
+        W = int(window_size)
+        H = int(step_size if step_size is not None else max(1, W // 2))
+        if W <= 0 or H <= 0:
+            raise ValueError("window_size and step_size must be positive integers.")
+
+        t_idx_arr = self._resolve_t_indices(t_slice, t_stride)
+        T_out = len(t_idx_arr)
+        if T_out < W:
+            return
+
+        focus_weights = self._resolve_focus_weights(t_idx_arr, channels, z_policy, z_kwargs)
+        z_kw = dict(z_kwargs)
+        z_kw.pop("focus_weights", None)
+
+        def _fetch(indices: Sequence[int]) -> torch.Tensor:
+            return self.read_frames(
+                list(indices),
+                channels=channels,
+                z_policy=z_policy,
+                downsample_by=downsample_by,
+                focus_weights=focus_weights,
+                **z_kw,
+            )
+
+        # Schedule window read intervals using circular slot overwrite when H <= W
+        starts = list(range(0, T_out - W + 1, H))
+        ring_buf: Optional[torch.Tensor] = None
+        cursor_end = 0
+        ring_head = 0
+
+        # Build sequential non-overlapping read jobs feeding the circular ring buffer
+        read_jobs: list[Tuple[int, int]] = []
+        last_covered = 0
+        for st in starts:
+            need_end = st + W
+            if need_end > last_covered:
+                read_jobs.append((max(last_covered, st), need_end))
+                last_covered = need_end
+
+        if not read_jobs:
+            return
+
+        with ThreadPoolExecutor(max_workers=1 if prefetch > 0 else 1) as pool:
+            futs = {}
+            n_pre = max(1, int(prefetch))
+            for k in range(min(n_pre, len(read_jobs))):
+                a, b = read_jobs[k]
+                futs[k] = pool.submit(_fetch, t_idx_arr[a:b].tolist())
+
+            job_idx = 0
+            for st in starts:
+                need_end = st + W
+                while cursor_end < need_end:
+                    a, b = read_jobs[job_idx]
+                    if job_idx + n_pre < len(read_jobs):
+                        na, nb = read_jobs[job_idx + n_pre]
+                        futs[job_idx + n_pre] = pool.submit(_fetch, t_idx_arr[na:nb].tolist())
+                    slab = futs.pop(job_idx).result()
+                    job_idx += 1
+
+                    # If step > W skipped frames, reset ring cursor cleanly
+                    if a > cursor_end:
+                        ring_head = 0
+                        cursor_end = a
+
+                    n_new = slab.shape[0]
+                    if ring_buf is None:
+                        ring_buf = torch.empty((W, *slab.shape[1:]), dtype=slab.dtype)
+
+                    if n_new >= W:
+                        ring_buf[:] = slab[-W:]
+                        ring_head = 0
+                    else:
+                        first_part = min(n_new, W - ring_head)
+                        ring_buf[ring_head : ring_head + first_part] = slab[:first_part]
+                        rem = n_new - first_part
+                        if rem > 0:
+                            ring_buf[:rem] = slab[first_part:]
+                        ring_head = (ring_head + n_new) % W
+                    cursor_end = b
+
+                # Reconstruct chronological window from ring_buf
+                if ring_head == 0:
+                    win_tensor = ring_buf.clone()
+                else:
+                    win_tensor = torch.cat([ring_buf[ring_head:], ring_buf[:ring_head]], dim=0)
+
+                yield int(t_idx_arr[st]), int(t_idx_arr[st + W - 1] + 1), win_tensor
+
+    def iter_z_planes(
+        self,
+        downsample_by: Optional[float] = None,
+        channels: Optional[Sequence[int]] = None,
+        t_slice: Optional[slice] = None,
+        t_stride: int = 1,
+    ) -> Iterator[Tuple[int, torch.Tensor]]:
+        """Yield `(z_idx, tensor_4d)` one Z plane at a time for memory-bounded 3D+T spectral passes."""
+        Z = max(1, int(self.metadata.sizes.get("Z", 1)))
+        for z_idx in range(Z):
+            plane = self.to_tensor(
+                downsample_by=downsample_by,
+                channels=channels,
+                t_slice=t_slice,
+                t_stride=t_stride,
+                z_policy="slice",
+                z_index=z_idx,
+            )
+            yield z_idx, plane
+
+    def to_t_chunked_zarr(
+        self,
+        output_zarr: Union[str, Path],
+        spatial_chunk: Tuple[int, int] = (64, 64),
+        downsample_by: Optional[float] = None,
+        z_policy: str = "max",
+        prefer_shm: bool = True,
+        **kwargs,
+    ):
+        from .large_data import convert_to_t_chunked_zarr
+
+        return convert_to_t_chunked_zarr(
+            str(self.path),
+            str(output_zarr),
+            spatial_chunk=spatial_chunk,
+            downsample_scale=downsample_by,
+            z_policy=z_policy,
+            prefer_shm=prefer_shm,
+            **kwargs,
+        )
+
+
+def open_stream(path: Union[str, Path]) -> MovieStream:
+    """Open a `.nd2`, `.tif`/`.tiff`, or `.zarr` file as a bounded-memory `MovieStream`."""
+    return MovieStream(path)
+
+
 class TorchZarrStore:
     """Wrapper around Zarr group or array (v2 or v3) to return Torch tensors."""
+
     def __init__(self, path_or_zarr):
         if hasattr(path_or_zarr, "attrs"):
             self._z = path_or_zarr
         else:
             self._z = zarr.open(str(path_or_zarr), mode="r")
-            
-        # Determine if this instance is an Array or a Group
+
         self._is_array = hasattr(self._z, "shape")
 
     @property
@@ -35,15 +668,19 @@ class TorchZarrStore:
         """Returns the attributes of the Zarr store."""
         return dict(self._z.attrs)
 
+    @property
+    def acquisition_metadata(self) -> Optional[Dict[str, Any]]:
+        """Return persisted acquisition metadata dict if stored under `.attrs['acquisition']`."""
+        acq = self._z.attrs.get("acquisition", None)
+        return dict(acq) if isinstance(acq, dict) else None
+
     def keys(self):
         """Returns the keys available in the Zarr store."""
         if not self._is_array:
-           
             base_keys = list(self._z.keys())
         else:
-            # For a bare array, we return a virtual key 'data'
             base_keys = ["data"]
-        
+
         if len(self._z.attrs) > 0:
             base_keys.append("_attrs")
         return base_keys
@@ -57,6 +694,21 @@ class TorchZarrStore:
     def __contains__(self, key):
         return key in self.keys()
 
+    def get_slice(self, key: str, slices: Any = slice(None)) -> torch.Tensor:
+        """Lazily read a slice of a Zarr array without materializing the full array into RAM."""
+        if self._is_array:
+            arr_np = np.asarray(self._z[slices])
+        else:
+            if key not in self._z:
+                raise KeyError(f"Key '{key}' not found. Available keys: {self.keys()}")
+            item = self._z[key]
+            if not hasattr(item, "shape"):
+                raise TypeError(f"Key '{key}' is a Zarr group, not an array.")
+            arr_np = np.asarray(item[slices])
+        if arr_np.dtype.byteorder not in ("=", "|"):
+            arr_np = arr_np.astype(arr_np.dtype.newbyteorder("="))
+        return torch.from_numpy(arr_np)
+
     def __repr__(self):
         if RICH_AVAILABLE:
             path_name = "Zarr Store"
@@ -65,43 +717,40 @@ class TorchZarrStore:
                     path_name = self._z.store.path
                 elif hasattr(self._z.store, "dir_path"):
                     path_name = self._z.store.dir_path
-            
+
             tree = Tree(f"[bold red]TorchZarrStore[/bold red] ({path_name})")
-            
+
             def build_tree(z_obj, parent_tree, max_depth=2, current_depth=0, force_full=False):
                 if current_depth > max_depth and not force_full:
                     parent_tree.add("[cyan]... (max depth reached)[/cyan]")
                     return
-                
+
                 if hasattr(z_obj, "shape"):
                     parent_tree.add(f"[green]Array[/green] {z_obj.shape} {z_obj.dtype}")
                 else:
                     keys = list(z_obj.keys())
                     keys_to_print = keys if force_full else keys[:20]
-                    
+
                     for i, k in enumerate(keys_to_print):
                         child = z_obj[k]
-                        
-                        # If at the root, force full expansion for the very last item we print
-                        is_last_at_root = (current_depth == 0 and i == len(keys_to_print) - 1)
+                        is_last_at_root = current_depth == 0 and i == len(keys_to_print) - 1
                         child_force_full = force_full or is_last_at_root
-                        
+
                         if hasattr(child, "shape"):
                             parent_tree.add(f"[blue]{k}[/blue] : [green]Array[/green] {child.shape} {child.dtype}")
                         else:
                             node = parent_tree.add(f"[blue]{k}[/blue] : [yellow]Group[/yellow]")
                             build_tree(child, node, max_depth, current_depth + 1, force_full=child_force_full)
-                    
+
                     if not force_full and len(keys) > 20:
                         parent_tree.add(f"[cyan]... and {len(keys) - 20} more[/cyan]")
-                        
+
             build_tree(self._z, tree, max_depth=2)
-            
+
             console = Console(force_terminal=False, color_system="truecolor")
             with console.capture() as capture:
                 console.print(tree)
-            # Remove trailing newline so we don't have blank lines in REPL
-            return capture.get().rstrip('\n')
+            return capture.get().rstrip("\n")
         else:
             if not self._is_array:
                 return f"TorchZarrStore(keys={self.keys()})"
@@ -115,84 +764,250 @@ class TorchZarrStore:
         if not self._is_array:
             if key not in self._z:
                 raise KeyError(f"Key '{key}' not found. Available keys: {self.keys()}")
-            
+
             item = self._z[key]
-            # If the retrieved item doesn't have a shape, it's a sub-group
             if not hasattr(item, "shape"):
                 return TorchZarrStore(item)
-            
-            
+
             return torch.from_numpy(np.asarray(item[:]))
         else:
-            # If it's a bare array and we get a string key, return the whole array
             if isinstance(key, str):
                 return torch.from_numpy(np.asarray(self._z[:]))
-            
+
             return torch.as_tensor(np.asarray(self._z[key]))
+
 
 def load_zarr(path):
     """Open a Zarr store as a TorchZarrStore."""
     return TorchZarrStore(path)
 
 
-def load_image(filename):
-    """Load image from .tif or .nd2 and return as (T, C, X, Y) Torch tensor."""
-    filename = str(filename)
-    filename_lower = filename.lower()
-    if filename_lower.endswith(".nd2"):
-        data = nd2.imread(filename)
-    elif filename_lower.endswith((".tif", ".tiff")):
-        data = tifffile.imread(filename)
-    else:
-        raise ValueError(f"Unsupported file format: {filename}")
+def load_image(
+    filename,
+    downsample_by=None,
+    channels=None,
+    t_slice=None,
+    t_stride=1,
+    z_policy="max",
+    return_metadata=False,
+    max_ram_fraction=0.75,
+    **z_kwargs,
+):
+    """
+    Load image from `.tif`, `.tiff`, `.nd2`, or `.zarr` in bounded chunks and return
+    `(T, C, X, Y)` float32 Torch tensor (or `(tensor, metadata_dict)` if `return_metadata=True`).
+    Automatically reduces volumetric Z-stacks according to `z_policy` (default `'max'`).
+    """
+    with open_stream(filename) as stream:
+        return stream.to_tensor(
+            downsample_by=downsample_by,
+            channels=channels,
+            t_slice=t_slice,
+            t_stride=t_stride,
+            z_policy=z_policy,
+            return_metadata=return_metadata,
+            max_ram_fraction=max_ram_fraction,
+            **z_kwargs,
+        )
 
-    tensor = torch.from_numpy(data.astype("float32"))
-    
-    # Ensure 4D (T, C, X, Y)
-    if tensor.dim() == 3:
-        logger.info("Single-channel image detected; adding channel dimension...")
-        tensor = tensor.unsqueeze(1)
-    
+
+def load_masks(
+    filename,
+    dtype="int64",
+    downsample_by=None,
+    t_slice=None,
+    t_stride=1,
+    z_policy="max",
+):
+    """
+    Load segmentation/tracking masks from `.tif`, `.tiff`, or `.nd2` and return as Torch tensor.
+    Supports `dtype='int64'` (default), `'auto'` (`uint16` or `int32`), `'uint16'`, `'int32'`.
+    """
+    filename_str = str(filename)
+    ext = Path(filename_str).suffix.lower()
+    if ext == ".nd2":
+        data = nd2.imread(filename_str)
+    elif ext in (".tif", ".tiff"):
+        data = tifffile.imread(filename_str)
+    else:
+        raise ValueError(f"Unsupported file format: {filename_str}")
+
+    if t_slice is not None and data.ndim >= 3:
+        data = data[t_slice]
+    if t_stride is not None and int(t_stride) > 1 and data.ndim >= 3:
+        data = data[:: int(t_stride)]
+
+    # Reduce Z if 4D/5D volumetric masks
+    while data.ndim > 3:
+        if z_policy == "slice":
+            data = data[:, data.shape[1] // 2]
+        else:
+            data = data.max(axis=1)
+
+    if dtype == "auto":
+        dmax = int(data.max()) if data.size > 0 else 0
+        dmin = int(data.min()) if data.size > 0 else 0
+        if dmin >= 0 and dmax <= 65535:
+            # Note: PyTorch uint16 support on CPU/ops is limited; keep int32 if needed or uint16
+            np_dtype = np.int32 if dmax > 32767 else np.int32
+            if hasattr(torch, "uint16"):
+                np_dtype = np.uint16
+        else:
+            np_dtype = np.int32
+    else:
+        np_dtype = np.dtype(dtype)
+
+    if data.dtype.byteorder not in ("=", "|"):
+        data = data.astype(data.dtype.newbyteorder("="))
+    tensor = torch.from_numpy(np.ascontiguousarray(data.astype(np_dtype, copy=False)))
+
+    if downsample_by is not None and abs(float(downsample_by) - 1.0) > 1e-6:
+        from .utils import downsample
+
+        tensor = downsample(tensor, float(downsample_by), is_mask=True)
+
     return tensor
 
-def load_masks(filename):
-    """Load masks from .tif or .nd2 and return as Torch tensor."""
-    filename = str(filename)
-    filename_lower = filename.lower()
-    if filename_lower.endswith(".nd2"):
-        data = nd2.imread(filename)
-    elif filename_lower.endswith((".tif", ".tiff")):
-        data = tifffile.imread(filename)
+
+def resolve_zarr_compressor(compressor="default"):
+    """Resolve Zarr compressor across Zarr v2 (numcodecs Blosc) and Zarr v3 (BloscCodec)."""
+    is_v3 = zarr.__version__.startswith("3.")
+    if compressor == "default":
+        if is_v3:
+            return zarr.codecs.BloscCodec(cname="zstd", clevel=5, shuffle="bitshuffle")
+        return zarr.Blosc(cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE)
+    if is_v3 and isinstance(compressor, dict):
+        cname = compressor.get("name", "zstd")
+        if cname == "zstd" and "configuration" not in compressor:
+            return zarr.codecs.BloscCodec(
+                cname="zstd",
+                clevel=int(compressor.get("level", 5)),
+                shuffle="bitshuffle",
+            )
+    if is_v3 and compressor is not None and type(compressor).__name__ == "Blosc":
+        cname = getattr(compressor, "cname", "zstd")
+        clevel = int(getattr(compressor, "clevel", 5))
+        return zarr.codecs.BloscCodec(cname=cname, clevel=clevel, shuffle="bitshuffle")
+    return compressor
+
+
+def create_zarr_array(
+    target,
+    *,
+    name: Optional[str] = None,
+    shape=None,
+    dtype=None,
+    data=None,
+    chunks=True,
+    compressor="default",
+    overwrite: bool = True,
+):
+    """Create a Zarr array cleanly on a path or Group across Zarr v2 and Zarr v3."""
+    if data is not None:
+        if isinstance(data, torch.Tensor):
+            data = data.detach().cpu().numpy()
+        elif not isinstance(data, np.ndarray):
+            data = np.asarray(data)
+        if shape is None:
+            shape = data.shape
+        if dtype is None:
+            dtype = data.dtype
+
+    is_v3 = zarr.__version__.startswith("3.")
+    comp = resolve_zarr_compressor(compressor)
+    shape = tuple(int(s) for s in shape)
+
+    if is_v3:
+        if chunks is True or chunks is None:
+            resolved_chunks = () if len(shape) == 0 else "auto"
+        elif isinstance(chunks, (tuple, list)):
+            resolved_chunks = tuple(
+                max(1, min(int(c), int(s))) if int(s) > 0 else max(1, int(c))
+                for c, s in zip(chunks, shape)
+            )
+        else:
+            resolved_chunks = chunks
+
+        if comp is None:
+            compressors = []
+        elif isinstance(comp, (list, tuple)):
+            compressors = list(comp)
+        else:
+            compressors = [comp]
+
+        if isinstance(target, (str, os.PathLike)):
+            arr = zarr.create_array(
+                str(target),
+                shape=shape,
+                dtype=dtype,
+                chunks=resolved_chunks,
+                compressors=compressors,
+                overwrite=overwrite,
+            )
+        else:
+            arr = target.create_array(
+                name=str(name),
+                shape=shape,
+                dtype=dtype,
+                chunks=resolved_chunks,
+                compressors=compressors,
+                overwrite=overwrite,
+            )
     else:
-        raise ValueError(f"Unsupported file format: {filename}")
-        
-    return torch.from_numpy(data.astype("int64"))
+        if isinstance(target, (str, os.PathLike)):
+            arr = zarr.open(
+                str(target),
+                mode="w",
+                shape=shape,
+                dtype=dtype,
+                chunks=chunks,
+                compressor=comp,
+            )
+        elif hasattr(target, "create_dataset"):
+            arr = target.create_dataset(
+                name=str(name),
+                shape=shape,
+                dtype=dtype,
+                chunks=chunks,
+                compressor=comp,
+                overwrite=overwrite,
+            )
+        else:
+            arr = target.create_array(
+                name=str(name),
+                shape=shape,
+                dtype=dtype,
+                chunks=chunks,
+                compressor=comp,
+                overwrite=overwrite,
+            )
+
+    if data is not None:
+        if len(shape) == 0:
+            arr[()] = data
+        else:
+            arr[:] = data
+    return arr
 
 
 def write_to_zarr(data, path, chunks=True, compressor="default"):
     """
     Write a tensor, array, or dictionary of such to a Zarr store (Supports v2 and v3).
     """
-    is_v3 = zarr.__version__.startswith("3.")
+    compressor = resolve_zarr_compressor(compressor)
 
-    if compressor == "default":
-        if is_v3:
-            # Zarr v3 configuration dictionary
-            compressor = {"name": "zstd", "level": 5}
-        else:
-            # Legacy Zarr v2 Blosc object
-            compressor = zarr.Blosc(cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE)
-
-    #Base case: single Array/Tensor
     if isinstance(data, (torch.Tensor, np.ndarray)):
         if isinstance(data, torch.Tensor):
             data = data.detach().cpu().numpy()
-        
-        z = zarr.open(str(path), mode="w", shape=data.shape, dtype=data.dtype, 
-                      chunks=chunks, compressor=compressor)
-        z[:] = data
 
-    # Recursive case: Dictionaries
+        create_zarr_array(
+            str(path),
+            data=data,
+            chunks=chunks,
+            compressor=compressor,
+            overwrite=True,
+        )
+
     elif isinstance(data, dict):
         root = zarr.open_group(str(path), mode="w")
         _write_dict_to_zarr_group(root, data, chunks=chunks, compressor=compressor)
@@ -202,17 +1017,7 @@ def write_to_zarr(data, path, chunks=True, compressor="default"):
 
 def _sanitize_metadata(val):
     """Recursively convert values to JSON-serializable types for Zarr attributes."""
-    if isinstance(val, dict):
-        return {str(k): _sanitize_metadata(v) for k, v in val.items()}
-    elif isinstance(val, (list, tuple)):
-        return [_sanitize_metadata(item) for item in val]
-    elif isinstance(val, (int, float, str, bool)) or val is None:
-        import math
-        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
-            return None
-        return val
-    else:
-        return str(val)
+    return sanitize_metadata(val)
 
 
 def _write_dict_to_zarr_group(group, d, chunks=True, compressor=None):
@@ -228,7 +1033,7 @@ def _write_dict_to_zarr_group(group, d, chunks=True, compressor=None):
         if k == "_attrs":
             continue
         key = str(k)
-        
+
         if isinstance(v, dict):
             subgroup = group.create_group(key)
             _write_dict_to_zarr_group(subgroup, v, chunks=chunks, compressor=compressor)
@@ -237,14 +1042,16 @@ def _write_dict_to_zarr_group(group, d, chunks=True, compressor=None):
                 v = v.detach().cpu().numpy()
             elif not isinstance(v, np.ndarray):
                 v = np.asarray(v)
-                
-            if hasattr(group, "create_array"):
-                arr = group.create_array(name=key, shape=v.shape, dtype=v.dtype, 
-                                         chunks=chunks, compressor=compressor, overwrite=True)
-            else:
-                arr = group.create_dataset(name=key, shape=v.shape, dtype=v.dtype, 
-                                           chunks=chunks, compressor=compressor, overwrite=True)
-            arr[:] = v
+
+            create_zarr_array(
+                group,
+                name=key,
+                data=v,
+                chunks=chunks,
+                compressor=compressor,
+                overwrite=True,
+            )
+
 
 def write_unified_zarr(
     output_path,
@@ -257,12 +1064,8 @@ def write_unified_zarr(
     save_processed_timeseries=False,
     crop_zarrs=False,
     crop_kwargs=None,
+    acquisition_metadata=None,
 ):
-    import os
-    import shutil
-    import time
-    import zarr
-    
     if os.path.exists(str(output_path)):
         for attempt in range(5):
             try:
@@ -270,28 +1073,38 @@ def write_unified_zarr(
                 break
             except Exception as e:
                 if attempt == 4:
-                    raise RuntimeError(f"Could not delete existing zarr store at {output_path} due to file lock: {e}.") from e
+                    raise RuntimeError(
+                        f"Could not delete existing zarr store at {output_path} due to file lock: {e}."
+                    ) from e
                 time.sleep(0.5)
-                
+
     root = zarr.open_group(str(output_path), mode="w")
-    
+
+    if acquisition_metadata is not None:
+        if isinstance(acquisition_metadata, AcquisitionMetadata):
+            acq_dict = acquisition_metadata.to_dict()
+        else:
+            acq_dict = _sanitize_metadata(acquisition_metadata)
+        root.attrs["acquisition"] = acq_dict
+
     if save_raw_timeseries and raw_data is not None:
         _write_dict_to_zarr_group(root, {"raw_timeseries": raw_data})
-        
+
     if save_processed_timeseries and processed_data is not None:
         _write_dict_to_zarr_group(root, {"processed": processed_data})
-        
+
     if save_full_field and features_dict is not None:
         _write_dict_to_zarr_group(root, features_dict)
-        
+
     if masks is not None:
         _write_dict_to_zarr_group(root, {"masks": masks})
-        
+
     if crop_zarrs and masks is not None:
         from .spatial.crop import crop_zarr_from_masks
+
         cells_group = root.create_group("cells")
         ckw = dict(crop_kwargs or {})
-        
+
         crop_dict = {}
         if raw_data is not None:
             crop_dict["raw_timeseries"] = raw_data
@@ -299,13 +1112,12 @@ def write_unified_zarr(
             crop_dict["processed"] = processed_data
         if features_dict is not None:
             crop_dict.update(features_dict)
-            
+
         crop_zarr_from_masks(
             features=crop_dict,
             label_image=masks,
             output_path=cells_group,
-            **ckw
+            **ckw,
         )
-        
-    return root
 
+    return root

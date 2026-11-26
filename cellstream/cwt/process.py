@@ -25,7 +25,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import load_image, load_masks
+from ..io import load_image, load_masks, create_zarr_array
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from .utils import generate_cwt_image_cellstreams, extract_cwt_cellstreams
 
@@ -69,8 +69,12 @@ def process_cwt_image_cellstreams(
     save_raw_timeseries = ssqueezepy_cwt_kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = ssqueezepy_cwt_kwargs.pop("save_processed_timeseries", False)
     rich_progress = ssqueezepy_cwt_kwargs.get("rich_progress", None)
+    z_policy = ssqueezepy_cwt_kwargs.pop("z_policy", "max")
+    acquisition_metadata = ssqueezepy_cwt_kwargs.pop("acquisition_metadata", None)
+    min_freq_mhz = ssqueezepy_cwt_kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = ssqueezepy_cwt_kwargs.pop("max_freq_mhz", None)
             
-    image = normalize_dims(image, 1)
+    image = normalize_dims(image, 1, z_policy=z_policy)
     
     if min_area is not None:
         masks = filter_masks_by_area(masks, min_area)
@@ -81,6 +85,22 @@ def process_cwt_image_cellstreams(
     if downsample_by is not None:
         image = downsample(image, downsample_by)
         masks = downsample(masks, downsample_by, is_mask=True)
+
+    T = image.shape[0]
+    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
+        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+
+    if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
+        from ..metadata import freq_mhz_to_cwt_scales
+
+        min_scale, max_scale = freq_mhz_to_cwt_scales(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=sampling["fs"],
+            n_frames=sampling.get("N", T),
+            wavelet=ssqueezepy_cwt_kwargs.get("wavelet", "gmw"),
+            nv=ssqueezepy_cwt_kwargs.get("nv", 32),
+        )
         
     if save_processed_timeseries:
         ssqueezepy_cwt_kwargs["return_timeseries"] = True
@@ -102,6 +122,8 @@ def process_cwt_image_cellstreams(
         sampling=sampling,
         **ssqueezepy_cwt_kwargs,
     )
+    if acquisition_metadata is not None and isinstance(cwt_features.get("_attrs"), dict):
+        cwt_features["_attrs"]["acquisition"] = acquisition_metadata
     
     # Compile results into a tidy/long-form dataframe using vectorized ops
     dfs = []
@@ -208,6 +230,7 @@ def process_cwt_image_cellstreams(
             save_processed_timeseries=save_processed_timeseries,
             crop_zarrs=crop_zarrs,
             crop_kwargs=ckw,
+            acquisition_metadata=acquisition_metadata,
         )
         
         # Calculate raw expression means
@@ -357,10 +380,19 @@ def process_folder_cwt_cellstreams(images_directory, masks_directory, dataframe_
                     logger.warning(f" Mask file not found: {mask_path}. Skipping.")
                     continue
                     
-                image = load_image(image_path)
-                masks = load_masks(mask_path)
+                z_policy = kwargs.get("z_policy", "max")
+                ds_by = kwargs.get("downsample_by", None)
+                image, acq_meta = load_image(
+                    image_path,
+                    downsample_by=ds_by,
+                    z_policy=z_policy,
+                    return_metadata=True,
+                )
+                masks = load_masks(mask_path, downsample_by=ds_by, z_policy=z_policy)
                 
                 img_kwargs = kwargs.copy()
+                img_kwargs["downsample_by"] = None
+                img_kwargs["acquisition_metadata"] = acq_meta
                 if img_kwargs.get("crop_zarrs") and "crop_output_path" not in img_kwargs:
                     crop_dir = img_kwargs.pop("crop_output_dir", images_directory)
                     img_kwargs["crop_output_path"] = os.path.join(crop_dir, f"{name}_cwt_crops.zarr")
@@ -486,9 +518,13 @@ def process_cell(
                     feat_val = np.expand_dims(feat_val, axis=1) # match CWT axis convention
                     chunks = (1, 1, feat_val.shape[2], feat_val.shape[3])
                     
-                ch_group.create_dataset(
-                    feat_name, data=feat_val, chunks=chunks,
-                    compressor=zarr.Blosc(cname='zstd', clevel=3, shuffle=1)
+                create_zarr_array(
+                    ch_group,
+                    name=feat_name,
+                    data=feat_val,
+                    chunks=chunks,
+                    compressor="default",
+                    overwrite=True,
                 )
                 
                 # --- Inline Aggregation ---
@@ -570,11 +606,34 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             kwargs["channel_outputs"] = channel_outputs
             
         use_gpu = kwargs.get("use_gpu", kwargs.get("device", 'cuda' if torch.cuda.is_available() else 'cpu') == 'cuda')
+        acq_meta = dict(store.attrs["acquisition"]) if "acquisition" in store.attrs and isinstance(store.attrs["acquisition"], dict) else None
+        sampling = kwargs.get("sampling", None)
+        if sampling is None and acq_meta and acq_meta.get("fs_hz"):
+            sampling = {"fs": float(acq_meta["fs_hz"]), "N": int(image_tensor.shape[0])}
+
+        min_freq_mhz = kwargs.get("min_freq_mhz", None)
+        max_freq_mhz = kwargs.get("max_freq_mhz", None)
+
         kwargs_no_device = {k: v for k, v in kwargs.items() if k not in [
             "device", "use_gpu", "process_full_field", "crop_zarrs", 
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
-            "min_area", "min_mask_size"
+            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy"
         ]}
+        if sampling is not None:
+            kwargs_no_device["sampling"] = sampling
+        if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
+            from ..metadata import freq_mhz_to_cwt_scales
+
+            lo_s, hi_s = freq_mhz_to_cwt_scales(
+                min_freq_mhz=min_freq_mhz,
+                max_freq_mhz=max_freq_mhz,
+                fs_hz=sampling["fs"],
+                n_frames=sampling.get("N", image_tensor.shape[0]),
+                wavelet=kwargs_no_device.get("wavelet", "gmw"),
+                nv=kwargs_no_device.get("nv", 32),
+            )
+            kwargs_no_device["min_scale"] = lo_s
+            kwargs_no_device["max_scale"] = hi_s
         
         import contextlib
         if RICH_AVAILABLE:
@@ -617,9 +676,13 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                     
                     if feat_name in ch_group:
                         del ch_group[feat_name]
-                    ch_group.create_dataset(
-                        feat_name, data=feat_val_np, chunks=chunks,
-                        compressor=zarr.Blosc(cname='zstd', clevel=3, shuffle=1)
+                    create_zarr_array(
+                        ch_group,
+                        name=feat_name,
+                        data=feat_val_np,
+                        chunks=chunks,
+                        compressor="default",
+                        overwrite=True,
                     )
             
             if RICH_AVAILABLE:

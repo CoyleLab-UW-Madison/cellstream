@@ -21,7 +21,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import TorchZarrStore, _sanitize_metadata
+from ..io import TorchZarrStore, _sanitize_metadata, create_zarr_array, resolve_zarr_compressor
 
 
 # ---------------------------------------------------------------------------
@@ -186,16 +186,15 @@ def _crop_and_write_recursive(source_dict, zarr_group, y_slice, x_slice,
             arr = arr[..., y_slice, x_slice]
 
         # Write to zarr (v2/v3 compatible)
-        if hasattr(zarr_group, "create_array"):
-            out = zarr_group.create_array(
-                name=str_key, shape=arr.shape, dtype=arr.dtype,
-                chunks=True, compressor=compressor, overwrite=True,
-            )
-        else:
-            out = zarr_group.create_dataset(
-                name=str_key, shape=arr.shape, dtype=arr.dtype,
-                chunks=True, compressor=compressor, overwrite=True,
-            )
+        out = create_zarr_array(
+            zarr_group,
+            name=str_key,
+            shape=arr.shape,
+            dtype=arr.dtype,
+            chunks=True,
+            compressor=compressor,
+            overwrite=True,
+        )
         out[:] = arr
 
 
@@ -294,14 +293,7 @@ def crop_zarr_from_masks(
     # ------------------------------------------------------------------
     # 2. Setup compressor (zarr v2/v3 pattern from io.py)
     # ------------------------------------------------------------------
-    is_v3 = zarr.__version__.startswith("3.")
-    if compressor == "default":
-        if is_v3:
-            compressor = {"name": "zstd", "level": 5}
-        else:
-            compressor = zarr.Blosc(
-                cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE
-            )
+    compressor = resolve_zarr_compressor(compressor)
 
     # ------------------------------------------------------------------
     # 3. Extract label info
@@ -418,16 +410,15 @@ def crop_zarr_from_masks(
             )
 
         # 6g. Write cropped mask
-        if hasattr(cell_group, "create_array"):
-            mask_arr = cell_group.create_array(
-                name="mask", shape=cropped_mask.shape, dtype=cropped_mask.dtype,
-                chunks=True, compressor=compressor, overwrite=True,
-            )
-        else:
-            mask_arr = cell_group.create_dataset(
-                name="mask", shape=cropped_mask.shape, dtype=cropped_mask.dtype,
-                chunks=True, compressor=compressor, overwrite=True,
-            )
+        mask_arr = create_zarr_array(
+            cell_group,
+            name="mask",
+            shape=cropped_mask.shape,
+            dtype=cropped_mask.dtype,
+            chunks=True,
+            compressor=compressor,
+            overwrite=True,
+        )
         mask_arr[:] = cropped_mask
 
         # 6g_2. Generate and write thumbnail (mean projection of timeseries or fallback spatial array)
@@ -450,16 +441,15 @@ def crop_zarr_from_masks(
                 thumbnail = cropped_arr.mean(axis=non_spatial_axes) if non_spatial_axes else cropped_arr
 
         if thumbnail is not None:
-            if hasattr(cell_group, "create_array"):
-                thumb_arr = cell_group.create_array(
-                    name="thumbnail", shape=thumbnail.shape, dtype=thumbnail.dtype,
-                    chunks=True, compressor=compressor, overwrite=True,
-                )
-            else:
-                thumb_arr = cell_group.create_dataset(
-                    name="thumbnail", shape=thumbnail.shape, dtype=thumbnail.dtype,
-                    chunks=True, compressor=compressor, overwrite=True,
-                )
+            thumb_arr = create_zarr_array(
+                cell_group,
+                name="thumbnail",
+                shape=thumbnail.shape,
+                dtype=thumbnail.dtype,
+                chunks=True,
+                compressor=compressor,
+                overwrite=True,
+            )
             thumb_arr[:] = thumbnail
 
         # 6h. Crop and write all feature arrays

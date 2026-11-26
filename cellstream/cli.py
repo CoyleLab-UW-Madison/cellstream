@@ -44,6 +44,16 @@ def main():
         help="Validate configuration and display execution plan without running processing jobs",
     )
 
+    # Subcommand: cellstream inspect <path>
+    inspect_parser = subparsers.add_parser(
+        "inspect",
+        help="Inspect microscopy metadata (.nd2, .tif, .zarr) or build a folder manifest without loading pixels",
+    )
+    inspect_parser.add_argument("path", help="Path to a microscopy file, .zarr store, or folder")
+    inspect_parser.add_argument("--output", "-o", default=None, help="Optional output path (.parquet or .csv) for folder manifest")
+    inspect_parser.add_argument("--downsample-by", type=float, default=None, help="Optional spatial downsample factor for memory planning")
+    inspect_parser.add_argument("--z-policy", default="max", help="Z-stack reduction policy for memory planning")
+
     args = parser.parse_args()
 
     if args.command == "run":
@@ -55,6 +65,39 @@ def main():
             traceback.print_exc()
             print(f"Error executing pipeline: {e}", file=sys.stderr)
             sys.exit(1)
+    elif args.command == "inspect":
+        from pathlib import Path
+        from .metadata import inspect_file_metadata, build_folder_manifest
+        from .io import plan_memory_strategy
+
+        target = Path(args.path)
+        if not target.exists():
+            print(f"Path not found: {target}", file=sys.stderr)
+            sys.exit(1)
+
+        if target.is_dir() and target.suffix.lower() != ".zarr":
+            df = build_folder_manifest(target, output_path=args.output)
+            print(f"Manifested {len(df)} dataset(s) under {target}")
+            if not df.empty:
+                cols = [c for c in ["filename", "raw_axes", "raw_shape", "dt_s", "max_channel_delay_s", "n_stim_pulses", "status"] if c in df.columns]
+                print(df[cols].to_string(index=False))
+        else:
+            meta = inspect_file_metadata(target)
+            plan = plan_memory_strategy(meta, downsample_by=args.downsample_by, z_policy=args.z_policy)
+            print(f"Source: {meta.source_path} ({meta.format})")
+            print(f"Axes/Shape: {meta.raw_axes} {meta.raw_shape} | dtype={meta.dtype}")
+            print(f"Timing: dt_s={meta.dt_s} | fs_hz={meta.fs_hz} | duration_s={meta.duration_s:.2f}")
+            print(f"Voxel (um): {meta.voxel_um}")
+            print(f"Channels: {meta.channel_names} | delays_s={meta.channel_delays_s}")
+            print(f"Epochs: {len(meta.epochs)} | DMD ROIs: {len(meta.dmd_rois)}")
+            print(
+                f"MemoryPlan: out_shape={plan.output_shape} ({plan.output_float32_bytes / (1024**2):.1f} MB float32) | "
+                f"mode={plan.recommended_mode} | chunk_frames={plan.chunk_frames} | staging={plan.staging_dir}"
+            )
+            if meta.warnings:
+                print("Warnings:")
+                for w in meta.warnings:
+                    print(f"  - {w}")
     else:
         parser.print_help()
         sys.exit(1)

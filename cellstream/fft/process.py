@@ -48,7 +48,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import load_image, load_masks, _sanitize_metadata
+from ..io import load_image, load_masks, _sanitize_metadata, create_zarr_array
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from ..analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
 from .utils import generate_fft_features, query_fft_features
@@ -123,8 +123,13 @@ def process_image_cellstreams(
     save_full_field = kwargs.pop("save_full_field", False)
     save_raw_timeseries = kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = kwargs.pop("save_processed_timeseries", False)
+    z_policy = kwargs.pop("z_policy", "max")
+    acquisition_metadata = kwargs.pop("acquisition_metadata", None)
+    min_freq_mhz = kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = kwargs.pop("max_freq_mhz", None)
+    sampling = kwargs.pop("sampling", None)
 
-    image = normalize_dims(image, 1)
+    image = normalize_dims(image, 1, z_policy=z_policy)
     
     if min_area is not None:
         masks = filter_masks_by_area(masks, min_area)
@@ -140,16 +145,35 @@ def process_image_cellstreams(
         image = downsample(image, downsample_by)
         masks = downsample(masks, downsample_by, is_mask=True)
 
+    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
+        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+
+    if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
+        from ..metadata import freq_mhz_to_fft_bins
+
+        lo_bin, hi_bin = freq_mhz_to_fft_bins(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=sampling["fs"],
+            n_frames=sampling.get("N", T),
+        )
+        if min_freq_mhz is not None and cutoff_frequency_bin == 0:
+            cutoff_frequency_bin = lo_bin
+        if max_freq_mhz is not None and kwargs.get("max_bin") is None:
+            kwargs["max_bin"] = hi_bin
+
     mean_image = image.mean(axis=0)
 
     logger.info("Generating FFT features...")
     if save_processed_timeseries:
         kwargs["return_timeseries"] = True
     fft_features = generate_fft_features(image, **kwargs)
+    if acquisition_metadata is not None and isinstance(fft_features.get("_attrs"), dict):
+        fft_features["_attrs"]["acquisition"] = acquisition_metadata
 
     logger.info(f"Querying FFT features using channel {carrier_index} as carrier...")
     queried_fft_features = query_fft_features(
-        fft_features, cutoff_frequency_bin, carrier_index, **kwargs
+        fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs
     )
 
     # --- Normalize input mask(s) to a dictionary ---
@@ -225,6 +249,7 @@ def process_image_cellstreams(
             save_processed_timeseries=save_processed_timeseries,
             crop_zarrs=crop_zarrs,
             crop_kwargs=ckw,
+            acquisition_metadata=acquisition_metadata,
         )
 
         # Attach per-cell extracted stats from DataFrame to each cell group
@@ -374,10 +399,19 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
                     logger.warning(f" Mask file not found: {mask_path}. Skipping.")
                     continue
     
-                image = load_image(image_path)
-                masks = load_masks(mask_path)
+                z_policy = kwargs.get("z_policy", "max")
+                ds_by = kwargs.get("downsample_by", None)
+                image, acq_meta = load_image(
+                    image_path,
+                    downsample_by=ds_by,
+                    z_policy=z_policy,
+                    return_metadata=True,
+                )
+                masks = load_masks(mask_path, downsample_by=ds_by, z_policy=z_policy)
     
                 img_kwargs = kwargs.copy()
+                img_kwargs["downsample_by"] = None
+                img_kwargs["acquisition_metadata"] = acq_meta
                 if img_kwargs.get("crop_zarrs") and "crop_output_path" not in img_kwargs:
                     crop_dir = img_kwargs.pop("crop_output_dir", images_directory)
                     img_kwargs["crop_output_path"] = os.path.join(crop_dir, f"{name}_crops.zarr")
@@ -516,9 +550,13 @@ def process_cell(
                 feat_val = np.expand_dims(feat_val, axis=0) # Make it (1, C, X, Y)
                 chunks = (1, feat_val.shape[1], feat_val.shape[-2], feat_val.shape[-1])
                 
-            target_group.create_dataset(
-                feat_name, data=feat_val, chunks=chunks,
-                compressor=zarr.Blosc(cname='zstd', clevel=3, shuffle=1)
+            create_zarr_array(
+                target_group,
+                name=feat_name,
+                data=feat_val,
+                chunks=chunks,
+                compressor="default",
+                overwrite=True,
             )
             
             if mask is not None:
@@ -599,11 +637,32 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             image_tensor = image_tensor.unsqueeze(1)
             
         device = kwargs.get("device", 'cuda' if torch.cuda.is_available() else 'cpu')
+        acq_meta = dict(store.attrs["acquisition"]) if "acquisition" in store.attrs and isinstance(store.attrs["acquisition"], dict) else None
+        sampling = kwargs.get("sampling", None)
+        if sampling is None and acq_meta and acq_meta.get("fs_hz"):
+            sampling = {"fs": float(acq_meta["fs_hz"]), "N": int(image_tensor.shape[0])}
+
+        min_freq_mhz = kwargs.get("min_freq_mhz", None)
+        max_freq_mhz = kwargs.get("max_freq_mhz", None)
+
         kwargs_no_device = {k: v for k, v in kwargs.items() if k not in [
             "device", "process_full_field", "crop_zarrs", 
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
-            "min_area", "min_mask_size"
+            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy"
         ]}
+        if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
+            from ..metadata import freq_mhz_to_fft_bins
+
+            lo_b, hi_b = freq_mhz_to_fft_bins(
+                min_freq_mhz=min_freq_mhz,
+                max_freq_mhz=max_freq_mhz,
+                fs_hz=sampling["fs"],
+                n_frames=sampling.get("N", image_tensor.shape[0]),
+            )
+            if min_freq_mhz is not None and kwargs_no_device.get("cutoff_frequency_bin", 0) == 0:
+                kwargs_no_device["cutoff_frequency_bin"] = lo_b
+            if max_freq_mhz is not None and kwargs_no_device.get("max_bin") is None:
+                kwargs_no_device["max_bin"] = hi_b
         
         import contextlib
         if RICH_AVAILABLE:
@@ -628,7 +687,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             carrier_index = kwargs_no_device.pop("carrier_index", kwargs_no_device.pop("carrier_channel", 0))
             
             queried_features = query_fft_features(
-                fft_features, cutoff_frequency_bin, carrier_index, **kwargs_no_device
+                fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs_no_device
             )
             fft_features.update(queried_features)
         
@@ -653,9 +712,13 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                     
                 if feat_name in features_group:
                     del features_group[feat_name]
-                features_group.create_dataset(
-                    feat_name, data=feat_val_np, chunks=chunks,
-                    compressor=zarr.Blosc(cname='zstd', clevel=3, shuffle=1)
+                create_zarr_array(
+                    features_group,
+                    name=feat_name,
+                    data=feat_val_np,
+                    chunks=chunks,
+                    compressor="default",
+                    overwrite=True,
                 )
                 
             if RICH_AVAILABLE:
@@ -699,7 +762,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                         while masks_tensor.ndim > 2:
                             masks_tensor = masks_tensor.max(axis=0)
                     
-                    from torch_scatter import scatter_mean, scatter_std
+                    from ..utils import scatter_mean_std
                     flat_masks = masks_tensor.flatten().long().to(device)
                     num_cells = int(flat_masks.max().item()) + 1
                     
@@ -708,8 +771,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                         if feat_name in ["_attrs", "raw_timeseries", "timeseries"]: continue
                         flat_feat = feat_tensor.reshape(*feat_tensor.shape[:-2], -1).to(device)
                         
-                        means = scatter_mean(flat_feat, flat_masks, dim=-1, dim_size=num_cells)
-                        stds = scatter_std(flat_feat, flat_masks, dim=-1, dim_size=num_cells)
+                        means, stds = scatter_mean_std(flat_feat, flat_masks, dim=-1, dim_size=num_cells, unbiased=True)
                         
                         means_np = means.detach().cpu().numpy()
                         stds_np = stds.detach().cpu().numpy()

@@ -13,17 +13,17 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import load_image, load_masks, write_unified_zarr, TorchZarrStore
+from ..io import load_image, load_masks, write_unified_zarr, TorchZarrStore, create_zarr_array
 from ..utils import downsample, normalize_histogram, normalize_dims
 from ..registration import register_and_transform_image_timeseries
 
 logger = logging.getLogger(__name__)
 
-def preprocess_image(image, downsample_by=None, norm_histogram=False, register=False, reg_channel=0, mean_center=False):
+def preprocess_image(image, downsample_by=None, norm_histogram=False, register=False, reg_channel=0, mean_center=False, z_policy="max"):
     """
     Applies common preprocessing steps to an image tensor.
     """
-    image = normalize_dims(image, 1)
+    image = normalize_dims(image, 1, z_policy=z_policy)
     
     if downsample_by is not None:
         image = downsample(image, downsample_by)
@@ -51,6 +51,7 @@ def process_folder_preprocess(
     crop_output_dir=None,
     output=None,
     crop_output_path=None,
+    z_policy="max",
     **kwargs
 ):
     """
@@ -102,18 +103,17 @@ def process_folder_preprocess(
             status = None
             
         try:
-            raw_image = load_image(image_path)
-            masks = load_masks(mask_path)
+            raw_image, acq_meta = load_image(
+                image_path,
+                downsample_by=downsample_by,
+                z_policy=z_policy,
+                return_metadata=True,
+            )
+            masks = load_masks(mask_path, downsample_by=downsample_by, z_policy=z_policy)
             
-            preprocessed_image = normalize_dims(raw_image, 1)
-            
-            if downsample_by is not None:
-                if status:
-                    status.update("[blue]Downsampling...")
-                preprocessed_image = downsample(preprocessed_image, downsample_by)
-                masks = downsample(masks, downsample_by, is_mask=True)
+            preprocessed_image = normalize_dims(raw_image, 1, z_policy=z_policy)
                 
-            # for cropping the raw_timeseries, we downsample but crop before further processing
+            # for cropping the raw_timeseries, we keep the already-downsampled raw tensor
             raw_image = preprocessed_image.clone()
                 
             if normalize_histogram_flag:
@@ -154,7 +154,8 @@ def process_folder_preprocess(
                 save_raw_timeseries=True,
                 save_processed_timeseries=True,
                 crop_zarrs=crop_zarrs,
-                crop_kwargs=ckw
+                crop_kwargs=ckw,
+                acquisition_metadata=acq_meta,
             )
         
             if crop_zarrs and crop_root is not None and "cells" in crop_root:
@@ -241,19 +242,29 @@ def process_zarr_store(
     
     # Write back to the same store
     root = zarr.open_group(zarr_path, mode="a")
+
+    if downsample_by is not None and "acquisition" in root.attrs:
+        try:
+            from ..metadata import AcquisitionMetadata
+            acq = AcquisitionMetadata.from_dict(dict(root.attrs["acquisition"]))
+            root.attrs["acquisition"] = acq.transformed(downsample_by=downsample_by).to_dict()
+        except Exception:
+            pass
     
     # Write processed
     preprocessed_np = preprocessed_image.detach().cpu().numpy()
     
     if "processed" in root:
         del root["processed"]
-        
-    arr = root.create_dataset(
-        name="processed", 
-        shape=preprocessed_np.shape, 
-        dtype=preprocessed_np.dtype, 
-        compressor=zarr.Blosc(cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE),
-        overwrite=True
+
+    arr = create_zarr_array(
+        root,
+        name="processed",
+        shape=preprocessed_np.shape,
+        dtype=preprocessed_np.dtype,
+        chunks=True,
+        compressor="default",
+        overwrite=True,
     )
     arr[:] = preprocessed_np
     

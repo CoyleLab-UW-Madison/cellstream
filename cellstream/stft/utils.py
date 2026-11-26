@@ -350,39 +350,59 @@ def generate_stft_image_cellstreams(
     return result
 
 
-def extract_stft_cellstreams(features, track_masks):
+def extract_stft_cellstreams(features, track_masks, nan_for_missing=False, time_chunk_size=64):
     """extract single-cell trajectories using label_image tracks"""
-    try:
-        from torch_scatter import scatter_mean, scatter_std
-    except ImportError:
-        raise ImportError(
-            "torch-scatter is required for single-cell extraction. "
-            "Install it following: https://github.com/rusty1s/pytorch_scatter"
-        )
+    from cellstream.utils import scatter_mean_std
 
     # reshape features
     if features.dim() == 3:
         logger.info("3 channel image detected; unsqueezing C dimension...")
         features = features.unsqueeze(1)
     T, C, X, Y = features.shape
-    features = features.reshape(T, C, -1)
+    features_flat = features.reshape(T, C, -1)
 
-    # reshape masks
-    if track_masks.dim() == 2:  # static 2D mask
-        track_masks = track_masks.broadcast_to(T, C, X, Y)
+    if not isinstance(track_masks, torch.Tensor):
+        track_masks = torch.as_tensor(track_masks)
+
+    if track_masks.dim() == 2:
+        masks_view = track_masks.reshape(1, 1, X * Y)
     elif track_masks.dim() == 3:
-        # timeseries mask (T,X,Y)
-        track_masks = track_masks.broadcast_to(C, T, X, Y)
-        track_masks = track_masks.permute(1, 0, 2, 3)  # (T,C,X)
-    track_masks = track_masks.reshape(T, C, -1)
+        masks_view = track_masks.reshape(T, 1, X * Y)
+    elif track_masks.dim() == 4:
+        masks_view = track_masks.reshape(T, -1, X * Y)
+    else:
+        raise ValueError(f"Expected 2D, 3D, or 4D track_masks, got {track_masks.dim()}D.")
 
     num_masks = int(track_masks.max().item()) + 1
+    empty_fill = float("nan") if nan_for_missing else 0.0
 
-    cellstreams_mean = scatter_mean(
-        features, track_masks, dim=-1, dim_size=num_masks
-    )  # T,C,num_masks
-    cellstreams_mean = cellstreams_mean.permute(2, 1, 0)
+    if time_chunk_size is not None and T > time_chunk_size and masks_view.shape[0] == T:
+        mean_chunks = []
+        std_chunks = []
+        for s in range(0, T, time_chunk_size):
+            e = min(s + time_chunk_size, T)
+            m_c, s_c = scatter_mean_std(
+                features_flat[s:e],
+                masks_view[s:e],
+                dim=-1,
+                dim_size=num_masks,
+                unbiased=True,
+                empty_fill=empty_fill,
+            )
+            mean_chunks.append(m_c)
+            std_chunks.append(s_c)
+        cellstreams_mean = torch.cat(mean_chunks, dim=0).permute(2, 1, 0)
+        cellstreams_std = torch.cat(std_chunks, dim=0).permute(2, 1, 0)
+    else:
+        mean_t, std_t = scatter_mean_std(
+            features_flat,
+            masks_view,
+            dim=-1,
+            dim_size=num_masks,
+            unbiased=True,
+            empty_fill=empty_fill,
+        )
+        cellstreams_mean = mean_t.permute(2, 1, 0)
+        cellstreams_std = std_t.permute(2, 1, 0)
 
-    cellstreams_std = scatter_std(features, track_masks, dim=-1, dim_size=num_masks)
-    cellstreams_std = cellstreams_std.permute(2, 1, 0)
     return cellstreams_mean, cellstreams_std

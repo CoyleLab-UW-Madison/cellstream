@@ -1,0 +1,1186 @@
+"""
+cellstream.metadata
+
+Hardware-aware acquisition metadata inspection (.nd2, .tif/.tiff, .zarr),
+stimulation epoch partitioning, Nikon DMD ROI rasterization, physical frequency
+unit conversions, and read-only folder manifest generation.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import math
+import os
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+SHAPE_CODE_MAP = {
+    3: "Rectangle",
+    4: "Polygon",
+    5: "Bezier",
+    8: "Ellipse",
+    9: "Circle",
+    10: "Square",
+    11: "Ring",
+}
+
+
+def sanitize_metadata(val: Any) -> Any:
+    """Recursively convert metadata values to JSON/Zarr-safe Python builtins."""
+    if isinstance(val, dict):
+        return {str(k): sanitize_metadata(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [sanitize_metadata(item) for item in val]
+    if isinstance(val, np.ndarray):
+        return sanitize_metadata(val.tolist())
+    if isinstance(val, np.generic):
+        return sanitize_metadata(val.item())
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return val
+    if val is None or isinstance(val, str):
+        return val
+    return str(val)
+
+
+@dataclass
+class EpochSpec:
+    """Contiguous constant-state temporal epoch within a movie."""
+
+    name: str
+    state: str  # "CLEAN", "PRE", "ON", "POST"
+    i0: int
+    i1: int  # exclusive frame index
+    t0_s: float
+    t1_s: float
+    power_pct: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "EpochSpec":
+        return cls(
+            name=str(d["name"]),
+            state=str(d["state"]),
+            i0=int(d["i0"]),
+            i1=int(d["i1"]),
+            t0_s=float(d["t0_s"]),
+            t1_s=float(d["t1_s"]),
+            power_pct=float(d.get("power_pct", 0.0)),
+        )
+
+
+def build_epochs_from_pulses(
+    stim_pulses: Sequence[Union[Tuple[float, float, float], Dict[str, Any]]],
+    timestamps_s: Sequence[float],
+    merge_gap_s: float = 2.5,
+    min_segment_s: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """
+    Merge adjacent stimulation pulses separated by `< merge_gap_s` at equal power,
+    and partition `[0, T)` into contiguous `PRE`, `ON_k`, and `POST_k` EpochSpec dicts.
+    """
+    t_arr = np.asarray(timestamps_s, dtype=np.float64)
+    n_t = int(len(t_arr))
+    if n_t == 0:
+        return []
+
+    t_min = float(t_arr[0])
+    t_max = float(t_arr[-1])
+
+    norm_pulses: List[Tuple[float, float, float]] = []
+    for p in stim_pulses or []:
+        if isinstance(p, dict):
+            t_on = float(p.get("t_on_s", p.get("t_on", 0.0)))
+            t_off = float(p.get("t_off_s", p.get("t_off", t_on)))
+            pwr = float(p.get("power_pct", p.get("power_475_pct", 0.0)))
+        else:
+            t_on, t_off, pwr = float(p[0]), float(p[1]), float(p[2])
+        norm_pulses.append((t_on, t_off, pwr))
+
+    if not norm_pulses:
+        return [
+            EpochSpec(
+                name="FULL",
+                state="CLEAN",
+                i0=0,
+                i1=n_t,
+                t0_s=t_min,
+                t1_s=t_max,
+                power_pct=0.0,
+            ).to_dict()
+        ]
+
+    merged: List[List[float]] = []
+    for t_on, t_off, pwr in sorted(norm_pulses, key=lambda x: x[0]):
+        if merged and (t_on - merged[-1][1]) < merge_gap_s and abs(pwr - merged[-1][2]) < 1e-3:
+            merged[-1][1] = max(merged[-1][1], t_off)
+        else:
+            merged.append([t_on, t_off, pwr])
+
+    raw_segs: List[Dict[str, Any]] = []
+    cursor_t = t_min
+    on_idx = 0
+    post_idx = 0
+    for t_on, t_off, pwr in merged:
+        t_on_c = max(t_min, min(t_max, t_on))
+        t_off_c = max(t_on_c, min(t_max, t_off))
+        if t_on_c - cursor_t > min_segment_s:
+            state = "PRE" if on_idx == 0 else "POST"
+            if state == "POST":
+                post_idx += 1
+                name = f"POST_{post_idx}"
+            else:
+                name = "PRE"
+            raw_segs.append({"name": name, "state": state, "t0": cursor_t, "t1": t_on_c, "power": 0.0})
+        if t_off_c - t_on_c > 0.5:
+            on_idx += 1
+            raw_segs.append({"name": f"ON_{on_idx}", "state": "ON", "t0": t_on_c, "t1": t_off_c, "power": pwr})
+        cursor_t = t_off_c
+
+    if t_max - cursor_t > min_segment_s:
+        state = "PRE" if on_idx == 0 else "POST"
+        if state == "POST":
+            post_idx += 1
+            name = f"POST_{post_idx}"
+        else:
+            name = "PRE"
+        raw_segs.append({"name": name, "state": state, "t0": cursor_t, "t1": t_max, "power": 0.0})
+
+    clean_epochs: List[Dict[str, Any]] = []
+    for sg in raw_segs:
+        idx = np.where((t_arr >= sg["t0"] - 1e-6) & (t_arr <= sg["t1"] + 1e-6))[0]
+        if len(idx) >= 2:
+            clean_epochs.append(
+                EpochSpec(
+                    name=sg["name"],
+                    state=sg["state"],
+                    i0=int(idx[0]),
+                    i1=int(idx[-1]) + 1,
+                    t0_s=float(t_arr[int(idx[0])]),
+                    t1_s=float(t_arr[int(idx[-1])]),
+                    power_pct=float(sg["power"]),
+                ).to_dict()
+            )
+
+    if not clean_epochs:
+        clean_epochs.append(
+            EpochSpec(
+                name="FULL",
+                state="CLEAN",
+                i0=0,
+                i1=n_t,
+                t0_s=t_min,
+                t1_s=t_max,
+                power_pct=0.0,
+            ).to_dict()
+        )
+    return clean_epochs
+
+
+def rasterize_dmd_rois(dmd_rois: Sequence[Dict[str, Any]], height: int, width: int) -> np.ndarray:
+    """
+    Rasterize Nikon `StimulationROI` parameter dicts on a `(height, width)` grid
+    using normalized `[-1, 1]` Y-down coordinates.
+    """
+    mask = np.zeros((int(height), int(width)), dtype=bool)
+    if not dmd_rois or height <= 0 or width <= 0:
+        return mask
+
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    for r in dmd_rois:
+        cx = (float(r.get("centerX", 0.0)) + 1.0) * 0.5 * width
+        cy = (float(r.get("centerY", 0.0)) + 1.0) * 0.5 * height
+        rx = max(0.5, float(r.get("sizeX", 0.0)) * 0.25 * width)
+        ry = max(0.5, float(r.get("sizeY", 0.0)) * 0.25 * height)
+        dx = xx - cx
+        dy = yy - cy
+        rot = float(r.get("rotationZ", 0.0) or 0.0)
+        if abs(rot) > 1e-6:
+            c, s = math.cos(rot), math.sin(rot)
+            dx_r = c * dx + s * dy
+            dy_r = -s * dx + c * dy
+        else:
+            dx_r, dy_r = dx, dy
+
+        st = str(r.get("shapeType", "Rectangle"))
+        if st in ("Rectangle", "Square"):
+            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        elif st in ("Circle", "Ellipse"):
+            m = ((dx_r / rx) ** 2 + (dy_r / ry) ** 2) <= 1.0
+        elif st == "Ring":
+            r2 = (dx_r / rx) ** 2 + (dy_r / ry) ** 2
+            ratio = r.get("innerToOuterRatio")
+            if ratio is not None and 0.0 < float(ratio) < 1.0:
+                m = (r2 <= 1.0) & (r2 >= (float(ratio) ** 2))
+            else:
+                m = r2 <= 1.0
+        elif st in ("Polygon", "Bezier") and r.get("basePoints"):
+            from matplotlib.path import Path as MplPath
+
+            pts = np.asarray(r["basePoints"], dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] >= 2:
+                poly_px = np.column_stack(
+                    [(pts[:, 0] + 1.0) * 0.5 * width, (pts[:, 1] + 1.0) * 0.5 * height]
+                )
+                grid_pts = np.column_stack([xx.ravel(), yy.ravel()])
+                m = MplPath(poly_px).contains_points(grid_pts).reshape(height, width)
+            else:
+                m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        else:
+            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        mask |= m
+    return mask
+
+
+@dataclass
+class AcquisitionMetadata:
+    """Structured hardware and acquisition metadata extracted without pixel loading."""
+
+    source_path: str
+    format: str
+    raw_axes: str
+    raw_shape: Tuple[int, ...]
+    sizes: Dict[str, int]
+    dtype: str
+    file_size_bytes: int = 0
+    dt_s: Optional[float] = None
+    fs_hz: Optional[float] = None
+    duration_s: float = 0.0
+    timestamps_s: List[float] = field(default_factory=list)
+    voxel_um: Dict[str, Optional[float]] = field(default_factory=lambda: {"z": None, "y": None, "x": None})
+    channel_names: List[str] = field(default_factory=list)
+    channel_delays_s: List[float] = field(default_factory=list)
+    turret_info: List[Dict[str, Any]] = field(default_factory=list)
+    objective_mag: Optional[float] = None
+    objective_na: Optional[float] = None
+    camera_name: str = ""
+    stage_telemetry: Dict[str, Any] = field(default_factory=dict)
+    stim_pulses: List[Dict[str, Any]] = field(default_factory=list)
+    epochs: List[Dict[str, Any]] = field(default_factory=list)
+    dmd_rois: List[Dict[str, Any]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return sanitize_metadata(asdict(self))
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "AcquisitionMetadata":
+        return cls(
+            source_path=str(d.get("source_path", "")),
+            format=str(d.get("format", "unknown")),
+            raw_axes=str(d.get("raw_axes", "")),
+            raw_shape=tuple(int(x) for x in d.get("raw_shape", ())),
+            sizes={str(k): int(v) for k, v in d.get("sizes", {}).items()},
+            dtype=str(d.get("dtype", "float32")),
+            file_size_bytes=int(d.get("file_size_bytes", 0)),
+            dt_s=float(d["dt_s"]) if d.get("dt_s") is not None else None,
+            fs_hz=float(d["fs_hz"]) if d.get("fs_hz") is not None else None,
+            duration_s=float(d.get("duration_s", 0.0) or 0.0),
+            timestamps_s=[float(x) for x in d.get("timestamps_s", [])],
+            voxel_um={
+                "z": float(d["voxel_um"]["z"]) if d.get("voxel_um", {}).get("z") is not None else None,
+                "y": float(d["voxel_um"]["y"]) if d.get("voxel_um", {}).get("y") is not None else None,
+                "x": float(d["voxel_um"]["x"]) if d.get("voxel_um", {}).get("x") is not None else None,
+            },
+            channel_names=[str(x) for x in d.get("channel_names", [])],
+            channel_delays_s=[float(x) for x in d.get("channel_delays_s", [])],
+            turret_info=list(d.get("turret_info", [])),
+            objective_mag=float(d["objective_mag"]) if d.get("objective_mag") is not None else None,
+            objective_na=float(d["objective_na"]) if d.get("objective_na") is not None else None,
+            camera_name=str(d.get("camera_name", "")),
+            stage_telemetry=dict(d.get("stage_telemetry", {})),
+            stim_pulses=list(d.get("stim_pulses", [])),
+            epochs=list(d.get("epochs", [])),
+            dmd_rois=list(d.get("dmd_rois", [])),
+            warnings=[str(w) for w in d.get("warnings", [])],
+        )
+
+    def transformed(
+        self,
+        downsample_by: Optional[float] = None,
+        t_stride: int = 1,
+        t_slice: Optional[slice] = None,
+        channels: Optional[Sequence[int]] = None,
+        z_reduced: bool = True,
+        z_policy: Optional[str] = None,
+    ) -> "AcquisitionMetadata":
+        """Return a derived metadata copy reflecting downsampling, slicing, striding, or Z-reduction."""
+        out = copy.deepcopy(self)
+        T = int(self.sizes.get("T", 1))
+
+        if downsample_by is not None and downsample_by > 0 and abs(downsample_by - 1.0) > 1e-6:
+            out.sizes["Y"] = max(1, int(round(out.sizes.get("Y", 1) * downsample_by)))
+            out.sizes["X"] = max(1, int(round(out.sizes.get("X", 1) * downsample_by)))
+            for ax_k in ("x", "y"):
+                if out.voxel_um.get(ax_k) is not None:
+                    out.voxel_um[ax_k] = float(out.voxel_um[ax_k]) / float(downsample_by)
+
+        if z_reduced:
+            out.sizes["Z"] = 1
+
+        if channels is not None:
+            ch_idx = [int(c) for c in channels]
+            out.sizes["C"] = len(ch_idx)
+            if out.channel_names:
+                out.channel_names = [out.channel_names[c] if c < len(out.channel_names) else f"ch_{c}" for c in ch_idx]
+            if out.channel_delays_s:
+                out.channel_delays_s = [out.channel_delays_s[c] if c < len(out.channel_delays_s) else 0.0 for c in ch_idx]
+            if out.turret_info:
+                out.turret_info = [out.turret_info[c] for c in ch_idx if c < len(out.turret_info)]
+
+        # Temporal indexing
+        indices = np.arange(T, dtype=np.int64)
+        if t_slice is not None:
+            indices = indices[t_slice]
+        if t_stride is not None and int(t_stride) > 1:
+            indices = indices[:: int(t_stride)]
+
+        out.sizes["T"] = int(len(indices))
+        if len(self.timestamps_s) == T and len(indices) > 0:
+            ts = np.asarray(self.timestamps_s, dtype=np.float64)[indices]
+            ts = ts - ts[0]
+            out.timestamps_s = [float(v) for v in ts]
+            if len(ts) > 1:
+                diffs = np.diff(ts)
+                pos = diffs[diffs > 0]
+                dt_eff = float(np.median(pos)) if len(pos) > 0 else out.dt_s
+                out.dt_s = dt_eff
+                out.fs_hz = (1.0 / dt_eff) if dt_eff and dt_eff > 0 else None
+                out.duration_s = float(ts[-1] - ts[0])
+            else:
+                out.duration_s = 0.0
+        elif self.dt_s is not None and self.dt_s > 0:
+            step = int(t_slice.step or 1) if (t_slice is not None and t_slice.step) else 1
+            eff_stride = step * max(1, int(t_stride or 1))
+            dt_eff = float(self.dt_s) * eff_stride
+            out.dt_s = dt_eff
+            out.fs_hz = 1.0 / dt_eff
+            out.timestamps_s = [float(i * dt_eff) for i in range(len(indices))]
+            out.duration_s = float(max(0, len(indices) - 1) * dt_eff)
+
+        if len(out.timestamps_s) == len(indices) and len(indices) > 0:
+            if out.stim_pulses and len(self.timestamps_s) == T:
+                t_shift = float(self.timestamps_s[int(indices[0])])
+                shifted_pulses = [
+                    {
+                        **p,
+                        "t_on_s": float(p.get("t_on_s", 0.0)) - t_shift,
+                        "t_off_s": float(p.get("t_off_s", 0.0)) - t_shift,
+                    }
+                    for p in out.stim_pulses
+                ]
+                out.stim_pulses = shifted_pulses
+                out.epochs = build_epochs_from_pulses(shifted_pulses, out.timestamps_s)
+            elif not out.stim_pulses:
+                out.epochs = build_epochs_from_pulses([], out.timestamps_s)
+
+        if z_policy is not None:
+            out.stage_telemetry = dict(out.stage_telemetry)
+            out.stage_telemetry["applied_z_policy"] = str(z_policy)
+
+        return out
+
+
+def _extract_nd2_stim_rois(f: Any) -> List[Dict[str, Any]]:
+    """Extract Nikon StimulationROI dicts, preferring raw RoiMetadata_v1 to preserve InnerToOuterRatio."""
+    rois_out: List[Dict[str, Any]] = []
+    raw_meta = None
+    try:
+        rdr = getattr(f, "_rdr", None)
+        if rdr is not None and hasattr(rdr, "chunkmap") and b"CustomData|RoiMetadata_v1!" in rdr.chunkmap:
+            raw_meta = rdr._decode_chunk(b"CustomData|RoiMetadata_v1!")
+    except Exception:
+        raw_meta = None
+
+    f_rois = getattr(f, "rois", None)
+
+    if raw_meta and isinstance(raw_meta, dict) and "RoiMetadata_v1" in raw_meta:
+        rm = raw_meta["RoiMetadata_v1"]
+        g_size = int(rm.get("Global_Size", 0))
+        for i in range(g_size):
+            entry = rm.get(f"Global_{i}")
+            if not entry:
+                continue
+            info = entry.get("Info", {})
+            interp_type = int(info.get("InterpType", 0))
+            shape_code = int(info.get("ShapeType", 0))
+            shape_name = SHAPE_CODE_MAP.get(shape_code, f"Shape_{shape_code}")
+            rid = int(entry.get("Id", i + 1))
+            if f_rois and rid in f_rois:
+                shape_name = f_rois[rid].info.shapeType.name
+                interp_name = f_rois[rid].info.interpType.name
+            else:
+                interp_name = "StimulationROI" if interp_type == 4 else f"Interp_{interp_type}"
+
+            if "Stim" not in interp_name and interp_type != 4:
+                continue
+
+            ap = entry.get("AnimParams_0", {})
+            if not ap.get("Enabled", True):
+                continue
+            box = ap.get("BoxShape", {})
+            ext = ap.get("ExtrudedShape", {})
+            bp_raw = ext.get("BasePoints", [])
+            base_pts = (
+                [[float(p.get("X", 0.0)), float(p.get("Y", 0.0))] for p in bp_raw]
+                if isinstance(bp_raw, list)
+                else []
+            )
+            rois_out.append(
+                {
+                    "id": rid,
+                    "shapeType": shape_name,
+                    "interpType": interp_name,
+                    "stimConfig": str(info.get("StimulationConfigurationUniqueName", "")),
+                    "centerX": float(ap.get("CenterX", 0.0)),
+                    "centerY": float(ap.get("CenterY", 0.0)),
+                    "sizeX": float(box.get("SizeX", 0.0)),
+                    "sizeY": float(box.get("SizeY", 0.0)),
+                    "rotationZ": float(ap.get("RotationZ", 0.0)),
+                    "innerToOuterRatio": float(ap["InnerToOuterRatio"]) if "InnerToOuterRatio" in ap else None,
+                    "basePoints": base_pts,
+                }
+            )
+        return rois_out
+
+    if f_rois:
+        for rid, r in f_rois.items():
+            if "Stim" not in r.info.interpType.name:
+                continue
+            ap = r.animParams[0] if getattr(r, "animParams", None) else None
+            if ap is None or not ap.enabled:
+                continue
+            bp = (
+                [[float(p.x), float(p.y)] for p in ap.extrudedShape.basePoints]
+                if getattr(ap, "extrudedShape", None) and getattr(ap.extrudedShape, "basePoints", None)
+                else []
+            )
+            rois_out.append(
+                {
+                    "id": int(rid),
+                    "shapeType": r.info.shapeType.name,
+                    "interpType": r.info.interpType.name,
+                    "stimConfig": "",
+                    "centerX": float(ap.centerX),
+                    "centerY": float(ap.centerY),
+                    "sizeX": float(ap.boxShape.sizeX),
+                    "sizeY": float(ap.boxShape.sizeY),
+                    "rotationZ": float(ap.rotationZ),
+                    "innerToOuterRatio": None,
+                    "basePoints": bp,
+                }
+            )
+    return rois_out
+
+
+def _parse_nd2_turret_planes(desc: str) -> List[Dict[str, Any]]:
+    """Extract per-plane optical/turret configuration lines from ND2 text_info description."""
+    planes: List[Dict[str, Any]] = []
+    if not desc:
+        return planes
+    current: Optional[Dict[str, Any]] = None
+    for raw_line in desc.splitlines():
+        line = raw_line.strip()
+        m = re.match(r"Plane\s*#(\d+)\s*:?", line, flags=re.IGNORECASE)
+        if m:
+            if current is not None:
+                planes.append(current)
+            current = {"plane_idx": int(m.group(1)), "header": line, "turret_up": None, "turret_lo": None}
+            continue
+        if current is not None:
+            if "Turret-Up:" in line:
+                current["turret_up"] = line.split("Turret-Up:", 1)[1].strip()
+            elif "Turret-Lo:" in line:
+                current["turret_lo"] = line.split("Turret-Lo:", 1)[1].strip()
+    if current is not None:
+        planes.append(current)
+    return planes
+
+
+def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
+    import nd2
+
+    with nd2.ND2File(str(path)) as f:
+        raw_sizes = {str(k): int(v) for k, v in (getattr(f, "sizes", {}) or {}).items()}
+        if not raw_sizes:
+            shp = tuple(int(x) for x in f.shape)
+            axes = "TZCYX"[-len(shp) :]
+            raw_sizes = {ax: s for ax, s in zip(axes, shp)}
+
+        raw_axes = "".join(raw_sizes.keys())
+        raw_shape = tuple(raw_sizes.values())
+        sizes = {
+            "T": int(raw_sizes.get("T", 1)),
+            "Z": int(raw_sizes.get("Z", 1)),
+            "C": int(raw_sizes.get("C", 1)),
+            "Y": int(raw_sizes.get("Y", raw_shape[-2] if len(raw_shape) >= 2 else 1)),
+            "X": int(raw_sizes.get("X", raw_shape[-1] if len(raw_shape) >= 1 else 1)),
+            "P": int(raw_sizes.get("P", 1)),
+        }
+        T = sizes["T"]
+        C = sizes["C"]
+        Z = sizes["Z"]
+        dtype_str = str(getattr(f, "dtype", "uint16"))
+
+        voxel_um: Dict[str, Optional[float]] = {"z": None, "y": None, "x": None}
+        try:
+            vx = f.voxel_size()
+            if vx is not None:
+                voxel_um["x"] = float(vx.x) if getattr(vx, "x", None) else None
+                voxel_um["y"] = float(vx.y) if getattr(vx, "y", None) else None
+                voxel_um["z"] = float(vx.z) if getattr(vx, "z", None) else None
+        except Exception:
+            pass
+
+        channel_names: List[str] = []
+        objective_mag: Optional[float] = None
+        objective_na: Optional[float] = None
+        try:
+            meta = getattr(f, "metadata", None)
+            if meta is not None and getattr(meta, "channels", None):
+                for ch in meta.channels:
+                    ch_obj = getattr(ch, "channel", None)
+                    channel_names.append(str(getattr(ch_obj, "name", f"ch_{len(channel_names)}")).strip())
+                m0 = getattr(meta.channels[0], "microscope", None)
+                if m0 is not None:
+                    mag = getattr(m0, "objectiveMagnification", None)
+                    na = getattr(m0, "objectiveNumericalAperture", None)
+                    objective_mag = float(mag) if mag else None
+                    objective_na = float(na) if na else None
+        except Exception:
+            pass
+        if not channel_names:
+            channel_names = [f"channel_{i}" for i in range(C)]
+
+        ti = getattr(f, "text_info", None) or {}
+        if not isinstance(ti, dict):
+            ti = {}
+        desc = str(ti.get("description", "") or "")
+        camera_name = ""
+        for ln in desc.splitlines():
+            if "Camera Name:" in ln:
+                camera_name = ln.split("Camera Name:", 1)[1].strip()
+                break
+        turret_info = _parse_nd2_turret_planes(desc)
+
+        # Inter-channel acquisition timestamps / turret switching delays at T=0
+        channel_delays_s: List[float] = [0.0] * C
+        try:
+            fm0 = f.frame_metadata(0)
+            if fm0 is not None and getattr(fm0, "channels", None):
+                ch_times = []
+                for ch in fm0.channels:
+                    tm = getattr(ch, "time", None)
+                    rel_ms = getattr(tm, "relativeTimeMs", None) if tm is not None else None
+                    ch_times.append(float(rel_ms) / 1000.0 if rel_ms is not None else None)
+                if len(ch_times) >= C and ch_times[0] is not None:
+                    t0_c = ch_times[0]
+                    channel_delays_s = [float(t - t0_c) if t is not None else 0.0 for t in ch_times[:C]]
+        except Exception:
+            pass
+
+        # Timeline timestamps & dt_s without reading pixels
+        timestamps_s: List[float] = []
+        dt_s: Optional[float] = None
+        duration_s: float = 0.0
+        ev: List[Dict[str, Any]] = []
+        try:
+            ev = f.events(orient="records") or []
+        except Exception:
+            ev = []
+
+        if T > 1 and T <= 2048:
+            try:
+                t_vals = []
+                for t_idx in range(T):
+                    fm = f.frame_metadata(t_idx)
+                    t_vals.append(float(fm.channels[0].time.relativeTimeMs) / 1000.0)
+                if len(t_vals) == T:
+                    t0 = t_vals[0]
+                    timestamps_s = [float(v - t0) for v in t_vals]
+                    diffs = np.diff(np.asarray(timestamps_s, dtype=np.float64))
+                    pos = diffs[diffs > 0]
+                    if len(pos) > 0:
+                        dt_s = float(np.median(pos))
+                        duration_s = float(timestamps_s[-1])
+            except Exception:
+                timestamps_s = []
+
+        if T > 1 and not timestamps_s:
+            try:
+                t_ev = [
+                    float(e["Time [s]"])
+                    for e in ev
+                    if "Time [s]" in e and "T Index" in e and e["T Index"] == e["T Index"]
+                ]
+                if len(t_ev) >= T:
+                    t0 = t_ev[0]
+                    timestamps_s = [float(v - t0) for v in t_ev[:T]]
+                    diffs = np.diff(np.asarray(timestamps_s, dtype=np.float64))
+                    pos = diffs[diffs > 0]
+                    if len(pos) > 0:
+                        dt_s = float(np.median(pos))
+                        duration_s = float(timestamps_s[-1])
+            except Exception:
+                pass
+
+        if T > 1 and (dt_s is None or dt_s <= 0.0):
+            try:
+                t0 = float(f.frame_metadata(0).channels[0].time.relativeTimeMs) / 1000.0
+                tlast = float(f.frame_metadata(T - 1).channels[0].time.relativeTimeMs) / 1000.0
+                if tlast > t0:
+                    duration_s = float(tlast - t0)
+                    dt_s = float(duration_s / (T - 1))
+            except Exception:
+                pass
+
+        if T > 1 and (dt_s is None or dt_s <= 0.0):
+            try:
+                exp = getattr(f, "experiment", None)
+                if exp:
+                    p0 = getattr(exp[0], "parameters", None)
+                    if p0 is not None:
+                        period_ms = float(getattr(p0, "periodMs", 0.0) or 0.0)
+                        dur_ms = float(getattr(p0, "durationMs", 0.0) or 0.0)
+                        if period_ms > 0.0:
+                            dt_s = period_ms / 1000.0
+                            duration_s = dt_s * (T - 1)
+                        elif dur_ms > 0.0:
+                            duration_s = dur_ms / 1000.0
+                            dt_s = duration_s / max(1, T - 1)
+            except Exception:
+                pass
+
+        if not timestamps_s:
+            if T > 1 and dt_s and dt_s > 0:
+                timestamps_s = [float(i * dt_s) for i in range(T)]
+                duration_s = float(timestamps_s[-1])
+            elif T >= 1:
+                timestamps_s = [0.0] * T
+
+        fs_hz = (1.0 / dt_s) if (dt_s is not None and dt_s > 0.0) else None
+
+        # Stimulation pulses
+        stim_ev = [e for e in ev if isinstance(e.get("Events"), str) and "Stimulation" in e["Events"]]
+        begins = [e for e in stim_ev if "Begin" in e["Events"]]
+        ends = [e for e in stim_ev if "End" in e["Events"]]
+        if len(ends) < len(begins) and duration_s > 0:
+            ends_eff = ends + [{"Time [s]": duration_s}] * (len(begins) - len(ends))
+        else:
+            ends_eff = ends
+
+        stim_pulses: List[Dict[str, Any]] = []
+        for b, e in zip(begins, ends_eff):
+            t_on = float(b["Time [s]"])
+            t_off = float(e["Time [s]"])
+            m475 = re.search(r"475 nm\s*:\s*([0-9.]+)%", b["Events"])
+            m390 = re.search(r"390 nm\s*:\s*([0-9.]+)%", b["Events"])
+            p475 = float(m475.group(1)) if m475 else 0.0
+            p390 = float(m390.group(1)) if m390 else 0.0
+            stim_pulses.append(
+                {
+                    "t_on_s": round(t_on, 4),
+                    "t_off_s": round(max(t_on, t_off), 4),
+                    "power_475_pct": p475,
+                    "power_390_pct": p390,
+                    "power_pct": max(p475, p390),
+                }
+            )
+
+        # Stage & PFS telemetry
+        xs_um = [float(e["X Coord [µm]"]) for e in ev if "X Coord [µm]" in e and e["X Coord [µm]"] == e["X Coord [µm]"]]
+        ys_um = [float(e["Y Coord [µm]"]) for e in ev if "Y Coord [µm]" in e and e["Y Coord [µm]"] == e["Y Coord [µm]"]]
+        zs_um = [float(e["Z Coord [µm]"]) for e in ev if "Z Coord [µm]" in e and e["Z Coord [µm]"] == e["Z Coord [µm]"]]
+        pfs_vals = [int(e["PFS Status"]) for e in ev if "PFS Status" in e and e["PFS Status"] == e["PFS Status"]]
+
+        if len(xs_um) > 1 and len(ys_um) > 1:
+            x0, y0 = xs_um[0], ys_um[0]
+            stage_xy_max_disp_um = float(max(math.hypot(x - x0, y - y0) for x, y in zip(xs_um, ys_um)))
+        else:
+            stage_xy_max_disp_um = 0.0
+        stage_z_range_um = float(max(zs_um) - min(zs_um)) if len(zs_um) > 1 else 0.0
+        pfs_locked_frac = float(sum(1 for p in pfs_vals if p == 1) / len(pfs_vals)) if pfs_vals else None
+
+        stage_telemetry = {
+            "x_um": xs_um[0] if xs_um else None,
+            "y_um": ys_um[0] if ys_um else None,
+            "z_um": zs_um[0] if zs_um else None,
+            "stage_xy_max_disp_um": round(stage_xy_max_disp_um, 4),
+            "stage_z_range_um": round(stage_z_range_um, 4),
+            "pfs_locked_frac": round(pfs_locked_frac, 4) if pfs_locked_frac is not None else None,
+        }
+
+        dmd_rois = _extract_nd2_stim_rois(f)
+        epochs = build_epochs_from_pulses(stim_pulses, timestamps_s)
+
+        warnings_list: List[str] = []
+        if channel_delays_s and max(abs(d) for d in channel_delays_s) > 0.15:
+            lag_desc = ", ".join(
+                f"ch{idx} ({channel_names[idx] if idx < len(channel_names) else idx}): {d:+.3f}s"
+                for idx, d in enumerate(channel_delays_s)
+                if abs(d) > 0.15
+            )
+            warnings_list.append(
+                f"Inter-channel acquisition delay detected [{lag_desc}] (turret/plane switch); enable phase compensation."
+            )
+        if Z > 1:
+            warnings_list.append(
+                f"Volumetric Z-stack detected (Z={Z}); specify z_policy ('max', 'best_focus', 'focus_weighted', 'keep', etc.)."
+            )
+        if pfs_locked_frac is not None and pfs_locked_frac < 0.95:
+            warnings_list.append(f"PFS lock dropped below 95% (locked={pfs_locked_frac * 100:.1f}%).")
+        if stage_xy_max_disp_um > 5.0:
+            warnings_list.append(f"Stage XY displacement {stage_xy_max_disp_um:.2f} um > 5 um; registration recommended.")
+        if stim_pulses:
+            warnings_list.append(f"Detected {len(stim_pulses)} stimulation pulse(s); split/epoch-aware transforms recommended.")
+        if file_size_bytes > 4 * 1024**3:
+            warnings_list.append(
+                f"Large file ({file_size_bytes / (1024**3):.2f} GB); streaming ring-buffer or T-chunked Zarr recommended."
+            )
+
+        return AcquisitionMetadata(
+            source_path=str(path),
+            format="nd2",
+            raw_axes=raw_axes,
+            raw_shape=raw_shape,
+            sizes=sizes,
+            dtype=dtype_str,
+            file_size_bytes=file_size_bytes,
+            dt_s=dt_s,
+            fs_hz=fs_hz,
+            duration_s=duration_s,
+            timestamps_s=timestamps_s,
+            voxel_um=voxel_um,
+            channel_names=channel_names,
+            channel_delays_s=channel_delays_s,
+            turret_info=turret_info,
+            objective_mag=objective_mag,
+            objective_na=objective_na,
+            camera_name=camera_name,
+            stage_telemetry=stage_telemetry,
+            stim_pulses=stim_pulses,
+            epochs=epochs,
+            dmd_rois=dmd_rois,
+            warnings=warnings_list,
+        )
+
+
+def _canonical_axes_from_tiff(raw_axes: str, raw_shape: Tuple[int, ...]) -> Tuple[str, Dict[str, int]]:
+    ax = str(raw_axes or "").upper().replace("S", "C")
+    # Remap tifffile generic axes ('Q', 'I', 'R') deterministically if present
+    if len(ax) != len(raw_shape):
+        ax = "TZCYX"[-len(raw_shape) :]
+    else:
+        # Replace unrecognized leading dimensions (not in TZCYX)
+        chars = list(ax)
+        if "Y" not in chars and len(chars) >= 2:
+            chars[-2] = "Y"
+        if "X" not in chars and len(chars) >= 1:
+            chars[-1] = "X"
+        for i, ch in enumerate(chars):
+            if ch not in ("T", "Z", "C", "Y", "X"):
+                for cand in ("T", "Z", "C"):
+                    if cand not in chars:
+                        chars[i] = cand
+                        break
+        ax = "".join(chars)
+
+    sizes = {"T": 1, "Z": 1, "C": 1, "Y": 1, "X": 1, "P": 1}
+    for ch, s in zip(ax, raw_shape):
+        if ch in sizes:
+            sizes[ch] = int(s)
+    return ax, sizes
+
+
+def _unit_to_um(val: Optional[str], unit: Optional[str]) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    u = (unit or "um").strip().lower()
+    if u in ("nm", "nanometer", "nanometers"):
+        return v * 1e-3
+    if u in ("mm", "millimeter", "millimeters"):
+        return v * 1e3
+    if u in ("m", "meter", "meters"):
+        return v * 1e6
+    return v
+
+
+def _unit_to_sec(val: Optional[str], unit: Optional[str]) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    u = (unit or "s").strip().lower()
+    if u in ("ms", "millisecond", "milliseconds"):
+        return v * 1e-3
+    if u in ("us", "µs", "microsecond", "microseconds"):
+        return v * 1e-6
+    if u in ("min", "minute", "minutes"):
+        return v * 60.0
+    if u in ("h", "hr", "hour", "hours"):
+        return v * 3600.0
+    return v
+
+
+def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
+    import tifffile
+
+    with tifffile.TiffFile(str(path)) as tf:
+        series = tf.series[0]
+        raw_shape = tuple(int(x) for x in series.shape)
+        raw_axes, sizes = _canonical_axes_from_tiff(getattr(series, "axes", ""), raw_shape)
+        dtype_str = str(series.dtype)
+
+        voxel_um: Dict[str, Optional[float]] = {"z": None, "y": None, "x": None}
+        dt_s: Optional[float] = None
+        channel_names: List[str] = []
+
+        ij_meta = getattr(tf, "imagej_metadata", None) or {}
+        if isinstance(ij_meta, dict):
+            if ij_meta.get("finterval") is not None:
+                try:
+                    fi = float(ij_meta["finterval"])
+                    unit = str(ij_meta.get("tunit", "sec")).lower()
+                    dt_s = fi / 1000.0 if "ms" in unit else fi
+                except (TypeError, ValueError):
+                    pass
+            if ij_meta.get("spacing") is not None:
+                try:
+                    voxel_um["z"] = float(ij_meta["spacing"])
+                except (TypeError, ValueError):
+                    pass
+
+        ome_xml = getattr(tf, "ome_metadata", None)
+        if ome_xml:
+            try:
+                root = ET.fromstring(ome_xml)
+                for elem in root.iter():
+                    tag = elem.tag.split("}")[-1]
+                    if tag == "Pixels":
+                        vx_x = _unit_to_um(elem.attrib.get("PhysicalSizeX"), elem.attrib.get("PhysicalSizeXUnit"))
+                        vx_y = _unit_to_um(elem.attrib.get("PhysicalSizeY"), elem.attrib.get("PhysicalSizeYUnit"))
+                        vx_z = _unit_to_um(elem.attrib.get("PhysicalSizeZ"), elem.attrib.get("PhysicalSizeZUnit"))
+                        if vx_x is not None:
+                            voxel_um["x"] = vx_x
+                        if vx_y is not None:
+                            voxel_um["y"] = vx_y
+                        if vx_z is not None:
+                            voxel_um["z"] = vx_z
+                        if dt_s is None and elem.attrib.get("TimeIncrement") is not None:
+                            dt_s = _unit_to_sec(elem.attrib.get("TimeIncrement"), elem.attrib.get("TimeIncrementUnit"))
+                    elif tag == "Channel":
+                        cname = elem.attrib.get("Name") or elem.attrib.get("ID")
+                        if cname:
+                            channel_names.append(str(cname))
+            except Exception:
+                pass
+
+        T = sizes["T"]
+        C = sizes["C"]
+        Z = sizes["Z"]
+        if len(channel_names) != C:
+            channel_names = [f"channel_{i}" for i in range(C)]
+
+        if dt_s is not None and dt_s > 0:
+            fs_hz = 1.0 / dt_s
+            timestamps_s = [float(i * dt_s) for i in range(T)]
+            duration_s = float(max(0, T - 1) * dt_s)
+        else:
+            dt_s = None
+            fs_hz = None
+            timestamps_s = [0.0] * T if T > 0 else []
+            duration_s = 0.0
+
+        epochs = build_epochs_from_pulses([], timestamps_s)
+        warnings_list: List[str] = []
+        if Z > 1:
+            warnings_list.append(
+                f"Volumetric Z-stack detected (Z={Z}); specify z_policy ('max', 'best_focus', 'focus_weighted', 'keep', etc.)."
+            )
+        if file_size_bytes > 4 * 1024**3:
+            warnings_list.append(
+                f"Large file ({file_size_bytes / (1024**3):.2f} GB); streaming ring-buffer or T-chunked Zarr recommended."
+            )
+
+        return AcquisitionMetadata(
+            source_path=str(path),
+            format="tiff",
+            raw_axes=raw_axes,
+            raw_shape=raw_shape,
+            sizes=sizes,
+            dtype=dtype_str,
+            file_size_bytes=file_size_bytes,
+            dt_s=dt_s,
+            fs_hz=fs_hz,
+            duration_s=duration_s,
+            timestamps_s=timestamps_s,
+            voxel_um=voxel_um,
+            channel_names=channel_names,
+            channel_delays_s=[0.0] * C,
+            epochs=epochs,
+            warnings=warnings_list,
+        )
+
+
+def _inspect_zarr(path: Path) -> AcquisitionMetadata:
+    import zarr
+
+    z = zarr.open(str(path), mode="r")
+    if hasattr(z, "attrs") and "acquisition" in z.attrs and isinstance(z.attrs["acquisition"], dict):
+        meta = AcquisitionMetadata.from_dict(z.attrs["acquisition"])
+        meta.source_path = str(path)
+        return meta
+
+    arr = None
+    if hasattr(z, "shape"):
+        arr = z
+    else:
+        for cand in ("processed", "raw_timeseries"):
+            if cand in z and hasattr(z[cand], "shape"):
+                arr = z[cand]
+                break
+
+    if arr is None:
+        return AcquisitionMetadata(
+            source_path=str(path),
+            format="zarr",
+            raw_axes="",
+            raw_shape=(),
+            sizes={"T": 1, "Z": 1, "C": 1, "Y": 1, "X": 1, "P": 1},
+            dtype="unknown",
+        )
+
+    raw_shape = tuple(int(x) for x in arr.shape)
+    raw_axes = "TZCYX"[-len(raw_shape) :]
+    if len(raw_shape) == 4:
+        raw_axes = "TCYX"
+    sizes = {"T": 1, "Z": 1, "C": 1, "Y": 1, "X": 1, "P": 1}
+    for ax, s in zip(raw_axes, raw_shape):
+        sizes[ax] = int(s)
+
+    return AcquisitionMetadata(
+        source_path=str(path),
+        format="zarr",
+        raw_axes=raw_axes,
+        raw_shape=raw_shape,
+        sizes=sizes,
+        dtype=str(arr.dtype),
+        channel_names=[f"channel_{i}" for i in range(sizes["C"])],
+        channel_delays_s=[0.0] * sizes["C"],
+    )
+
+
+def inspect_file_metadata(path: Union[str, Path]) -> AcquisitionMetadata:
+    """
+    Inspect `.nd2`, `.tif`/`.tiff`, or `.zarr` hardware and shape metadata without reading pixel arrays.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"File not found: {p}")
+
+    ext = p.suffix.lower()
+    file_size_bytes = p.stat().st_size if p.is_file() else 0
+    if ext == ".nd2":
+        return _inspect_nd2(p, file_size_bytes)
+    if ext in (".tif", ".tiff"):
+        return _inspect_tiff(p, file_size_bytes)
+    if ext == ".zarr" or p.is_dir():
+        return _inspect_zarr(p)
+    raise ValueError(f"Unsupported file format for metadata inspection: {p}")
+
+
+def build_folder_manifest(
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    recursive: bool = True,
+    extensions: Tuple[str, ...] = (".nd2", ".tif", ".tiff", ".zarr"),
+    output_path: Optional[Union[str, Path]] = None,
+    dataframe_output_path: Optional[Union[str, Path]] = None,
+    **kwargs,
+) -> pd.DataFrame:
+    """
+    Build a read-only acquisition manifest DataFrame across a microscopy directory without loading pixel volumes.
+    """
+    root = Path(images_directory)
+    if not root.exists():
+        raise FileNotFoundError(f"Directory not found: {root}")
+
+    ext_set = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
+    candidates: List[Path] = []
+    if recursive:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
+            for dn in list(dirnames):
+                if dn.endswith(".zarr") and ".zarr" in ext_set:
+                    candidates.append(dp / dn)
+                    dirnames.remove(dn)
+            for fn in sorted(filenames):
+                fp = dp / fn
+                if fp.suffix.lower() in ext_set:
+                    candidates.append(fp)
+    else:
+        for item in sorted(root.iterdir()):
+            if item.suffix.lower() in ext_set:
+                candidates.append(item)
+
+    candidates = sorted(set(candidates))
+    rows: List[Dict[str, Any]] = []
+    masks_root = Path(masks_directory) if masks_directory else None
+
+    for fp in candidates:
+        try:
+            meta = inspect_file_metadata(fp)
+            mask_match = None
+            if masks_root is not None and masks_root.exists():
+                for m_ext in (".tif", ".tiff"):
+                    cand = masks_root / f"{fp.stem}_masks{m_ext}"
+                    if cand.exists():
+                        mask_match = str(cand)
+                        break
+
+            rows.append(
+                {
+                    "filename": fp.name,
+                    "rel_path": str(fp.relative_to(root)),
+                    "abs_path": str(fp),
+                    "format": meta.format,
+                    "raw_axes": meta.raw_axes,
+                    "raw_shape": "x".join(str(x) for x in meta.raw_shape),
+                    "T": meta.sizes.get("T", 1),
+                    "Z": meta.sizes.get("Z", 1),
+                    "C": meta.sizes.get("C", 1),
+                    "Y": meta.sizes.get("Y", 1),
+                    "X": meta.sizes.get("X", 1),
+                    "dtype": meta.dtype,
+                    "file_size_mb": round(meta.file_size_bytes / (1024.0 * 1024.0), 3),
+                    "dt_s": meta.dt_s,
+                    "fs_hz": meta.fs_hz,
+                    "duration_s": round(meta.duration_s, 3),
+                    "voxel_x_um": meta.voxel_um.get("x"),
+                    "voxel_y_um": meta.voxel_um.get("y"),
+                    "voxel_z_um": meta.voxel_um.get("z"),
+                    "channel_names": ",".join(meta.channel_names),
+                    "max_channel_delay_s": max((abs(d) for d in meta.channel_delays_s), default=0.0),
+                    "n_stim_pulses": len(meta.stim_pulses),
+                    "n_dmd_rois": len(meta.dmd_rois),
+                    "n_epochs": len(meta.epochs),
+                    "pfs_locked_frac": meta.stage_telemetry.get("pfs_locked_frac"),
+                    "stage_xy_max_disp_um": meta.stage_telemetry.get("stage_xy_max_disp_um"),
+                    "mask_path": mask_match,
+                    "warnings_json": json.dumps(meta.warnings),
+                    "status": "OK",
+                    "error": "",
+                }
+            )
+        except Exception as exc:
+            rows.append(
+                {
+                    "filename": fp.name,
+                    "rel_path": str(fp.relative_to(root)),
+                    "abs_path": str(fp),
+                    "format": fp.suffix.lower().lstrip("."),
+                    "status": "ERROR",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    df = pd.DataFrame(rows)
+    out_target = output_path or dataframe_output_path
+    if out_target is not None:
+        out_p = Path(out_target)
+        if out_p.is_dir():
+            out_p = out_p / "manifest.parquet"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.suffix.lower() == ".parquet":
+            df.to_parquet(out_p, index=False)
+        else:
+            df.to_csv(out_p, index=False)
+    return df
+
+
+def freq_mhz_to_fft_bins(
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    fs_hz: Optional[float] = None,
+    n_frames: Optional[int] = None,
+) -> Tuple[int, Optional[int]]:
+    """
+    Convert physical frequency bounds in mHz (`[min_freq_mhz, max_freq_mhz]`) into
+    inclusive lower bin `cutoff_frequency_bin` and exclusive upper bin `max_bin` for rFFT.
+    """
+    if fs_hz is None or fs_hz <= 0 or n_frames is None or n_frames < 2:
+        raise ValueError("Valid `fs_hz > 0` and `n_frames >= 2` are required to convert mHz to FFT bins.")
+    n_bins = int(n_frames) // 2 + 1
+    df_mhz = (float(fs_hz) * 1000.0) / float(n_frames)
+
+    cutoff_bin = 0
+    if min_freq_mhz is not None:
+        cutoff_bin = max(1, min(n_bins - 1, int(math.floor(float(min_freq_mhz) / df_mhz))))
+
+    max_bin: Optional[int] = None
+    if max_freq_mhz is not None:
+        max_bin = max(cutoff_bin + 1, min(n_bins, int(math.ceil(float(max_freq_mhz) / df_mhz)) + 1))
+
+    return cutoff_bin, max_bin
+
+
+def freq_mhz_to_cwt_scales(
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    fs_hz: Optional[float] = None,
+    n_frames: Optional[int] = None,
+    wavelet: Any = "gmw",
+    nv: int = 32,
+) -> Tuple[int, int]:
+    """
+    Convert physical frequency bounds in mHz (`[min_freq_mhz, max_freq_mhz]`) into
+    `ssqueezepy.cwt` scale index bounds `(min_scale, max_scale)` for slicing `Twx[:, min_scale:max_scale, :]`.
+    """
+    if fs_hz is None or fs_hz <= 0 or n_frames is None or n_frames < 2:
+        raise ValueError("Valid `fs_hz > 0` and `n_frames >= 2` are required to convert mHz to CWT scales.")
+
+    from ssqueezepy import cwt
+    from ssqueezepy.experimental import scale_to_freq
+
+    _, scales = cwt(np.ones(int(n_frames), dtype=np.float32), wavelet=wavelet, nv=int(nv))
+    freqs_hz = scale_to_freq(scales, wavelet=wavelet, N=int(n_frames), fs=float(fs_hz))
+    freqs_mhz = np.asarray(freqs_hz, dtype=np.float64) * 1000.0
+
+    mask = np.ones(len(freqs_mhz), dtype=bool)
+    if min_freq_mhz is not None:
+        mask &= freqs_mhz >= float(min_freq_mhz)
+    if max_freq_mhz is not None:
+        mask &= freqs_mhz <= float(max_freq_mhz)
+
+    idx = np.where(mask)[0]
+    if len(idx) == 0:
+        # Closest single scale if bounds fall between discrete scales
+        target_mhz = float(min_freq_mhz if min_freq_mhz is not None else max_freq_mhz or freqs_mhz[len(freqs_mhz) // 2])
+        best = int(np.argmin(np.abs(freqs_mhz - target_mhz)))
+        return best, best + 1
+    return int(idx.min()), int(idx.max()) + 1

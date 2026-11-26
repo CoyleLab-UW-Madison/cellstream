@@ -8,17 +8,12 @@ import pandas as pd
 import torch
 import re
 
+from .utils import scatter_mean_std
+
 def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     """
     Aggregate per-pixel features into per-cell statistics using segmentation masks.
     """
-    try:
-        from torch_scatter import scatter_mean, scatter_std
-    except ImportError:
-        raise ImportError(
-            "torch-scatter is required for single-cell extraction. "
-            "Install it following: https://github.com/rusty1s/pytorch_scatter"
-        )
     # Get spatial dimensions from first feature
     first_feat = feature_maps[list(feature_maps.keys())[0]]
     if first_feat.dim() == 4: # (F, C, X, Y)
@@ -39,11 +34,13 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     def compute_stats(mask_flat, dim_size):
         stats = {}
         for key, val in reshaped_features.items():
-            stats[key] = scatter_mean(val, mask_flat, dim=-1, dim_size=dim_size)
-            stats[f"{key}_sd"] = scatter_std(val, mask_flat, dim=-1, dim_size=dim_size)
+            mean_t, std_t = scatter_mean_std(val, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
+            stats[key] = mean_t
+            stats[f"{key}_sd"] = std_t
 
         if mean_levels_image is not None:
-            stats["levels"] = scatter_mean(reshaped_mean_levels, mask_flat, dim=-1, dim_size=dim_size)
+            lvl_mean, _ = scatter_mean_std(reshaped_mean_levels, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
+            stats["levels"] = lvl_mean
         return stats
 
     results = {}

@@ -49,11 +49,6 @@ def process_stft_image_cellstreams(
     Full STFT-based processing pipeline for a single image stack and mask set.
     Generates a tidy pandas DataFrame containing extracted single-cell trajectories.
     """
-    image = normalize_dims(image, 1)
-
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
-    
     save_full_field = torch_stft_kwargs.pop("save_full_field", False)
     save_raw_timeseries = torch_stft_kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = torch_stft_kwargs.pop("save_processed_timeseries", False)
@@ -63,10 +58,39 @@ def process_stft_image_cellstreams(
     rich_progress = torch_stft_kwargs.pop("rich_progress", None)
     min_area = torch_stft_kwargs.pop("min_area", None)
     dataframe_output_path = torch_stft_kwargs.pop("dataframe_output_path", None)
+    z_policy = torch_stft_kwargs.pop("z_policy", "max")
+    acquisition_metadata = torch_stft_kwargs.pop("acquisition_metadata", None)
+    min_freq_mhz = torch_stft_kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = torch_stft_kwargs.pop("max_freq_mhz", None)
+
+    image = normalize_dims(image, 1, z_policy=z_policy)
     
     if min_area is not None:
         from ..utils import filter_masks_by_area
         masks = filter_masks_by_area(masks, min_area)
+
+    if downsample_by is not None:
+        image = downsample(image, downsample_by)
+        masks = downsample(masks, downsample_by, is_mask=True)
+
+    T = image.shape[0]
+    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
+        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+
+    if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
+        from ..metadata import freq_mhz_to_fft_bins
+
+        n_fft_eff = int(torch_stft_kwargs.get("n_fft", 256))
+        lo_b, hi_b = freq_mhz_to_fft_bins(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=sampling["fs"],
+            n_frames=n_fft_eff,
+        )
+        if min_freq_mhz is not None and min_bin == 0:
+            min_bin = lo_b
+        if max_freq_mhz is not None and hi_b is not None:
+            max_bin = hi_b
 
     if save_processed_timeseries:
         torch_stft_kwargs["return_timeseries"] = True
@@ -88,6 +112,8 @@ def process_stft_image_cellstreams(
         sampling=sampling,
         **torch_stft_kwargs,
     )
+    if acquisition_metadata is not None and isinstance(stft_features.get("_attrs"), dict):
+        stft_features["_attrs"]["acquisition"] = acquisition_metadata
 
     
     # Compile results into a tidy/long-form dataframe using vectorized ops
@@ -183,6 +209,7 @@ def process_stft_image_cellstreams(
             save_processed_timeseries=save_processed_timeseries,
             crop_zarrs=crop_zarrs,
             crop_kwargs=ckw,
+            acquisition_metadata=acquisition_metadata,
         )
         
     # --- Save DataFrame ---
@@ -263,8 +290,18 @@ def process_folder_stft_cellstreams(images_directory, masks_directory, dataframe
                     logger.warning(f" Mask file not found: {mask_path}. Skipping.")
                     continue
                     
-                image = load_image(image_path)
-                masks = load_masks(mask_path)
+                z_policy = kwargs.get("z_policy", "max")
+                ds_by = kwargs.get("downsample_by", None)
+                image, acq_meta = load_image(
+                    image_path,
+                    downsample_by=ds_by,
+                    z_policy=z_policy,
+                    return_metadata=True,
+                )
+                masks = load_masks(mask_path, downsample_by=ds_by, z_policy=z_policy)
+                stft_kw = dict(kwargs)
+                stft_kw["downsample_by"] = None
+                stft_kw["acquisition_metadata"] = acq_meta
                 
                 try:
                     pos_data_for_image = process_stft_image_cellstreams(
@@ -272,7 +309,7 @@ def process_folder_stft_cellstreams(images_directory, masks_directory, dataframe
                         masks,
                         image_filename=image_filename,
                         masks_filename=masks_filename,
-                        **kwargs,
+                        **stft_kw,
                     )
                     if not pos_data_for_image.empty:
                         data.append(pos_data_for_image)

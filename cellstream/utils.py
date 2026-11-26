@@ -11,20 +11,231 @@ import torch.nn.functional as F
 import numpy as np
 from tqdm.auto import tqdm
 
-def normalize_dims(image, channel_dim=1):
+def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
     """
-    Ensure the image tensor is 4D (T, C, X, Y).
-    If 3D, adds a channel dimension at channel_dim.
+    Ensure the image tensor is 4D (T, C, X, Y) (or 5D if z_policy='keep').
+    - 3D (T, X, Y) adds a channel dimension at `channel_dim`.
+    - 4D (T, C, X, Y) is returned unchanged unless `axes` specifies another order.
+    - 5D (T, Z, C, X, Y) is reduced along Z via `z_policy` (default 'max').
+    - Explicit `axes` (e.g. 'TZCYX', 'TZYX', 'ZCYX', 'TCYX', 'TYX', 'CYX', 'YX')
+      permutes and normalizes arbitrary axis orderings deterministically.
     """
+    if not isinstance(image, torch.Tensor):
+        image = torch.as_tensor(image)
+
+    if axes is not None:
+        ax = str(axes).upper().replace("H", "Y").replace("W", "X")
+        if len(ax) != image.dim():
+            raise ValueError(f"axes='{axes}' length ({len(ax)}) does not match tensor ndim ({image.dim()}).")
+        # Map canonical target order T, Z, C, Y, X
+        present = {ch: i for i, ch in enumerate(ax)}
+        if "Y" not in present or "X" not in present:
+            raise ValueError(f"axes='{axes}' must include spatial axes 'Y' and 'X'.")
+
+        order = [present[k] for k in ("T", "Z", "C", "Y", "X") if k in present]
+        t = image.permute(*order)
+        if "T" not in present:
+            t = t.unsqueeze(0)
+        if "Z" not in present:
+            t = t.unsqueeze(1)
+        if "C" not in present:
+            t = t.unsqueeze(2)
+
+        from .zstack import reduce_z_stack
+
+        if t.shape[1] == 1 and str(z_policy).lower() != "keep":
+            return t.squeeze(1)
+        return reduce_z_stack(t, z_policy=z_policy, **z_kwargs)
+
     if image.dim() == 4:
         return image
     elif image.dim() == 3:
         logger.info("Single-channel image detected; adding channel dimension...")
         return image.unsqueeze(channel_dim)
+    elif image.dim() == 5:
+        from .zstack import reduce_z_stack
+
+        return reduce_z_stack(image, z_policy=z_policy, **z_kwargs)
     else:
         raise ValueError(
-            f"Expected image with 3 or 4 dimensions, got {image.dim()}."
+            f"Expected image with 3, 4, or 5 dimensions (or pass `axes`), got {image.dim()}."
         )
+
+
+def scatter_mean_std(
+    src,
+    index,
+    dim=-1,
+    dim_size=None,
+    unbiased=True,
+    empty_fill=0.0,
+):
+    """
+    Pure-PyTorch drop-in replacement for `torch_scatter.scatter_mean` + `scatter_std`.
+
+    Supports broadcastable `index` tensors of any integer dtype (`uint16`, `int32`, `int64`)
+    without forcing a full-tensor `int64` copy up front, and supports custom `empty_fill`
+    (e.g., `float('nan')` for missing tracking frames).
+    """
+    if not isinstance(src, torch.Tensor):
+        src = torch.as_tensor(src)
+    if not isinstance(index, torch.Tensor):
+        index = torch.as_tensor(index)
+
+    src_f = src if src.is_floating_point() else src.float()
+    idx = index.to(device=src_f.device, dtype=torch.long)
+
+    if dim < 0:
+        dim = src_f.dim() + dim
+
+    while idx.dim() < src_f.dim():
+        idx = idx.unsqueeze(0)
+    idx_exp = idx.expand_as(src_f)
+
+    if dim_size is None:
+        dim_size = int(idx.max().item()) + 1 if idx.numel() > 0 else 0
+
+    out_shape = list(src_f.shape)
+    out_shape[dim] = dim_size
+
+    sums = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    counts = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+
+    if dim_size == 0 or src_f.numel() == 0:
+        empty = torch.full(out_shape, empty_fill, dtype=src_f.dtype, device=src_f.device)
+        return empty, empty.clone()
+
+    ones = torch.ones((), dtype=src_f.dtype, device=src_f.device).expand_as(src_f)
+    sums.scatter_add_(dim, idx_exp, src_f)
+    counts.scatter_add_(dim, idx_exp, ones)
+
+    safe_counts = counts.clamp(min=1.0)
+    mean = sums / safe_counts
+
+    centered_sq = (src_f - mean.gather(dim, idx_exp)).square()
+    var_sum = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    var_sum.scatter_add_(dim, idx_exp, centered_sq)
+
+    if unbiased:
+        denom = (counts - 1.0).clamp(min=1.0)
+        std = torch.sqrt(var_sum / denom)
+        std = torch.where(counts > 1.0, std, torch.zeros_like(std))
+    else:
+        std = torch.sqrt(var_sum / safe_counts)
+
+    if empty_fill != 0.0:
+        fill_t = torch.tensor(empty_fill, dtype=src_f.dtype, device=src_f.device)
+        mean = torch.where(counts > 0.0, mean, fill_t)
+        std = torch.where(counts > 0.0, std, fill_t)
+    else:
+        mean = torch.where(counts > 0.0, mean, torch.zeros_like(mean))
+        std = torch.where(counts > 0.0, std, torch.zeros_like(std))
+
+    return mean, std
+
+
+def traces_to_4d(traces, time_dim=-1):
+    """
+    Adapt 1D (T,), 2D (N_cells, T) / (T, N_cells), or 3D (N_cells, C, T) / (T, C, N_cells)
+    single-cell traces into a canonical 4D (T, C, N_cells, 1) float32 tensor so any
+    cellstream spectral/filter/hilbert transform can execute directly on extracted traces.
+    """
+    t = torch.as_tensor(traces, dtype=torch.float32)
+    orig_ndim = t.dim()
+    if orig_ndim == 1:
+        t4 = t.view(-1, 1, 1, 1)
+        meta = {"orig_ndim": 1, "time_dim": 0, "n_cells": 1, "n_channels": 1}
+        return t4, meta
+
+    td = time_dim if time_dim >= 0 else orig_ndim + time_dim
+    if orig_ndim == 2:
+        if td == 0:
+            T, N = t.shape
+            t4 = t.view(T, 1, N, 1)
+        elif td == 1:
+            N, T = t.shape
+            t4 = t.permute(1, 0).contiguous().view(T, 1, N, 1)
+        else:
+            raise ValueError(f"Invalid time_dim={time_dim} for 2D traces.")
+        meta = {"orig_ndim": 2, "time_dim": time_dim, "n_cells": N, "n_channels": 1}
+        return t4, meta
+
+    if orig_ndim == 3:
+        if td == 0:
+            T, C, N = t.shape
+            t4 = t.view(T, C, N, 1)
+        elif td == 2:
+            N, C, T = t.shape
+            t4 = t.permute(2, 1, 0).contiguous().view(T, C, N, 1)
+        elif td == 1:
+            N, T, C = t.shape
+            t4 = t.permute(1, 2, 0).contiguous().view(T, C, N, 1)
+        else:
+            raise ValueError(f"Invalid time_dim={time_dim} for 3D traces.")
+        meta = {"orig_ndim": 3, "time_dim": time_dim, "n_cells": N, "n_channels": C}
+        return t4, meta
+
+    raise ValueError(f"traces_to_4d expects 1D, 2D, or 3D traces, got {orig_ndim}D.")
+
+
+def traces_from_4d(output, trace_meta):
+    """
+    Invert `traces_to_4d` over a tensor or nested feature dictionary produced by
+    `generate_fft_features`, `query_fft_features`, `generate_cwt_image_cellstreams`,
+    `hilbert_transform`, or `apply_fir_filter`.
+    """
+    orig_ndim = trace_meta["orig_ndim"]
+    time_dim = trace_meta["time_dim"]
+    n_cells = trace_meta["n_cells"]
+    n_channels = trace_meta["n_channels"]
+
+    def _unpack_tensor(val: torch.Tensor) -> torch.Tensor:
+        if not isinstance(val, torch.Tensor):
+            return val
+        if val.dim() >= 2 and val.shape[-1] == 1 and val.shape[-2] == n_cells:
+            v = val.squeeze(-1)  # (..., N_cells)
+        else:
+            return val
+
+        if orig_ndim == 1:
+            # Remove N=1 dim and singleton channel dim if present
+            v = v.squeeze(-1)
+            if v.dim() >= 2 and v.shape[1] == 1:
+                v = v.squeeze(1)
+            elif v.dim() == 1 and n_channels == 1:
+                pass
+            return v
+
+        if orig_ndim == 2:
+            # Remove singleton channel dim when it matches (F, 1, N) or (1, N)
+            if v.dim() == 3 and v.shape[1] == 1:
+                v = v.squeeze(1)  # (F_or_T, N)
+            elif v.dim() == 2 and v.shape[0] == 1 and n_cells > 1:
+                v = v.squeeze(0)  # (N,)
+            if time_dim != 0 and v.dim() == 2:
+                v = v.permute(1, 0).contiguous()  # (N, F_or_T)
+            elif time_dim != 0 and v.dim() == 3:
+                v = v.permute(2, 1, 0).contiguous()  # (N, B, T)
+            return v
+
+        # orig_ndim == 3
+        if time_dim != 0:
+            if v.dim() == 3:
+                v = v.permute(2, 1, 0).contiguous()  # (N, C_or_B, F_or_T)
+            elif v.dim() == 2:
+                v = v.permute(1, 0).contiguous()  # (N, C)
+        return v
+
+    def _walk(obj):
+        if isinstance(obj, torch.Tensor):
+            return _unpack_tensor(obj)
+        if isinstance(obj, dict):
+            return {k: (v if k == "_attrs" else _walk(v)) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return type(obj)(_walk(x) for x in obj)
+        return obj
+
+    return _walk(output)
 
 def downsample(tensor, scale, is_mask=False):
     """
@@ -189,10 +400,13 @@ def get_auto_batch_size(
         
     bytes_per_pixel = T * element_size * bytes_per_element_multiplier
     
-    if str(device) == 'cuda' and torch.cuda.is_available():
+    if str(device).startswith('cuda') and torch.cuda.is_available():
         torch.cuda.empty_cache()
-        total_mem = torch.cuda.get_device_properties(0).total_memory
-        available_mem = total_mem - torch.cuda.memory_allocated(0)
+        dev_idx = 0
+        if isinstance(device, torch.device) and device.index is not None:
+            dev_idx = device.index
+        total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
+        available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
     else:
         available_mem = psutil.virtual_memory().available
         
