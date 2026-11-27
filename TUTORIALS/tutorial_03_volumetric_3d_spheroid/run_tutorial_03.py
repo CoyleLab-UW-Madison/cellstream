@@ -3,7 +3,7 @@
 Tutorial 03 Companion Script — 3D Volumetric SPIM Spheroid Analysis (Outside the GUI or --gui)
 
 Usage:
-  # Launch interactive napari + cellstream GUI pre-loaded with Casey's d10 spheroid:
+  # Launch interactive napari + cellstream GUI pre-loaded with the d10 spheroid:
   python run_tutorial_03.py --gui
 
   # Run full headless 3D registration, memory-safe 3D Vocoder, domain segmentation & 3D showcase:

@@ -2,7 +2,7 @@
 """
 Record a 1920x1080 (30 fps, H.264 + 5% lo-fi hip-hop AAC) Call-and-Response
 screencast tutorial driving the real napari-cellstream 5D & 3D Tools GUI on
-Casey's Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF_spim`):
+a Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF_spim`):
 
   Step 1: Smart memory-bounded SPIM load -> grayscale waves in 2D slices & live 3D Volume view
           (`ndisplay`), then Shift+Click spike-free voxel (Z=7, Y=46, X=88) in Pixel Inspector.
@@ -1609,7 +1609,7 @@ def main():
     rec.call_then_act(
         "STEP 1 / 6",
         "Smart 3D SPIM Streaming & Tissue Crop",
-        "Click {cyan:Load 3D / SPIM} to stream Casey's {gold:802-frame, 34-Z} spheroid ({green:d10_s2}) with automatic **tissue cropping** keeping RAM light",
+        "Click {cyan:Load 3D / SPIM} to stream an {gold:802-frame, 34-Z} live spheroid ({green:d10_s2}) with automatic **tissue cropping** keeping RAM light",
         pill_color=(56, 189, 248),
         highlight=sw.load_3d_button,
     )
@@ -1913,6 +1913,7 @@ def main():
     rec.select_combobox_item(sw.tools_3d_combo, "3D Raycast & Turntable", move_s=0.55, post_s=0.25)
     tools3d_mod.raycast_3d_widget.render_mode.value = "cutaway_turntable"
     tools3d_mod.raycast_3d_widget.cmap.value = "turbo"
+    tools3d_mod.raycast_3d_widget.elevation_deg.value = 20.0
     tools3d_mod.raycast_3d_widget.cutaway_deg.value = 90.0
     tools3d_mod.raycast_3d_widget.z_min.value = 4.5
     tools3d_mod.raycast_3d_widget.turntable_frames.value = 36

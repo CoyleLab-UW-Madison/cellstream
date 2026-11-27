@@ -2,7 +2,7 @@
 
 **Video walkthrough:** [tutorial_03_volumetric_3d_spheroid.mp4](./tutorial_03_volumetric_3d_spheroid.mp4)
 
-This tutorial walks through volumetric 5D `(T, Z, C, Y, X)` timeseries analysis using Casey's active Day-10 MCF10A spheroid SPIM acquisition (`d10_s2_starved_EGF`: `802` volumes × `34` Z-planes × `2` channels, `dt = 8.98 s`, `3.87 s` `C02` Z-sweep lag, voxel spacing `2.5 × 0.8125 × 0.8125 um`, `1.3 GB` raw Flamingo TIFF sequence) across all three `cellstream` workflows (**GUI**, **Python**, and **declarative `.toml` CLI**).
+This tutorial walks through volumetric 5D `(T, Z, C, Y, X)` timeseries analysis using an active Day-10 MCF10A spheroid SPIM acquisition (`d10_s2_starved_EGF`: `802` volumes × `34` Z-planes × `2` channels, `dt = 8.98 s`, `3.87 s` `C02` Z-sweep lag, voxel spacing `2.5 × 0.8125 × 0.8125 um`, `1.3 GB` raw Flamingo TIFF sequence) across all three `cellstream` workflows (**GUI**, **Python**, and **declarative `.toml` CLI**).
 
 ## Dataset Preparation
 
@@ -17,7 +17,7 @@ python prepare_tutorial_03_data.py
 ## Contents
 
 - `tutorial_03_volumetric_3d_spheroid.mp4` — Call-and-Response GUI tutorial video (`1920×1080`, 30 fps)
-- `prepare_tutorial_03_data.py` — Builds the local 802-frame, 34-Z-plane Flamingo SPIM directory preserving Casey's `d10_s2_starved_EGF` physics, lag, dark offset, and 3D specimen drift
+- `prepare_tutorial_03_data.py` — Builds the local 802-frame, 34-Z-plane Flamingo SPIM directory preserving the `d10_s2_starved_EGF` physics, lag, dark offset, and 3D specimen drift
 - `run_tutorial_03.py` — Standalone/post-GUI 5D workflow (`--gui` preloads `napari` + `3D Tools`, or headless generates 3D registration CSV, domain table, optical slice comparison & 4-panel 3D showcase)
 - `tutorial_03_pipeline.toml` & `tutorial_03_hooks.py` — Declarative CLI pipeline (`ingest` → `register` → `lag_align` → `vocoder` → `segment_domains` → `coupled_cwt` → `viz3d` → `custom` cohort report hook)
 - `record_tutorial_03_video.py` — Headless `napari-cellstream` automation script that rendered `tutorial_03_volumetric_3d_spheroid.mp4`

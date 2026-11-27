@@ -235,24 +235,23 @@ def render_optical_slice_fm(
 
 def _camera_rotation_matrix(azimuth_deg: float, elevation_deg: float) -> torch.Tensor:
     """
-    Build 3x3 rotation matrix `R` mapping camera coordinates `(x_c, y_c, z_c)`
-    to object `(x_o, y_o, z_o)` coordinates, with camera looking along `+z_c`.
+    Build 3x3 right-handed rotation matrix `R` mapping camera coordinates `(x_c, y_c, z_c)`
+    (`x_c` right, `y_c` down so `-y_c` is +Z up, `z_c` front-to-back ray depth)
+    to object `(x_o, y_o, z_o)` coordinates, with `elevation_deg` measured above the XY horizon.
     """
     az = math.radians(float(azimuth_deg))
-    el = math.radians(float(elevation_deg))
+    el = math.radians(max(-89.0, min(89.0, float(elevation_deg))))
     ca, sa = math.cos(az), math.sin(az)
     ce, se = math.cos(el), math.sin(el)
 
-    # Rotate around Z (azimuth), then tilt around camera X (elevation)
-    rz = torch.tensor(
-        [[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]],
+    return torch.tensor(
+        [
+            [-sa, se * ca, -ce * ca],
+            [ca, se * sa, -ce * sa],
+            [0.0, -ce, -se],
+        ],
         dtype=torch.float32,
     )
-    rx = torch.tensor(
-        [[1.0, 0.0, 0.0], [0.0, ce, -se], [0.0, se, ce]],
-        dtype=torch.float32,
-    )
-    return rz @ rx
 
 
 def render_volumetric_raycast(
@@ -263,15 +262,16 @@ def render_volumetric_raycast(
     domain_values: Optional[Union[Dict[int, float], Sequence[float], np.ndarray]] = None,
     voxel_um: Tuple[float, float, float] = (2.5, 0.8, 0.8),
     azimuth_deg: float = -24.0,
-    elevation_deg: float = 22.0,
+    elevation_deg: float = 20.0,
     mode: str = "full",
     cutaway_deg: float = 90.0,
+    cutaway_azimuth_deg: Optional[float] = None,
     z_cut_frac: float = 0.25,
     cmap: str = "turbo",
     vmin: Optional[float] = None,
     vmax: Optional[float] = None,
     weight_thresh: float = 3.5,
-    extinction: float = 0.14,
+    extinction: float = 0.22,
     shade_strength: float = 0.35,
     max_grid_size: int = 160,
     bg_rgb: Tuple[float, float, float] = (0.04, 0.06, 0.09),
@@ -373,12 +373,15 @@ def render_volumetric_raycast(
 
     R = _camera_rotation_matrix(azimuth_deg=azimuth_deg, elevation_deg=elevation_deg)
     if mode_l == "cutaway":
-        # Direction from specimen center toward camera (`z_c = -1`) in object coordinates
-        cam_front = R @ torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32)
-        front_az_deg = math.degrees(math.atan2(float(cam_front[1].item()), float(cam_front[0].item())))
+        if cutaway_azimuth_deg is not None:
+            wedge_az_deg = float(cutaway_azimuth_deg)
+        else:
+            # Direction from specimen center toward camera (`z_c = -1`) in object coordinates
+            cam_front = R @ torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32)
+            wedge_az_deg = math.degrees(math.atan2(float(cam_front[1].item()), float(cam_front[0].item())))
         kept = apply_cutaway_wedge_mask(
             (alpha_np > 0.05),
-            azimuth_deg=front_az_deg,
+            azimuth_deg=wedge_az_deg,
             wedge_deg=cutaway_deg,
             z_cut_frac=z_cut_frac,
         )
@@ -390,7 +393,7 @@ def render_volumetric_raycast(
     ).unsqueeze(0).float()
 
     S = max(D, H, W)
-    scale_aspect = torch.tensor([float(S) / float(W), float(S) / float(H), float(S) / float(D)], dtype=torch.float32)
+    scale_aspect = 1.10 * torch.tensor([float(S) / float(W), float(S) / float(H), float(S) / float(D)], dtype=torch.float32)
     M = torch.diag(scale_aspect) @ R
     theta = torch.zeros((1, 3, 4), dtype=torch.float32)
     theta[0, :3, :3] = M
@@ -479,9 +482,10 @@ def save_volumetric_showcase_card(
         domain_labels_zyx=domain_labels_zyx,
         voxel_um=voxel_um,
         azimuth_deg=35.0,
-        elevation_deg=24.0,
+        elevation_deg=20.0,
         mode="cutaway",
         cutaway_deg=90.0,
+        cutaway_azimuth_deg=35.0,
         cmap="turbo",
         weight_thresh=z_min,
         max_grid_size=max_grid_size,

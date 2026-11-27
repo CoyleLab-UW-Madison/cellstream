@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
 Build the local Flamingo SPIM multi-TIFF sequence folder (`d10_s2_starved_EGF_spim/`)
-from Casey's Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF`) on researchdrive,
+from an archived Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF`),
 preserving all 802 timepoints, 34 Z-planes, 2 spectral channels (C01=MinD carrier,
 C02=ERK reporter with 3.87 s sequential Z-sweep lag), physical voxel geometry
 (dz=2.5 um, dxy=0.8125 um, dt=8.98 s), dark offset (95 AU), hydrogel border
 (for `auto_crop_tissue` demo), and the exact measured 3D (dZ, dY, dX) SPIM drift.
 
-Falls back cleanly via `--synthetic-fallback` if `/mnt/researchdrive/...` is unavailable.
+Falls back cleanly via `--synthetic-fallback` if no local researchdrive archive is available.
 """
 
 from __future__ import annotations
@@ -15,10 +15,12 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
 import time
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -33,12 +35,24 @@ if str(REPO_CS) not in sys.path:
 from cellstream.registration import apply_shifts_to_volume_3d
 from cellstream.spectral import shift_channel_lag_fourier
 
-CASEY_BASE = Path("/mnt/researchdrive/General/Casey/analysis_2026_11_20_july_cohorts")
-CASEY_ZARR = CASEY_BASE / "registered_pooled_zarrs" / "d10_s2_starved_EGF_reg3d_pool4_uint16.zarr"
-CASEY_SHIFTS = CASEY_BASE / "data" / "d10_s2_starved_EGF" / "d10_s2_starved_EGF_reg3d_shifts.csv"
-CASEY_META = CASEY_BASE / "data" / "d10_s2_starved_EGF" / "meta.json"
-
 DEFAULT_OUT_DIR = TUTORIAL_DIR / "d10_s2_starved_EGF_spim"
+
+
+def _resolve_archive_paths(archive_dir: Optional[Path] = None) -> Optional[tuple[Path, Path, Path]]:
+    candidates = []
+    if archive_dir is not None:
+        candidates.append(Path(archive_dir))
+    env_dir = os.environ.get("CELLSTREAM_SPIM_ARCHIVE", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend(sorted(Path("/mnt/researchdrive/General").glob("*/analysis_2026_11_20_july_cohorts")))
+    for base in candidates:
+        zarr_p = base / "registered_pooled_zarrs" / "d10_s2_starved_EGF_reg3d_pool4_uint16.zarr"
+        sh_p = base / "data" / "d10_s2_starved_EGF" / "d10_s2_starved_EGF_reg3d_shifts.csv"
+        meta_p = base / "data" / "d10_s2_starved_EGF" / "meta.json"
+        if zarr_p.exists() and sh_p.exists() and meta_p.exists():
+            return zarr_p, sh_p, meta_p
+    return None
 
 
 def _write_spim_metadata_files(
@@ -99,13 +113,19 @@ def _write_single_t_worker(args):
     tifffile.imwrite(str(p2), vol_c1_u16, compression="zlib", compressionargs={"level": 1})
 
 
-def build_from_casey_archive(out_dir: Path, max_frames: int = 802, pad_yx: tuple[int, int] = (20, 24)) -> None:
+def build_from_archive(
+    out_dir: Path,
+    archive_paths: tuple[Path, Path, Path],
+    max_frames: int = 802,
+    pad_yx: tuple[int, int] = (20, 24),
+) -> None:
     import zarr
 
     t_start = time.time()
-    meta = json.loads(CASEY_META.read_text(encoding="utf-8"))
-    shifts_df = pd.read_csv(CASEY_SHIFTS)
-    zarr_arr = zarr.open(str(CASEY_ZARR), mode="r")
+    zarr_path, shifts_path, meta_path = archive_paths
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    shifts_df = pd.read_csv(shifts_path)
+    zarr_arr = zarr.open(str(zarr_path), mode="r")
 
     T_all, C, Z, H0, W0 = zarr_arr.shape
     T = min(int(max_frames), int(T_all))
@@ -118,7 +138,7 @@ def build_from_casey_archive(out_dir: Path, max_frames: int = 802, pad_yx: tuple
     lag_c2_s = float(meta.get("lag_c2_minus_c1_s", 3.87))
 
     print(
-        f"[prepare] Streaming Casey d10_s2 Zarr {(T, C, Z, H0, W0)} in uint16 chunks...",
+        f"[prepare] Streaming d10_s2 archive Zarr {(T, C, Z, H0, W0)} in uint16 chunks...",
         flush=True,
     )
     arr_tczyx = np.empty((T, C, Z, H0, W0), dtype=np.uint16)
@@ -255,11 +275,13 @@ def main():
     parser = argparse.ArgumentParser(description="Prepare Flamingo SPIM 5D tutorial dataset for Tutorial 03.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help="Output SPIM directory.")
     parser.add_argument("--max-frames", type=int, default=802, help="Max timepoints to export (default: all 802).")
+    parser.add_argument("--archive-dir", type=Path, default=None, help="Optional cohort archive directory.")
     parser.add_argument("--synthetic-fallback", action="store_true", help="Force synthetic spheroid generation.")
     args = parser.parse_args()
 
-    if not args.synthetic_fallback and CASEY_ZARR.exists() and CASEY_SHIFTS.exists() and CASEY_META.exists():
-        build_from_casey_archive(args.out, max_frames=args.max_frames)
+    archive_paths = None if args.synthetic_fallback else _resolve_archive_paths(args.archive_dir)
+    if archive_paths is not None:
+        build_from_archive(args.out, archive_paths=archive_paths, max_frames=args.max_frames)
     else:
         build_synthetic_fallback(args.out)
 
