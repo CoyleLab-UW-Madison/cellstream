@@ -99,6 +99,33 @@ WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
             {"type": "vocoder"},
         ],
     },
+    "volumetric_3d": {
+        "description": "Full 3D volumetric/lightsheet pipeline: SPIM ingestion, 3D (dZ,dY,dX) reg, lag-restored waves, 3D FM barcodes, 4D tracking & viz3d.",
+        "defaults": {
+            "carrier_channel": 0,
+            "responder_channel": 1,
+            "min_freq_mhz": 12.0,
+            "max_freq_mhz": 48.0,
+            "auto_crop_tissue": True,
+            "register": True,
+            "temporal_block_s": 30.0,
+            "align_channel_lag": True,
+            "segment_isofreq": True,
+            "z_thresh": 4.5,
+            "track_domains_4d": True,
+            "quantify_coupling": True,
+            "render_showcase": True,
+        },
+        "jobs": [
+            {"type": "manifest"},
+            {"type": "volumetric_3d"},
+        ],
+    },
+}
+
+PRESET_ALIASES = {
+    "spheroid_3d": "volumetric_3d",
+    "lightsheet_3d": "volumetric_3d",
 }
 
 
@@ -128,7 +155,7 @@ def get_workflow_template(
     overrides: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render a commented, ready-to-run TOML configuration string for `name`."""
-    key = str(name).strip().lower()
+    key = PRESET_ALIASES.get(str(name).strip().lower(), str(name).strip().lower())
     if key not in WORKFLOW_PRESETS:
         valid = ", ".join(sorted(WORKFLOW_PRESETS.keys()))
         raise ValueError(f"Unknown workflow preset '{name}'. Valid presets: {valid}")
@@ -195,7 +222,7 @@ def expand_preset_config(config: Dict[str, Any]) -> Dict[str, Any]:
     if not preset_name:
         return out
 
-    key = str(preset_name).strip().lower()
+    key = PRESET_ALIASES.get(str(preset_name).strip().lower(), str(preset_name).strip().lower())
     if key not in WORKFLOW_PRESETS:
         valid = ", ".join(sorted(WORKFLOW_PRESETS.keys()))
         raise ValueError(f"Unknown workflow preset '{preset_name}'. Valid presets: {valid}")

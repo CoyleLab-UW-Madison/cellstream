@@ -17,6 +17,7 @@ from . import zstack
 from . import utils
 from . import analysis
 from . import viz
+from . import viz3d
 from . import image
 
 # Specialized transform/processing modules
@@ -43,6 +44,7 @@ from .io import (
     load_zarr,
     write_to_zarr,
     write_unified_zarr,
+    export_imagej_hyperstack,
     save_dataframe_safely,
     load_dataframe_safely,
     TorchZarrStore,
@@ -58,7 +60,7 @@ from .metadata import (
     build_folder_manifest,
     rasterize_dmd_rois,
 )
-from .registration import register_wave_safe, warp_label_masks
+from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
 from .spectral import generate_vocoder_features, compute_piecewise_coupled_cwt
 from .runner import run_pipeline
 from .workflows import list_workflow_templates, write_workflow_template
@@ -77,6 +79,7 @@ from .utils import (
 )
 from .analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
 from .viz import color_by_axis, patch_napari_for_torch, map_data_onto_mask
+from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
 from .phase import winding_number
 from .spatial import crop_zarr_from_masks, paint_masks_with_property
 
@@ -87,6 +90,7 @@ __all__ = [
     "utils",
     "analysis",
     "viz",
+    "viz3d",
     "image",
     "fft",
     "cwt",
@@ -107,6 +111,7 @@ __all__ = [
     "load_zarr",
     "write_to_zarr",
     "write_unified_zarr",
+    "export_imagej_hyperstack",
     "save_dataframe_safely",
     "load_dataframe_safely",
     "TorchZarrStore",
@@ -120,6 +125,7 @@ __all__ = [
     "build_folder_manifest",
     "rasterize_dmd_rois",
     "register_wave_safe",
+    "register_wave_safe_3d",
     "warp_label_masks",
     "generate_vocoder_features",
     "compute_piecewise_coupled_cwt",
@@ -144,6 +150,9 @@ __all__ = [
     "map_data_onto_mask",
     "color_by_axis",
     "patch_napari_for_torch",
+    "render_optical_slice_fm",
+    "render_volumetric_raycast",
+    "save_volumetric_showcase_card",
     "winding_number",
     "crop_zarr_from_masks",
     "paint_masks_with_property",

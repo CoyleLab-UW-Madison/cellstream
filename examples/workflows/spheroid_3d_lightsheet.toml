@@ -1,0 +1,26 @@
+# 3D Volumetric Lightsheet / Confocal Spheroid Restoration, Spectral Barcodes & Renderings
+# Handles Flamingo SPIM multi-TIFF sequences, 3D (dZ, dY, dX) wave-safe registration,
+# lag-compensated 4-channel wave hyperstacks, 3D FM barcode segmentation, 4D domain tracking,
+# null-verified coupling bursts, and 2x2 Beer-Lambert volumetric showcase rendering.
+# Run with: cellstream run examples/workflows/spheroid_3d_lightsheet.toml
+
+preset = "volumetric_3d"
+
+[defaults]
+images = "./spim_volumes"
+output = "./results_spheroid_3d"
+carrier_channel = 0
+responder_channel = 1
+min_freq_mhz = 12.0
+max_freq_mhz = 48.0
+auto_crop_tissue = true
+register = true
+temporal_block_s = 30.0
+align_channel_lag = true
+export_imagej_hyperstack = true
+write_ijm = true
+segment_isofreq = true
+z_thresh = 4.5
+track_domains_4d = true
+quantify_coupling = true
+render_showcase = true

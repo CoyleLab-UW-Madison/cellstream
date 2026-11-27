@@ -15,12 +15,14 @@ from .templates import (
     write_workflow_template,
 )
 from .vocoder_atlas import run_vocoder_atlas_workflow
+from .volumetric_3d import run_volumetric_3d_workflow
 from .wave_navigator import run_wave_navigator_workflow
 
 __all__ = [
     "run_carrier_coupling_workflow",
     "run_opto_triage_workflow",
     "run_vocoder_atlas_workflow",
+    "run_volumetric_3d_workflow",
     "run_wave_navigator_workflow",
     "WORKFLOW_PRESETS",
     "list_workflow_templates",

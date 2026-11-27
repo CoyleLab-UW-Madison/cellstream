@@ -9,6 +9,9 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
+from scipy import ndimage as ndi
+from skimage import filters as sk_filters
 import torch
 import torch.nn.functional as F
 
@@ -284,3 +287,133 @@ def project_spectral_across_z(
         elif isinstance(ch_val, torch.Tensor) and ch_key == "timeseries":
             out_nested[ch_key] = torch.stack([s[ch_key] for s in slices], dim=0).max(dim=0).values
     return out_nested
+
+
+def estimate_dark_offset(
+    sample_vol: Union[torch.Tensor, np.ndarray],
+    percentile: float = 1.0,
+) -> float:
+    """
+    Estimate baseline camera dark offset (AU) from a low quantile of voxel intensities.
+    """
+    arr = sample_vol.detach().cpu().numpy() if isinstance(sample_vol, torch.Tensor) else np.asarray(sample_vol)
+    vals = arr.astype(np.float32, copy=False).ravel()
+    finite = vals[np.isfinite(vals)]
+    if finite.size == 0:
+        return 0.0
+    if finite.size > 2_000_000:
+        stride = max(1, finite.size // 500_000)
+        finite = finite[::stride]
+    val = float(np.percentile(finite, float(percentile)))
+    return max(0.0, val)
+
+
+def find_tissue_bbox_3d(
+    sample_vol: Union[torch.Tensor, np.ndarray],
+    dark_offset: Optional[float] = None,
+    margin_xy_px: int = 16,
+    multiple_of: int = 4,
+) -> Tuple[int, int, int, int]:
+    """
+    Automatically detect the tight tissue `(y0, y1, x0, x1)` XY bounding box
+    around a 3D specimen in a `(..., Y, X)` volume with Otsu foreground segmentation,
+    padded by `margin_xy_px` and snapped to multiples of `multiple_of`.
+    """
+    arr = sample_vol.detach().cpu().numpy() if isinstance(sample_vol, torch.Tensor) else np.asarray(sample_vol)
+    if arr.ndim < 2:
+        raise ValueError(f"Expected at least 2D array, got shape {arr.shape}")
+    H, W = int(arr.shape[-2]), int(arr.shape[-1])
+    offset = estimate_dark_offset(arr) if dark_offset is None else float(dark_offset)
+
+    lead_axes = tuple(range(arr.ndim - 2))
+    mip = np.maximum(arr.astype(np.float32, copy=False) - offset, 0.0)
+    if lead_axes:
+        mip = mip.max(axis=lead_axes)
+
+    smooth = ndi.gaussian_filter(mip, sigma=2.0, mode="nearest")
+    if float(np.ptp(smooth)) <= 1e-6:
+        return (0, H, 0, W)
+
+    try:
+        thr = float(sk_filters.threshold_otsu(smooth))
+    except Exception:
+        thr = float(np.percentile(smooth, 75.0))
+
+    fg = smooth > thr
+    fg = ndi.binary_fill_holes(fg)
+    lbl, n_lbl = ndi.label(fg)
+    if n_lbl > 1:
+        counts = np.bincount(lbl.ravel())[1:]
+        keep_ids = np.where(counts >= 16)[0] + 1
+        if len(keep_ids) > 0:
+            fg = np.isin(lbl, keep_ids)
+
+    ys, xs = np.where(fg)
+    if len(ys) == 0:
+        return (0, H, 0, W)
+
+    pad = max(0, int(margin_xy_px))
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(H, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(W, int(xs.max()) + 1 + pad)
+
+    m = max(1, int(multiple_of))
+    if m > 1:
+        def _snap_span(a: int, b: int, lim: int) -> Tuple[int, int]:
+            span = b - a
+            rem = span % m
+            if rem != 0:
+                grow = m - rem
+                a_new = max(0, a - grow // 2)
+                b_new = min(lim, a_new + span + grow)
+                a_new = max(0, b_new - ((b_new - a_new) // m) * m)
+                if b_new - a_new < m and lim >= m:
+                    b_new = min(lim, a_new + m)
+                    a_new = max(0, b_new - m)
+                return a_new, b_new
+            return a, b
+
+        y0, y1 = _snap_span(y0, y1, H)
+        x0, x1 = _snap_span(x0, x1, W)
+
+    return (int(y0), int(y1), int(x0), int(x1))
+
+
+def pool_volume_xy(
+    vol: Union[torch.Tensor, np.ndarray],
+    pool_factor: int = 4,
+    dark_offset: float = 0.0,
+    crop_box_yx: Optional[Tuple[int, int, int, int]] = None,
+) -> torch.Tensor:
+    """
+    Optionally crop XY to `crop_box_yx = (y0, y1, x0, x1)`, subtract `dark_offset`,
+    and apply average XY pooling by `pool_factor` while preserving all Z planes untouched.
+    Supports 3D `(T, Y, X)`, 4D `(T, C, Y, X)`, and 5D `(T, Z, C, Y, X)` tensors.
+    """
+    t_vol = torch.as_tensor(np.asarray(vol) if not isinstance(vol, torch.Tensor) else vol).float()
+    if t_vol.dim() < 2:
+        raise ValueError(f"Expected >= 2D tensor, got shape {tuple(t_vol.shape)}")
+
+    if crop_box_yx is not None:
+        y0, y1, x0, x1 = [int(v) for v in crop_box_yx]
+        t_vol = t_vol[..., y0:y1, x0:x1]
+
+    if float(dark_offset) > 0.0:
+        t_vol = (t_vol - float(dark_offset)).clamp(min=0.0)
+
+    pf = int(pool_factor)
+    if pf <= 1:
+        return t_vol
+
+    H, W = int(t_vol.shape[-2]), int(t_vol.shape[-1])
+    h_use = (H // pf) * pf
+    w_use = (W // pf) * pf
+    if h_use == 0 or w_use == 0:
+        raise ValueError(f"Volume XY shape {(H, W)} is smaller than pool_factor={pf}.")
+    if h_use != H or w_use != W:
+        t_vol = t_vol[..., :h_use, :w_use]
+
+    lead_shape = t_vol.shape[:-2]
+    pooled = F.avg_pool2d(t_vol.reshape(-1, 1, h_use, w_use), kernel_size=pf, stride=pf)
+    return pooled.reshape(*lead_shape, h_use // pf, w_use // pf)

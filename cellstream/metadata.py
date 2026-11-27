@@ -947,6 +947,322 @@ def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
         )
 
 
+_SPIM_TC_RE_T = re.compile(r"_t(\d+)")
+_SPIM_TC_RE_C = re.compile(r"_C(\d+)")
+
+
+def is_spim_sequence_dir(path: Union[str, Path]) -> bool:
+    """
+    Return True if `path` is a non-Zarr directory containing Flamingo/SPIM
+    metadata (`Workflow.txt` / `FlamingoMetaData.txt`) with time-indexed TIFFs
+    or at least 2 `_t..._C...` light-sheet TIFF stacks.
+    """
+    p = Path(path)
+    if not p.exists() or not p.is_dir() or p.suffix.lower() == ".zarr":
+        return False
+    if (p / ".zarray").exists() or (p / ".zgroup").exists() or (p / "zarr.json").exists():
+        return False
+
+    has_meta_txt = (p / "Workflow.txt").exists() or (p / "FlamingoMetaData.txt").exists()
+    spim_tifs = 0
+    try:
+        for child in p.iterdir():
+            if not child.is_file() or child.name.startswith("._"):
+                continue
+            nl = child.name.lower()
+            if "_masks" in nl or child.suffix.lower() not in (".tif", ".tiff"):
+                continue
+            if _SPIM_TC_RE_T.search(child.name) and _SPIM_TC_RE_C.search(child.name):
+                spim_tifs += 1
+                if (has_meta_txt and spim_tifs >= 1) or spim_tifs >= 2:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def discover_spim_timepoints(
+    path: Union[str, Path],
+) -> Tuple[List[int], List[str], List[List[Path]], int]:
+    """
+    Scan a Flamingo/SPIM sequence directory for `_t<idx>_..._C<ch>.tif` volumes.
+    Skips incomplete timepoints where any expected channel is missing.
+
+    Returns
+    -------
+    (valid_t_ids, c_tags, frame_paths_T_by_C, n_incomplete_skipped)
+    """
+    p = Path(path)
+    if not p.exists() or not p.is_dir():
+        raise FileNotFoundError(f"SPIM directory not found: {p}")
+
+    data_map: Dict[int, Dict[str, Path]] = {}
+    all_c_tags = set()
+    for fp in sorted(p.iterdir()):
+        if not fp.is_file() or fp.name.startswith("._"):
+            continue
+        if "_masks" in fp.name.lower() or fp.suffix.lower() not in (".tif", ".tiff"):
+            continue
+        mt = _SPIM_TC_RE_T.search(fp.name)
+        mc = _SPIM_TC_RE_C.search(fp.name)
+        if not (mt and mc):
+            continue
+        t_val = int(mt.group(1))
+        c_tag = f"C{mc.group(1)}"
+        data_map.setdefault(t_val, {})[c_tag] = fp
+        all_c_tags.add(c_tag)
+
+    c_tags = sorted(all_c_tags)
+    if not c_tags or not data_map:
+        raise FileNotFoundError(f"No valid SPIM `_t*_C*.tif` stacks found in {p}")
+
+    valid_t_ids: List[int] = []
+    frame_paths: List[List[Path]] = []
+    n_incomplete = 0
+    for t_val in sorted(data_map.keys()):
+        ch_dict = data_map[t_val]
+        if all(ct in ch_dict for ct in c_tags):
+            valid_t_ids.append(t_val)
+            frame_paths.append([ch_dict[ct] for ct in c_tags])
+        else:
+            n_incomplete += 1
+
+    if not valid_t_ids:
+        raise ValueError(f"No complete timepoints (containing all channels {c_tags}) found in {p}")
+
+    return valid_t_ids, c_tags, frame_paths, n_incomplete
+
+
+def _safe_num(val: Optional[str]) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().replace(",", "")
+    if not s:
+        return None
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
+
+
+def _parse_dd_hh_mm_ss(val: Optional[str]) -> Optional[float]:
+    if not val:
+        return None
+    parts = [p.strip() for p in str(val).strip().split(":")]
+    if len(parts) != 4:
+        return None
+    try:
+        d, h, m, s = [float(x) for x in parts]
+        return float(d * 86400.0 + h * 3600.0 + m * 60.0 + s)
+    except ValueError:
+        return None
+
+
+def _parse_kv_settings_text(text: str) -> Dict[str, str]:
+    """Parse Flamingo `key = value` settings blocks (preserving last non-empty value per key)."""
+    out: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        if "=" not in raw_line:
+            continue
+        k, v = raw_line.split("=", 1)
+        k_clean = k.strip()
+        v_clean = v.strip()
+        if k_clean:
+            if k_clean not in out or v_clean:
+                out[k_clean] = v_clean
+    return out
+
+
+def _inspect_spim_dir(path: Path) -> AcquisitionMetadata:
+    import tifffile
+
+    valid_t_ids, c_tags, frame_paths, n_incomplete = discover_spim_timepoints(path)
+    T = len(valid_t_ids)
+    C = len(c_tags)
+
+    # Inspect first volume header without reading pixel payload
+    first_tif = frame_paths[0][0]
+    with tifffile.TiffFile(str(first_tif)) as tf:
+        series = tf.series[0]
+        s_shape = tuple(int(x) for x in series.shape)
+        dtype_str = str(series.dtype)
+        if len(s_shape) == 3:
+            Z, Y, X = s_shape
+        elif len(s_shape) == 2:
+            Z, Y, X = 1, s_shape[0], s_shape[1]
+        else:
+            Z = int(s_shape[-3]) if len(s_shape) >= 3 else 1
+            Y = int(s_shape[-2])
+            X = int(s_shape[-1])
+
+    file_size_bytes = sum(fp.stat().st_size for row in frame_paths for fp in row if fp.exists())
+
+    wf_kv: Dict[str, str] = {}
+    wf_text = ""
+    wf_path = path / "Workflow.txt"
+    if wf_path.exists():
+        wf_text = wf_path.read_text(encoding="utf-8", errors="ignore")
+        wf_kv = _parse_kv_settings_text(wf_text)
+    else:
+        settings_files = sorted(path.glob("*_Settings.txt"))
+        if settings_files:
+            wf_text = settings_files[0].read_text(encoding="utf-8", errors="ignore")
+            wf_kv = _parse_kv_settings_text(wf_text)
+
+    fm_kv: Dict[str, str] = {}
+    fm_path = path / "FlamingoMetaData.txt"
+    if fm_path.exists():
+        fm_kv = _parse_kv_settings_text(fm_path.read_text(encoding="utf-8", errors="ignore"))
+
+    timing_kv: Dict[str, str] = {}
+    timing_files = sorted(path.glob("*_ImageTiming.txt"))
+    if timing_files:
+        timing_kv = _parse_kv_settings_text(timing_files[0].read_text(encoding="utf-8", errors="ignore"))
+
+    voxel_um: Dict[str, Optional[float]] = {"z": None, "y": None, "x": None}
+    dz_val = _safe_num(wf_kv.get("Plane spacing (um)") or fm_kv.get("StepSizeZ"))
+    if dz_val and dz_val > 0:
+        voxel_um["z"] = dz_val
+
+    px_x = _safe_num(fm_kv.get("Pixel size") or fm_kv.get("StepSizeX"))
+    px_y = _safe_num(fm_kv.get("Pixel size") or fm_kv.get("StepSizeY"))
+    eff_mag: Optional[float] = None
+    obj_mag = _safe_num(fm_kv.get("Objective lens magnification"))
+    tl_design = _safe_num(fm_kv.get("Tube lens design focal length (mm)"))
+    tl_actual = _safe_num(fm_kv.get("Tube lens length (mm)"))
+    if obj_mag and tl_design and tl_actual and tl_design > 0:
+        eff_mag = obj_mag * (tl_actual / tl_design)
+    elif obj_mag:
+        eff_mag = obj_mag
+    elif fm_kv.get("Name"):
+        m_mag = re.search(r"(\d+(?:\.\d+)?)\s*x", fm_kv["Name"], flags=re.IGNORECASE)
+        if m_mag:
+            eff_mag = float(m_mag.group(1))
+
+    camera_name = str(timing_kv.get("camera") or fm_kv.get("Detector model") or "").strip()
+    if (px_x is None or px_y is None) and eff_mag and eff_mag > 0:
+        # Flamingo pco.panda 4.2 / sCMOS native 6.5 um detector pixel pitch
+        est_xy = round(6.5 / float(eff_mag), 6)
+        px_x = px_x if px_x is not None else est_xy
+        px_y = px_y if px_y is not None else est_xy
+    voxel_um["x"] = px_x
+    voxel_um["y"] = px_y
+
+    # Parse active lasers & illumination path
+    lasers_info: List[Dict[str, Any]] = []
+    if wf_text:
+        for line in wf_text.splitlines():
+            m_las = re.search(r"Laser\s+.*?(\d+\s*nm).*?=\s*([0-9.,]+)\s+([01])", line, flags=re.IGNORECASE)
+            if m_las:
+                wl = re.sub(r"\s+", "", m_las.group(1))
+                pwr = float(m_las.group(2).replace(",", ""))
+                active = int(m_las.group(3)) == 1
+                if active:
+                    lasers_info.append({"wavelength": wl, "power_pct": pwr})
+
+    if len(lasers_info) == C and C > 0:
+        channel_names = [item["wavelength"] for item in lasers_info]
+    else:
+        channel_names = list(c_tags)
+
+    illum_side = ""
+    if "ON" in str(wf_kv.get("Left path", "")).upper():
+        illum_side = "I0"
+    elif "ON" in str(wf_kv.get("Right path", "")).upper():
+        illum_side = "I1"
+
+    # Timing and sequential Z-sweep inter-channel lag
+    stack_acq_us = _safe_num(timing_kv.get("stack acquisition time (us)"))
+    stack_acq_s = (stack_acq_us / 1e6) if (stack_acq_us and stack_acq_us > 0) else None
+    interval_s = _parse_dd_hh_mm_ss(wf_kv.get("Interval (dd:hh:mm:ss)"))
+    duration_cfg_s = _parse_dd_hh_mm_ss(wf_kv.get("Duration (dd:hh:mm:ss)"))
+
+    dt_s: Optional[float] = None
+    if interval_s is not None and interval_s > 0.0:
+        dt_s = interval_s
+    elif T > 1 and duration_cfg_s is not None and duration_cfg_s > 0.0:
+        dt_s = duration_cfg_s / float(T - 1)
+    elif stack_acq_s is not None and stack_acq_s > 0.0:
+        dt_s = stack_acq_s * max(1, C) * 1.15
+    elif T > 1:
+        try:
+            t_steps = [frame_paths[i][0].stat().st_mtime - frame_paths[0][0].stat().st_mtime for i in range(min(T, 6))]
+            diffs = np.diff(np.asarray(t_steps, dtype=np.float64))
+            pos = diffs[diffs > 1e-4]
+            if len(pos) > 0:
+                dt_s = float(np.median(pos))
+        except Exception:
+            dt_s = None
+
+    timestamps_s = [float(i * dt_s) for i in range(T)] if (dt_s and dt_s > 0) else [0.0] * T
+    duration_s = float(max(0, T - 1) * dt_s) if (dt_s and dt_s > 0) else 0.0
+    fs_hz = (1.0 / dt_s) if (dt_s and dt_s > 0) else None
+
+    multi_lasers = str(wf_kv.get("Run stack with multiple lasers on", "false")).strip().lower() == "true"
+    channel_delays_s = [0.0] * C
+    if C > 1 and not multi_lasers:
+        mtimes_t0: List[float] = []
+        try:
+            mtimes_t0 = [fp.stat().st_mtime for fp in frame_paths[0]]
+        except Exception:
+            mtimes_t0 = []
+        for k in range(1, C):
+            lag_k: Optional[float] = None
+            if len(mtimes_t0) == C:
+                dm = float(mtimes_t0[k] - mtimes_t0[0])
+                if dt_s and dt_s > 0 and (0.05 * dt_s <= dm <= 0.95 * dt_s):
+                    lag_k = dm
+            if lag_k is None:
+                if stack_acq_s is not None and dt_s and dt_s > 0:
+                    lag_k = float(k) * max(stack_acq_s, 0.43 * dt_s)
+                elif dt_s and dt_s > 0:
+                    lag_k = float(k) * 0.43 * dt_s
+                elif stack_acq_s is not None:
+                    lag_k = float(k) * stack_acq_s
+            channel_delays_s[k] = round(float(lag_k or 0.0), 4)
+
+    warnings_list: List[str] = []
+    if n_incomplete > 0:
+        warnings_list.append(f"Skipped {n_incomplete} incomplete SPIM timepoint(s) missing one or more channels.")
+    if Z > 1:
+        warnings_list.append(f"Volumetric Z-stack detected (Z={Z}); use volumetric_3d workflow or specify z_policy.")
+    if max((abs(d) for d in channel_delays_s), default=0.0) > 0.15:
+        warnings_list.append(
+            f"Sequential Z-sweep inter-channel delay detected ({channel_delays_s} s); enable lag compensation."
+        )
+
+    return AcquisitionMetadata(
+        source_path=str(path),
+        format="spim_dir",
+        raw_axes="TZCYX",
+        raw_shape=(T, Z, C, Y, X),
+        sizes={"T": T, "Z": Z, "C": C, "Y": Y, "X": X, "P": 1},
+        dtype=dtype_str,
+        file_size_bytes=int(file_size_bytes),
+        dt_s=dt_s,
+        fs_hz=fs_hz,
+        duration_s=duration_s,
+        timestamps_s=timestamps_s,
+        voxel_um=voxel_um,
+        channel_names=channel_names,
+        channel_delays_s=channel_delays_s,
+        objective_mag=eff_mag,
+        camera_name=camera_name,
+        stage_telemetry={
+            "illum_side": illum_side,
+            "lasers": lasers_info,
+            "stack_acq_s": stack_acq_s,
+            "n_incomplete_skipped": n_incomplete,
+            "dark_offset_au": _safe_num(fm_kv.get("Offset")),
+        },
+        epochs=build_epochs_from_pulses([], timestamps_s),
+        warnings=warnings_list,
+    )
+
+
 def _inspect_zarr(path: Path) -> AcquisitionMetadata:
     import zarr
 
@@ -976,12 +1292,25 @@ def _inspect_zarr(path: Path) -> AcquisitionMetadata:
         )
 
     raw_shape = tuple(int(x) for x in arr.shape)
-    raw_axes = "TZCYX"[-len(raw_shape) :]
-    if len(raw_shape) == 4:
+    explicit_axes = None
+    if hasattr(arr, "attrs") and arr.attrs.get("axes"):
+        explicit_axes = str(arr.attrs["axes"]).upper()
+    elif hasattr(z, "attrs") and z.attrs.get("axes"):
+        explicit_axes = str(z.attrs["axes"]).upper()
+
+    if explicit_axes and len(explicit_axes) == len(raw_shape):
+        raw_axes = explicit_axes
+    elif len(raw_shape) == 5:
+        raw_axes = "TCZYX" if (raw_shape[1] <= 6 and raw_shape[2] > 6) else "TZCYX"
+    elif len(raw_shape) == 4:
         raw_axes = "TCYX"
+    else:
+        raw_axes = "TZCYX"[-len(raw_shape) :]
+
     sizes = {"T": 1, "Z": 1, "C": 1, "Y": 1, "X": 1, "P": 1}
     for ax, s in zip(raw_axes, raw_shape):
-        sizes[ax] = int(s)
+        if ax in sizes:
+            sizes[ax] = int(s)
 
     return AcquisitionMetadata(
         source_path=str(path),
@@ -997,7 +1326,7 @@ def _inspect_zarr(path: Path) -> AcquisitionMetadata:
 
 def inspect_file_metadata(path: Union[str, Path]) -> AcquisitionMetadata:
     """
-    Inspect `.nd2`, `.tif`/`.tiff`, or `.zarr` hardware and shape metadata without reading pixel arrays.
+    Inspect `.nd2`, `.tif`/`.tiff`, `.zarr`, or SPIM sequence directory metadata without reading pixel arrays.
     """
     p = Path(path)
     if not p.exists():
@@ -1009,7 +1338,11 @@ def inspect_file_metadata(path: Union[str, Path]) -> AcquisitionMetadata:
         return _inspect_nd2(p, file_size_bytes)
     if ext in (".tif", ".tiff"):
         return _inspect_tiff(p, file_size_bytes)
-    if ext == ".zarr" or p.is_dir():
+    if ext == ".zarr" or (p.is_dir() and ((p / ".zarray").exists() or (p / ".zgroup").exists() or (p / "zarr.json").exists())):
+        return _inspect_zarr(p)
+    if p.is_dir() and is_spim_sequence_dir(p):
+        return _inspect_spim_dir(p)
+    if p.is_dir():
         return _inspect_zarr(p)
     raise ValueError(f"Unsupported file format for metadata inspection: {p}")
 
@@ -1025,6 +1358,7 @@ def build_folder_manifest(
 ) -> pd.DataFrame:
     """
     Build a read-only acquisition manifest DataFrame across a microscopy directory without loading pixel volumes.
+    Treats Flamingo/SPIM `_t..._C...` folders as single logical datasets.
     """
     root = Path(images_directory)
     if not root.exists():
@@ -1032,12 +1366,22 @@ def build_folder_manifest(
 
     ext_set = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions}
     candidates: List[Path] = []
-    if recursive:
+    if root.is_dir() and is_spim_sequence_dir(root):
+        candidates = [root]
+    elif recursive:
         for dirpath, dirnames, filenames in os.walk(root):
             dp = Path(dirpath)
             for dn in list(dirnames):
+                sub = dp / dn
                 if dn.endswith(".zarr") and ".zarr" in ext_set:
-                    candidates.append(dp / dn)
+                    candidates.append(sub)
+                    dirnames.remove(dn)
+                elif (sub / ".zarray").exists() or (sub / ".zgroup").exists() or (sub / "zarr.json").exists():
+                    if ".zarr" in ext_set:
+                        candidates.append(sub)
+                    dirnames.remove(dn)
+                elif is_spim_sequence_dir(sub):
+                    candidates.append(sub)
                     dirnames.remove(dn)
             for fn in sorted(filenames):
                 fp = dp / fn
@@ -1045,7 +1389,7 @@ def build_folder_manifest(
                     candidates.append(fp)
     else:
         for item in sorted(root.iterdir()):
-            if item.suffix.lower() in ext_set:
+            if item.suffix.lower() in ext_set or is_spim_sequence_dir(item):
                 candidates.append(item)
 
     candidates = sorted(set(candidates))

@@ -18,6 +18,7 @@ from . import __version__ as CELLSTREAM_VERSION
 from .io import plan_memory_strategy
 from .metadata import build_folder_manifest, inspect_file_metadata
 from .runner import load_job_config, resolve_job_params, run_pipeline
+from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
 from .workflows.templates import (
     WORKFLOW_PRESETS,
     get_workflow_template,
@@ -52,7 +53,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset name (glp1r_coupling, opto_dmd_triage, stemcell_vocoder, nls_wave_navigator, zstack_3d_waves)."},
+                "preset": {"type": "string", "description": "Preset name (glp1r_coupling, opto_dmd_triage, stemcell_vocoder, nls_wave_navigator, zstack_3d_waves, volumetric_3d)."},
                 "images": {"type": "string", "description": "Images file or directory path."},
                 "output": {"type": "string", "description": "Output directory path."},
                 "masks": {"type": "string", "description": "Optional masks file or directory path."},
@@ -83,6 +84,22 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "dry_run": {"type": "boolean", "default": False, "description": "Validate and print plan without running compute."},
             },
             "required": ["config_path"],
+        },
+    },
+    {
+        "name": "render_3d_volume",
+        "description": "Render an offscreen 3D raycast, 90-degree cutaway wedge, smoked-glass X-ray shell, optical slice, or 2x2 showcase PNG from a spectral3d .zarr store.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zarr_path": {"type": "string", "description": "Path to a .zarr store containing freq_mhz and z_score (or a 3D array)."},
+                "output_png": {"type": "string", "description": "Destination PNG file path."},
+                "mode": {"type": "string", "default": "full", "description": "Render mode: full, cutaway, smoked_glass, slice, or showcase."},
+                "azimuth_deg": {"type": "number", "default": -24.0, "description": "Camera azimuth angle in degrees."},
+                "elevation_deg": {"type": "number", "default": 22.0, "description": "Camera elevation angle in degrees."},
+                "cutaway_deg": {"type": "number", "default": 90.0, "description": "Cutaway wedge opening angle in degrees."},
+            },
+            "required": ["zarr_path", "output_png"],
         },
     },
 ]
@@ -175,6 +192,82 @@ def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             "config_path": str(args["config_path"]),
             "log": buf.getvalue(),
         }
+
+    if name == "render_3d_volume":
+        from .io import load_zarr
+        import matplotlib.image as mpimg
+
+        zarr_p = Path(args["zarr_path"])
+        out_png = Path(args["output_png"])
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        store = load_zarr(str(zarr_p))
+        keys = set(store.keys())
+
+        if "freq_mhz" in keys and "z_score" in keys:
+            freq = store["freq_mhz"].numpy()
+            z_sc = store["z_score"].numpy()
+            struct = store["structural"].numpy() if "structural" in keys else None
+            masks_3d = store["masks_3d"].numpy() if "masks_3d" in keys else None
+        elif "data" in keys:
+            arr = store["data"].numpy()
+            freq = arr
+            z_sc = arr
+            struct = arr
+            masks_3d = None
+        else:
+            first_key = "raw_timeseries" if "raw_timeseries" in keys else next(k for k in store.keys() if k != "_attrs")
+            arr = store[first_key].numpy()
+            if arr.ndim == 5:
+                arr = arr[:, :, 0].mean(axis=0)
+            elif arr.ndim == 4:
+                arr = arr.mean(axis=0)
+            freq = arr
+            z_sc = arr
+            struct = arr
+            masks_3d = None
+
+        attrs = store.attrs
+        voxel_um: tuple = (2.5, 0.8, 0.8)
+        if isinstance(attrs.get("voxel_um"), (list, tuple)) and len(attrs["voxel_um"]) == 3:
+            voxel_um = tuple(float(v) for v in attrs["voxel_um"])
+        elif isinstance(attrs.get("acquisition"), dict):
+            vx = attrs["acquisition"].get("voxel_um") or {}
+            if all(vx.get(ax) is not None for ax in ("z", "y", "x")):
+                voxel_um = (float(vx["z"]), float(vx["y"]), float(vx["x"]))
+
+        mode = str(args.get("mode", "full")).lower()
+        az = float(args.get("azimuth_deg", -24.0))
+        el = float(args.get("elevation_deg", 22.0))
+        cut_deg = float(args.get("cutaway_deg", 90.0))
+
+        if mode == "showcase":
+            save_volumetric_showcase_card(
+                out_png,
+                freq_zyx=freq,
+                z_score_zyx=z_sc,
+                structural_zyx=struct,
+                domain_labels_zyx=masks_3d,
+                voxel_um=voxel_um,
+            )
+        elif mode == "slice":
+            rgb = render_optical_slice_fm(freq, z_sc, structural_zyx=struct)
+            mpimg.imsave(str(out_png), rgb)
+        else:
+            rgb = render_volumetric_raycast(
+                scalar_zyx=freq if mode != "smoked_glass" else z_sc,
+                weight_zyx=z_sc,
+                structural_zyx=struct,
+                domain_labels_zyx=masks_3d,
+                voxel_um=voxel_um,
+                azimuth_deg=az,
+                elevation_deg=el,
+                mode=mode,
+                cutaway_deg=cut_deg,
+                cmap="afmhot" if mode == "smoked_glass" else "turbo",
+            )
+            mpimg.imsave(str(out_png), rgb)
+
+        return {"status": "ok", "mode": mode, "output_png": str(out_png), "voxel_um": list(voxel_um)}
 
     raise ValueError(f"Unknown MCP tool: {name}")
 

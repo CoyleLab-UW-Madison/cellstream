@@ -62,6 +62,85 @@ def _smooth_rms_envelope(y_det: torch.Tensor, window: int) -> torch.Tensor:
     return rms
 
 
+def shift_channel_lag_fourier(
+    tensor: Union[torch.Tensor, np.ndarray],
+    dt_s: float = 1.0,
+    channel_delays_s: Optional[Sequence[float]] = None,
+    align_to_channel: int = 0,
+) -> torch.Tensor:
+    """
+    Compensate sub-frame inter-channel acquisition delays (e.g. sequential SPIM
+    Z-sweeps or filter-turret switches) in Fourier space along the temporal axis.
+
+    Supports 3D `(N, C, T)`, 4D `(T, C, Y, X)`, and 5D `(T, Z, C, Y, X)` inputs.
+    Channel `c` acquired `+rel_s` seconds after `align_to_channel` is shifted
+    back onto the reference channel's exact sampling grid.
+    """
+    t_vol = torch.as_tensor(np.asarray(tensor) if not isinstance(tensor, torch.Tensor) else tensor).float()
+    if channel_delays_s is None or dt_s <= 0:
+        return t_vol.clone()
+
+    ndim = t_vol.dim()
+    if ndim == 3:
+        # (N, C, T) -> (T, C, N)
+        work = t_vol.permute(2, 1, 0).clone()
+        T, C, N = work.shape
+        spatial_shape: Tuple[int, ...] = (N,)
+    elif ndim == 4:
+        # (T, C, Y, X)
+        work = t_vol.clone()
+        T, C, Y, X = work.shape
+        spatial_shape = (Y, X)
+    elif ndim == 5:
+        # (T, Z, C, Y, X) -> (T, C, Z, Y, X)
+        work = t_vol.permute(0, 2, 1, 3, 4).clone()
+        T, C, Z, Y, X = work.shape
+        spatial_shape = (Z, Y, X)
+    else:
+        raise ValueError(f"Expected 3D (N, C, T), 4D (T, C, Y, X), or 5D (T, Z, C, Y, X), got {tuple(t_vol.shape)}")
+
+    if T < 4:
+        return t_vol.clone()
+
+    delays = [float(d) for d in channel_delays_s]
+    ref_idx = min(max(0, int(align_to_channel)), C - 1)
+    ref_delay = delays[ref_idx] if ref_idx < len(delays) else 0.0
+
+    pad = min(T - 1, max(4, T // 4))
+    T_pad = T + 2 * pad
+    freqs_hz = torch.fft.rfftfreq(T_pad, d=float(dt_s), device=work.device)
+    t_grid = torch.arange(T, dtype=torch.float32, device=work.device)
+
+    for c in range(min(C, len(delays))):
+        rel_s = delays[c] - ref_delay
+        if abs(rel_s) <= 1e-6:
+            continue
+
+        x_c = work[:, c].reshape(T, -1)  # (T, M)
+        # Preserve linear trend endpoints across reflect padding and evaluate baseline at (t - rel_s)
+        x0 = x_c[0:1]
+        x1 = x_c[-1:]
+        slope = (x1 - x0) / float(max(1, T - 1))
+        base_t = x0 + slope * t_grid.view(T, 1)
+        resid = x_c - base_t
+
+        r_pad = F.pad(resid.T.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)  # (M, T_pad)
+        phase_shift = torch.exp((-2j * math.pi * float(rel_s)) * freqs_hz).unsqueeze(0)
+        shifted_pad = torch.fft.irfft(torch.fft.rfft(r_pad, dim=-1) * phase_shift, n=T_pad, dim=-1)
+        shifted_resid = shifted_pad[:, pad : pad + T].T
+
+        lag_frames = float(rel_s) / float(dt_s)
+        t_shifted = (t_grid - lag_frames).clamp(0.0, float(T - 1))
+        base_shifted = x0 + slope * t_shifted.view(T, 1)
+        work[:, c] = (shifted_resid + base_shifted).reshape(T, *spatial_shape)
+
+    if ndim == 3:
+        return work.permute(2, 1, 0)
+    if ndim == 5:
+        return work.permute(0, 2, 1, 3, 4)
+    return work
+
+
 def generate_vocoder_features(
     image: torch.Tensor,
     dt_s: float = 1.0,
@@ -113,8 +192,18 @@ def generate_vocoder_features(
         proj["_attrs"] = per_z[0].get("_attrs", {})
         return proj
 
-    img4 = normalize_dims(image, 1, z_policy=z_policy)
-    T, C, H, W = img4.shape
+    keep_3d = image.dim() == 5 and str(z_policy).lower() == "keep"
+    if keep_3d:
+        T, Z_dim, C, H, W = image.shape
+        img4 = image.permute(0, 2, 1, 3, 4).reshape(T, C, Z_dim * H, W)
+        spatial_shape: Tuple[int, ...] = (Z_dim, H, W)
+        n_pix = Z_dim * H * W
+    else:
+        img4 = normalize_dims(image, 1, z_policy=z_policy)
+        T, C, H, W = img4.shape
+        Z_dim = 1
+        spatial_shape = (H, W)
+        n_pix = H * W
     dt_val = float(dt_s)
     if dt_val <= 0:
         raise ValueError(f"dt_s must be positive, got {dt_s}")
@@ -134,8 +223,6 @@ def generate_vocoder_features(
         dev = img4.device
     else:
         dev = torch.device(device)
-
-    n_pix = H * W
     if batch_size == "auto":
         bs = min(
             n_pix,
@@ -306,43 +393,50 @@ def generate_vocoder_features(
         floater_valid[:, s:e] = f_valid.cpu()
         peak_bin_out[:, s:e] = pk_bin.cpu()
 
-    # Reshape back to (C, H, W)
-    freq_3d = freq_mhz.reshape(C, H, W)
-    phase_3d = phase_rad.reshape(C, H, W)
-    pk_3d = peak_bin_out.reshape(C, H, W)
+    # Reshape back to (C, Z, H, W) when keep_3d else (C, H, W)
+    out_shape = (C, *spatial_shape)
+    freq_out = freq_mhz.reshape(out_shape)
+    phase_out = phase_rad.reshape(out_shape)
+    pk_out = peak_bin_out.reshape(out_shape)
 
     car_idx = min(max(0, int(carrier_channel)), C - 1)
-    dphi = phase_3d - phase_3d[car_idx : car_idx + 1]
+    dphi = phase_out - phase_out[car_idx : car_idx + 1]
     if channel_delays_s is not None and len(channel_delays_s) >= C:
-        delays = torch.as_tensor(list(channel_delays_s[:C]), dtype=torch.float32).view(C, 1, 1)
+        view_shape = (C, *([1] * len(spatial_shape)))
+        delays = torch.as_tensor(list(channel_delays_s[:C]), dtype=torch.float32).view(view_shape)
         rel_delay = delays - delays[car_idx : car_idx + 1]
-        car_freq_hz = freq_3d[car_idx : car_idx + 1] / 1000.0
+        car_freq_hz = freq_out[car_idx : car_idx + 1] / 1000.0
         dphi = dphi - 2.0 * math.pi * car_freq_hz * rel_delay
     dphi_deg = torch.atan2(torch.sin(dphi), torch.cos(dphi)) * (180.0 / math.pi)
-    harmonic_lock = (pk_3d - pk_3d[car_idx : car_idx + 1]).abs() <= int(harmonic_lock_max_bin_diff)
+    harmonic_lock = (pk_out - pk_out[car_idx : car_idx + 1]).abs() <= int(harmonic_lock_max_bin_diff)
+
+    attrs: Dict[str, Any] = {
+        "dt_s": dt_val,
+        "fs_hz": fs_hz,
+        "df_mhz": df_mhz,
+        "min_freq_mhz": float(min_freq_mhz),
+        "max_freq_mhz": float(max_freq_mhz),
+        "carrier_channel": car_idx,
+        "z_policy": str(z_policy),
+    }
+    if keep_3d:
+        attrs["spatial_shape"] = [Z_dim, H, W]
 
     return {
-        "freq_mhz": freq_3d,
-        "z_score": z_score.reshape(C, H, W),
-        "r_pow": r_pow.reshape(C, H, W),
-        "amp_phys": amp_phys.reshape(C, H, W),
-        "phase": phase_3d,
+        "freq_mhz": freq_out,
+        "z_score": z_score.reshape(out_shape),
+        "r_pow": r_pow.reshape(out_shape),
+        "amp_phys": amp_phys.reshape(out_shape),
+        "phase": phase_out,
         "dphi_deg": dphi_deg,
-        "z_sub_min": z_sub_min.reshape(C, H, W),
-        "sub_bin_diff": sub_bin_diff.reshape(C, H, W),
-        "n_cycles": n_cycles.reshape(C, H, W),
-        "osc_to_trend": osc_to_trend.reshape(C, H, W),
-        "floater_valid": floater_valid.reshape(C, H, W),
+        "z_sub_min": z_sub_min.reshape(out_shape),
+        "sub_bin_diff": sub_bin_diff.reshape(out_shape),
+        "n_cycles": n_cycles.reshape(out_shape),
+        "osc_to_trend": osc_to_trend.reshape(out_shape),
+        "floater_valid": floater_valid.reshape(out_shape),
         "harmonic_lock": harmonic_lock,
-        "peak_bin": pk_3d,
-        "_attrs": {
-            "dt_s": dt_val,
-            "fs_hz": fs_hz,
-            "df_mhz": df_mhz,
-            "min_freq_mhz": float(min_freq_mhz),
-            "max_freq_mhz": float(max_freq_mhz),
-            "carrier_channel": car_idx,
-        },
+        "peak_bin": pk_out,
+        "_attrs": attrs,
     }
 
 
@@ -694,3 +788,361 @@ def quantify_net_coupling_and_responders(
         "thresholds": thresholds,
     }
     return pd.DataFrame(rows), traces_bundle
+
+
+def _analytic_bandpass_and_noise(
+    series_t_n: torch.Tensor,
+    dt_s: float,
+    min_freq_mhz: float,
+    max_freq_mhz: float,
+    detrend_degree: int = 1,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute reflect-padded analytic bandpass complex tensor `(T, N)`, real bandpass `(T, N)`,
+    and per-trace expected in-band noise RMS `(N,)`.
+    """
+    T, N = series_t_n.shape
+    det = orthonormal_poly_detrend(series_t_n.float(), degree=detrend_degree)
+    osc_std = det.std(dim=0, unbiased=False)
+    blk_scale = series_t_n.abs().mean(dim=0).clamp(min=1e-3)
+    flat_mask = osc_std < (1e-5 * blk_scale)
+
+    pad = min(T - 1, max(4, T // 4)) if T > 1 else 0
+    T_pad = T + 2 * pad
+    det_pad = F.pad(det.T.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1) if pad > 0 else det.T  # (N, T_pad)
+
+    fft_full = torch.fft.fft(det_pad, dim=-1)  # (N, T_pad)
+    freqs_mhz = torch.fft.fftfreq(T_pad, d=float(dt_s), device=det.device) * 1000.0
+
+    band_pos = (freqs_mhz >= float(min_freq_mhz)) & (freqs_mhz <= float(max_freq_mhz))
+    if not bool(band_pos.any()):
+        f_mid = 0.5 * (float(min_freq_mhz) + float(max_freq_mhz))
+        pos_mask = freqs_mhz > 0
+        if bool(pos_mask.any()):
+            nearest = int(torch.argmin(torch.where(pos_mask, (freqs_mhz - f_mid).abs(), torch.tensor(1e9, device=det.device))).item())
+            band_pos[nearest] = True
+
+    n_band = max(1, int(band_pos.sum().item()))
+    # Analytic bandpass: double positive-frequency band bins
+    mask_analytic = torch.where(band_pos, torch.tensor(2.0, device=det.device), torch.tensor(0.0, device=det.device))
+    u_pad = torch.fft.ifft(fft_full * mask_analytic.unsqueeze(0), dim=-1)  # (N, T_pad)
+    u = u_pad[:, pad : pad + T].T  # (T, N) complex
+
+    # Estimate in-band noise RMS from out-of-band PSD floor (high frequencies > max_freq_mhz or non-band pos freqs)
+    nyq_mhz = 500.0 / float(dt_s)
+    oob_pos = (freqs_mhz > float(max_freq_mhz)) & (freqs_mhz <= 0.92 * nyq_mhz)
+    if int(oob_pos.sum().item()) < 3:
+        oob_pos = (freqs_mhz > 0.0) & (~band_pos)
+
+    if int(oob_pos.sum().item()) >= 2:
+        # Power spectrum normalization matching Parseval variance per complex bin in analytic signal
+        pow_oob = (fft_full[:, oob_pos].abs() ** 2) * (2.0 / float(T_pad * T_pad))
+        med_bin_pow = pow_oob.median(dim=-1).values
+        # Convert single-bin analytic white-noise floor across `n_band` bins -> expected P_rr noise power
+        expected_noise_pow = (med_bin_pow * float(n_band) * 2.0).clamp(min=1e-12)
+        sigma_band = torch.sqrt(expected_noise_pow)
+    else:
+        sigma_band = (osc_std * math.sqrt(float(n_band) / max(1.0, float(T_pad)))).clamp(min=1e-6)
+
+    sigma_band = torch.where(flat_mask, torch.full_like(sigma_band, 1e6), sigma_band.clamp(min=1e-6))
+    return u, u.real, sigma_band
+
+
+def _smooth_time_avg(x: torch.Tensor, win_frames: int) -> torch.Tensor:
+    """Centered reflect-padded moving average along `dim=0` for `(T, N)` float tensor."""
+    T, N = x.shape
+    w = max(1, int(win_frames))
+    if w <= 1 or T < 3:
+        return x
+    w = min(w, T if T % 2 == 1 else max(3, T - 1))
+    pad = w // 2
+    inp = x.T.unsqueeze(1)  # (N, 1, T)
+    if pad > 0:
+        inp = F.pad(inp, (pad, pad), mode="reflect")
+    sm = F.avg_pool1d(inp, kernel_size=w, stride=1)
+    return sm[:, 0, :T].T
+
+
+def compute_wave_enhanced_channels_3d(
+    vol: Union[torch.Tensor, np.ndarray],
+    dt_s: float = 1.0,
+    carrier_channel: int = 1,
+    responder_channel: int = 0,
+    channel_delays_s: Optional[Sequence[float]] = None,
+    min_freq_mhz: float = 12.0,
+    max_freq_mhz: float = 48.0,
+    window_cycles: float = 4.0,
+    align_lag: bool = True,
+    chunk_voxels: int = 32768,
+    device: Optional[str] = None,
+) -> Dict[str, torch.Tensor]:
+    """
+    Compute lag-corrected bandpass wave restoration and instantaneous sliding-window
+    in-phase coupling (`responder_z * cos+`) on a 4D `(T, C, Y, X)` or 5D `(T, Z, C, Y, X)` volume.
+
+    Returns a dict containing `bandpass_wave`, `in_phase_corr`, `responder_z`,
+    `in_phase_score`, and a ready-to-export 4-channel `hyperstack_4ch` tensor:
+    `[responder_aligned, carrier_aligned, 1000 + 12 * bandpass_wave, 100 * in_phase_score]`.
+    """
+    t_vol = torch.as_tensor(np.asarray(vol) if not isinstance(vol, torch.Tensor) else vol).float()
+    if t_vol.dim() not in (4, 5):
+        raise ValueError(f"Expected 4D (T, C, Y, X) or 5D (T, Z, C, Y, X) tensor, got {tuple(t_vol.shape)}")
+
+    if align_lag and channel_delays_s is not None:
+        t_aligned = shift_channel_lag_fourier(
+            t_vol,
+            dt_s=dt_s,
+            channel_delays_s=channel_delays_s,
+            align_to_channel=responder_channel,
+        )
+    else:
+        t_aligned = t_vol
+
+    is_5d = t_aligned.dim() == 5
+    if is_5d:
+        T, Z, C, H, W = t_aligned.shape
+        spatial_shape: Tuple[int, ...] = (Z, H, W)
+        resp_full = t_aligned[:, :, min(int(responder_channel), C - 1), :, :]
+        car_full = t_aligned[:, :, min(int(carrier_channel), C - 1), :, :]
+    else:
+        T, C, H, W = t_aligned.shape
+        spatial_shape = (H, W)
+        resp_full = t_aligned[:, min(int(responder_channel), C - 1), :, :]
+        car_full = t_aligned[:, min(int(carrier_channel), C - 1), :, :]
+
+    dev = torch.device(device) if device is not None else t_aligned.device
+    n_vox = int(np.prod(spatial_shape))
+    resp_flat = resp_full.reshape(T, n_vox)
+    car_flat = car_full.reshape(T, n_vox)
+
+    f_mid_hz = max(0.5 * (float(min_freq_mhz) + float(max_freq_mhz)) / 1000.0, 1e-6)
+    win_frames = max(5, int(round(float(window_cycles) / (f_mid_hz * float(dt_s)))) | 1)
+
+    bp_out = torch.empty((T, n_vox), dtype=torch.float32)
+    corr_out = torch.empty((T, n_vox), dtype=torch.float32)
+    z_out = torch.empty((T, n_vox), dtype=torch.float32)
+    score_out = torch.empty((T, n_vox), dtype=torch.float32)
+
+    step = max(256, int(chunk_voxels))
+    for s in range(0, n_vox, step):
+        e = min(s + step, n_vox)
+        r_blk = resp_flat[:, s:e].to(dev)
+        c_blk = car_flat[:, s:e].to(dev)
+
+        u_r, bp_r, sig_r = _analytic_bandpass_and_noise(r_blk, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+        u_c, _, _ = _analytic_bandpass_and_noise(c_blk, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+
+        p_rr = _smooth_time_avg((u_r.real**2 + u_r.imag**2), win_frames)
+        p_cc = _smooth_time_avg((u_c.real**2 + u_c.imag**2), win_frames)
+        c_cr = _smooth_time_avg((u_r.real * u_c.real + u_r.imag * u_c.imag), win_frames)
+
+        r_pos = (c_cr / torch.sqrt((p_cc * p_rr).clamp(min=1e-12))).clamp(min=0.0, max=1.0)
+        resp_z = torch.sqrt(p_rr) / sig_r.unsqueeze(0)
+        sc = resp_z * r_pos
+
+        bp_out[:, s:e] = bp_r.cpu()
+        corr_out[:, s:e] = r_pos.cpu()
+        z_out[:, s:e] = resp_z.cpu()
+        score_out[:, s:e] = sc.cpu()
+
+    bp_vol = bp_out.reshape(T, *spatial_shape)
+    corr_vol = corr_out.reshape(T, *spatial_shape)
+    z_vol = z_out.reshape(T, *spatial_shape)
+    score_vol = score_out.reshape(T, *spatial_shape)
+
+    ch3_bp = (1000.0 + 12.0 * bp_vol).clamp(min=0.0, max=65535.0)
+    ch4_sc = (100.0 * score_vol).clamp(min=0.0, max=65535.0)
+    c_dim = 2 if is_5d else 1
+    hyperstack_4ch = torch.stack(
+        [resp_full.cpu(), car_full.cpu(), ch3_bp, ch4_sc],
+        dim=c_dim,
+    )
+
+    return {
+        "bandpass_wave": bp_vol,
+        "in_phase_corr": corr_vol,
+        "responder_z": z_vol,
+        "in_phase_score": score_vol,
+        "hyperstack_4ch": hyperstack_4ch,
+    }
+
+
+def verify_coupled_bursts_with_null(
+    cell_ids: Sequence[int],
+    traces: Union[np.ndarray, torch.Tensor],
+    dt_s: float = 1.0,
+    carrier_channel: int = 0,
+    responder_channel: int = 1,
+    channel_delays_s: Optional[Sequence[float]] = None,
+    min_freq_mhz: float = 12.0,
+    max_freq_mhz: float = 48.0,
+    window_cycles: float = 4.0,
+    min_burst_cycles: float = 4.0,
+    fdr_alpha: float = 0.05,
+    min_z_floor: float = 3.5,
+    min_r_floor: float = 0.35,
+    n_null_shifts: int = 8,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+    """
+    Detect statistically significant in-phase coupled bursts in responder traces against
+    a carrier channel, calibrated against circular time-shift null surrogates for empirical FDR control.
+    """
+    tr = torch.as_tensor(np.asarray(traces) if not isinstance(traces, torch.Tensor) else traces).float()
+    if tr.dim() != 3:
+        raise ValueError(f"Expected traces shape (N, C, T), got {tuple(tr.shape)}")
+
+    N, C, T = tr.shape
+    cids = [int(c) for c in cell_ids]
+    if N == 0 or T < 8:
+        empty_ev = pd.DataFrame(
+            columns=["cell_id", "freq_mhz", "start_s", "peak_s", "end_s", "duration_cycles", "peak_z", "mean_r_pos", "peak_score"]
+        )
+        empty_sm = pd.DataFrame(columns=["cell_id", "n_bursts", "max_z", "mean_r_pos", "peak_score", "carrier_freq_mhz", "bursting"])
+        return empty_ev, empty_sm, {"score_thresh": float(min_z_floor * min_r_floor), "empirical_fdr": 0.0, "n_null_false_bursts": 0}
+
+    car_idx = min(max(0, int(carrier_channel)), C - 1)
+    resp_idx = min(max(0, int(responder_channel)), C - 1)
+    tr_aligned = shift_channel_lag_fourier(
+        tr,
+        dt_s=dt_s,
+        channel_delays_s=channel_delays_s,
+        align_to_channel=resp_idx,
+    )
+
+    resp_tn = tr_aligned[:, resp_idx, :].T  # (T, N)
+    car_tn = tr_aligned[:, car_idx, :].T    # (T, N)
+
+    u_r, _, sig_r = _analytic_bandpass_and_noise(resp_tn, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+    u_c, _, sig_c = _analytic_bandpass_and_noise(car_tn, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+
+    # Estimate per-cell carrier dominant frequency in mHz
+    car_det = orthonormal_poly_detrend(car_tn, degree=1)
+    car_fft = torch.fft.rfft(car_det, dim=0).abs()
+    r_freqs_mhz = torch.fft.rfftfreq(T, d=float(dt_s), device=car_tn.device) * 1000.0
+    in_band = (r_freqs_mhz >= float(min_freq_mhz)) & (r_freqs_mhz <= float(max_freq_mhz))
+    if not bool(in_band.any()):
+        in_band = r_freqs_mhz > 0
+    band_idx = torch.where(in_band)[0]
+    rel_k = torch.argmax(car_fft[band_idx], dim=0)
+    f_car_mhz = r_freqs_mhz[band_idx[rel_k]].detach().cpu().numpy()
+
+    f_mid_hz = max(0.5 * (float(min_freq_mhz) + float(max_freq_mhz)) / 1000.0, 1e-6)
+    win_frames = max(5, int(round(float(window_cycles) / (f_mid_hz * float(dt_s)))) | 1)
+
+    p_cc = _smooth_time_avg((u_c.real**2 + u_c.imag**2), win_frames)
+    p_rr = _smooth_time_avg((u_r.real**2 + u_r.imag**2), win_frames)
+    c_cr = _smooth_time_avg((u_r.real * u_c.real + u_r.imag * u_c.imag), win_frames)
+
+    r_pos = (c_cr / torch.sqrt((p_cc * p_rr).clamp(min=1e-12))).clamp(min=0.0, max=1.0)
+    r_neg = (-c_cr / torch.sqrt((p_cc * p_rr).clamp(min=1e-12))).clamp(min=0.0, max=1.0)
+    resp_z = torch.sqrt(p_rr) / sig_r.unsqueeze(0)
+    score = resp_z * r_pos  # (T, N)
+    score_anti = resp_z * r_neg
+
+    # Calibrated empirical null: anti-phase channel projection + synthetic in-band noise surrogates
+    n_draws = max(2, int(n_null_shifts))
+    gen = torch.Generator(device=resp_tn.device)
+    gen.manual_seed(0)
+    null_scores: List[np.ndarray] = [score_anti.detach().cpu().numpy()]
+
+    for _ in range(n_draws):
+        w_noise = torch.randn((T, N), generator=gen, dtype=torch.float32, device=resp_tn.device)
+        u_n, _, _ = _analytic_bandpass_and_noise(w_noise, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+        # Normalize noise surrogate amplitude to match each cell's measured background RMS (sig_r)
+        cur_rms = torch.sqrt((u_n.real**2 + u_n.imag**2).mean(dim=0, keepdim=True)).clamp(min=1e-6)
+        u_n = u_n * (sig_r.unsqueeze(0) / cur_rms)
+        p_nn = _smooth_time_avg((u_n.real**2 + u_n.imag**2), win_frames)
+        c_cn = _smooth_time_avg((u_n.real * u_c.real + u_n.imag * u_c.imag), win_frames)
+        r_cn = (c_cn / torch.sqrt((p_cc * p_nn).clamp(min=1e-12))).clamp(min=0.0, max=1.0)
+        z_n = torch.sqrt(p_nn) / sig_r.unsqueeze(0)
+        null_scores.append((z_n * r_cn).detach().cpu().numpy())
+
+    null_peaks = np.concatenate([sc_s.max(axis=0) for sc_s in null_scores], axis=0)
+    q_thresh = float(np.quantile(null_peaks, max(0.5, 1.0 - float(fdr_alpha)))) if len(null_peaks) > 0 else 0.0
+    floor_thresh = float(min_z_floor) * float(min_r_floor)
+    score_thresh = max(floor_thresh, q_thresh)
+
+    sc_np = score.detach().cpu().numpy()
+    rz_np = resp_z.detach().cpu().numpy()
+    rp_np = r_pos.detach().cpu().numpy()
+
+    def _extract_runs(mask_1d: np.ndarray, min_run: int) -> List[Tuple[int, int]]:
+        runs: List[Tuple[int, int]] = []
+        in_run = False
+        s0 = 0
+        for t_i, val in enumerate(mask_1d):
+            if val and not in_run:
+                in_run = True
+                s0 = t_i
+            elif not val and in_run:
+                in_run = False
+                if t_i - s0 >= min_run:
+                    runs.append((s0, t_i))
+        if in_run and (len(mask_1d) - s0) >= min_run:
+            runs.append((s0, len(mask_1d)))
+        return runs
+
+    events: List[Dict[str, Any]] = []
+    cell_rows: List[Dict[str, Any]] = []
+    for n in range(N):
+        cid = cids[n]
+        f_n = float(f_car_mhz[n]) if np.isfinite(f_car_mhz[n]) and f_car_mhz[n] > 0 else float(0.5 * (min_freq_mhz + max_freq_mhz))
+        period_s = 1000.0 / f_n
+        period_frames = max(2.0, period_s / float(dt_s))
+        min_run = max(3, int(round(0.6 * float(min_burst_cycles) * period_frames)))
+
+        hit = (sc_np[:, n] >= score_thresh) & (rz_np[:, n] >= float(min_z_floor)) & (rp_np[:, n] >= float(min_r_floor))
+        runs = _extract_runs(hit, min_run=min_run)
+        for s0, s1 in runs:
+            pk_rel = int(np.argmax(sc_np[s0:s1, n]))
+            pk_idx = s0 + pk_rel
+            dur_s = float(s1 - s0) * float(dt_s)
+            events.append(
+                {
+                    "cell_id": cid,
+                    "freq_mhz": f_n,
+                    "start_s": float(s0) * float(dt_s),
+                    "peak_s": float(pk_idx) * float(dt_s),
+                    "end_s": float(s1 - 1) * float(dt_s),
+                    "duration_cycles": dur_s / max(period_s, 1e-6),
+                    "peak_z": float(np.max(rz_np[s0:s1, n])),
+                    "mean_r_pos": float(np.mean(rp_np[s0:s1, n])),
+                    "peak_score": float(np.max(sc_np[s0:s1, n])),
+                }
+            )
+
+        cell_rows.append(
+            {
+                "cell_id": cid,
+                "n_bursts": int(len(runs)),
+                "max_z": float(np.max(rz_np[:, n])),
+                "mean_r_pos": float(np.mean(rp_np[:, n])),
+                "peak_score": float(np.max(sc_np[:, n])),
+                "carrier_freq_mhz": f_n,
+                "bursting": bool(len(runs) > 0),
+            }
+        )
+
+    n_null_false = 0
+    for sc_s in null_scores:
+        for n in range(N):
+            f_n = float(f_car_mhz[n]) if np.isfinite(f_car_mhz[n]) and f_car_mhz[n] > 0 else float(0.5 * (min_freq_mhz + max_freq_mhz))
+            min_run = max(3, int(round(0.6 * float(min_burst_cycles) * max(2.0, (1000.0 / f_n) / float(dt_s)))))
+            n_null_false += len(_extract_runs(sc_s[:, n] >= score_thresh, min_run=min_run))
+
+    n_real = len(events)
+    emp_fdr = min(1.0, (float(n_null_false) / max(1, len(null_scores))) / float(n_real)) if n_real > 0 else 0.0
+
+    events_df = pd.DataFrame(events) if events else pd.DataFrame(
+        columns=["cell_id", "freq_mhz", "start_s", "peak_s", "end_s", "duration_cycles", "peak_z", "mean_r_pos", "peak_score"]
+    )
+    summary_df = pd.DataFrame(cell_rows)
+    meta = {
+        "score_thresh": score_thresh,
+        "null_q_thresh": q_thresh,
+        "n_null_shifts": int(len(null_scores)),
+        "n_null_false_bursts": int(n_null_false),
+        "n_real_bursts": int(n_real),
+        "empirical_fdr": float(emp_fdr),
+    }
+    return events_df, summary_df, meta

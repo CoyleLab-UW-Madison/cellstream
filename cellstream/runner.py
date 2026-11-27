@@ -70,9 +70,13 @@ JOB_DISPATCH = {
         "folder": ("cellstream.workflows", "run_wave_navigator_workflow"),
         "zarr": None,
     },
+    "volumetric_3d": {
+        "folder": ("cellstream.workflows", "run_volumetric_3d_workflow"),
+        "zarr": ("cellstream.workflows", "run_volumetric_3d_workflow"),
+    },
 }
 
-OPTIONAL_MASKS_JOBS = {"manifest", "pixels", "coupling", "opto_triage", "vocoder", "navigator"}
+OPTIONAL_MASKS_JOBS = {"manifest", "pixels", "coupling", "opto_triage", "vocoder", "navigator", "volumetric_3d"}
 
 
 def load_job_config(config_path: str | Path) -> Dict[str, Any]:
@@ -342,7 +346,7 @@ def run_job(
                 fn_kwargs["output_path"] = str(Path(out_dir) / "manifest.parquet")
             call_kw = _filter_kwargs(fn, {"images_directory": images_dir, "masks_directory": masks_dir, **fn_kwargs})
             result = fn(**call_kw)
-        elif job_type in ("coupling", "opto_triage", "vocoder", "navigator"):
+        elif job_type in ("coupling", "opto_triage", "vocoder", "navigator", "volumetric_3d"):
             if job_type == "navigator" and wc_masks_dir:
                 fn_kwargs["whole_cell_masks_directory"] = wc_masks_dir
             if out_dir:
@@ -384,7 +388,14 @@ def run_job(
         input_zarr = fn_kwargs.pop("input", None)
         if not input_zarr or not Path(input_zarr).exists():
             raise FileNotFoundError(f"Zarr store input not found: {input_zarr}")
-        
+
+        if job_type == "volumetric_3d":
+            if out_dir:
+                fn_kwargs["output"] = out_dir
+            call_kw = _filter_kwargs(fn, {"images_directory": input_zarr, "masks_directory": masks_dir, **fn_kwargs})
+            result = fn(**call_kw)
+            return chain_output_path
+
         input_path = Path(input_zarr)
         if input_path.is_dir() and not str(input_path).endswith('.zarr'):
             zarr_stores = list(input_path.glob("*.zarr"))

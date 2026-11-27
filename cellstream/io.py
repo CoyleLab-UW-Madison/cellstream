@@ -23,7 +23,12 @@ import tifffile
 import torch
 import zarr
 
-from .metadata import AcquisitionMetadata, inspect_file_metadata, sanitize_metadata
+from .metadata import (
+    AcquisitionMetadata,
+    discover_spim_timepoints,
+    inspect_file_metadata,
+    sanitize_metadata,
+)
 from .zstack import compute_z_focus_weights, reduce_z_stack
 
 logger = logging.getLogger(__name__)
@@ -185,6 +190,7 @@ class MovieStream:
         self._tif_memmap: Any = None
         self._tif_pages_per_t: Optional[int] = None
         self._zarr_arr: Any = None
+        self._spim_frames: Optional[list] = None
         self._cached_full: Optional[np.ndarray] = None
         self._open_backend()
 
@@ -206,6 +212,9 @@ class MovieStream:
             T = max(1, int(self.metadata.sizes.get("T", 1)))
             if self.metadata.raw_axes.startswith("T") and len(series.pages) > 0 and len(series.pages) % T == 0:
                 self._tif_pages_per_t = len(series.pages) // T
+        elif fmt == "spim_dir":
+            _, _, frame_paths, _ = discover_spim_timepoints(self.path)
+            self._spim_frames = frame_paths
         elif fmt == "zarr":
             z = zarr.open(str(self.path), mode="r")
             if hasattr(z, "shape"):
@@ -328,6 +337,19 @@ class MovieStream:
             if self._cached_full is None and self._tif_file is not None:
                 self._cached_full = _axes_to_tzcyx_np(self._tif_file.series[0].asarray(), self.metadata.raw_axes)
             return self._cached_full[int(t_idx)]
+
+        if fmt == "spim_dir":
+            assert self._spim_frames is not None
+            ch_paths = self._spim_frames[int(t_idx)]
+            ch_vols = []
+            for p in ch_paths:
+                arr = tifffile.imread(str(p))
+                if arr.ndim == 2:
+                    arr = arr[np.newaxis, :, :]
+                elif arr.ndim > 3:
+                    arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+                ch_vols.append(arr)
+            return np.stack(ch_vols, axis=1)
 
         if fmt == "zarr":
             ax = self.metadata.raw_axes
@@ -838,12 +860,13 @@ def load_masks(
     if t_stride is not None and int(t_stride) > 1 and data.ndim >= 3:
         data = data[:: int(t_stride)]
 
-    # Reduce Z if 4D/5D volumetric masks
-    while data.ndim > 3:
-        if z_policy == "slice":
-            data = data[:, data.shape[1] // 2]
-        else:
-            data = data.max(axis=1)
+    # Reduce Z if 4D/5D volumetric masks unless z_policy == 'keep'
+    if str(z_policy).lower() != "keep":
+        while data.ndim > 3:
+            if z_policy == "slice":
+                data = data[:, data.shape[1] // 2]
+            else:
+                data = data.max(axis=1)
 
     if dtype == "auto":
         dmax = int(data.max()) if data.size > 0 else 0
@@ -1184,3 +1207,100 @@ def load_dataframe_safely(path: Union[str, os.PathLike]):
     if p.exists() and p.suffix.lower() == ".parquet":
         return pd.read_parquet(p)
     raise FileNotFoundError(f"DataFrame file not found: {path}")
+
+
+def export_imagej_hyperstack(
+    tensor_or_arr: Union[torch.Tensor, np.ndarray],
+    output_path: Union[str, os.PathLike],
+    dt_s: float = 1.0,
+    voxel_um: Optional[Dict[str, Optional[float]]] = None,
+    channel_luts: Optional[Sequence[str]] = None,
+    write_ijm: bool = False,
+    value_range: Optional[Tuple[float, float]] = None,
+    display_ranges: Optional[Sequence[Tuple[float, float]]] = None,
+) -> Path:
+    """
+    Export a 4D `(T, C, Y, X)` or 5D `(T, Z, C, Y, X)` tensor/array as an
+    ImageJ/Fiji-compatible 5D `TZCYX` `uint16` hyperstack TIFF (auto-enabling
+    BigTIFF when >= 3.8 GiB) and optionally write a 1-click `.ijm` Fiji launcher.
+    """
+    arr = tensor_or_arr.detach().cpu().numpy() if isinstance(tensor_or_arr, torch.Tensor) else np.asarray(tensor_or_arr)
+    if arr.ndim == 4:
+        arr = arr[:, np.newaxis, :, :, :]
+    elif arr.ndim != 5:
+        raise ValueError(f"Expected 4D (T, C, Y, X) or 5D (T, Z, C, Y, X) array, got shape {arr.shape}")
+
+    if arr.dtype == np.uint16 and value_range is None:
+        arr_u16 = np.ascontiguousarray(arr)
+    else:
+        arr_f = np.nan_to_num(arr.astype(np.float32, copy=False), nan=0.0, posinf=65535.0, neginf=0.0)
+        if value_range is not None:
+            lo, hi = float(value_range[0]), float(value_range[1])
+            scale = max(hi - lo, 1e-12)
+            arr_u16 = np.clip(np.rint((arr_f - lo) / scale * 65535.0), 0.0, 65535.0).astype(np.uint16)
+        else:
+            mn = float(arr_f.min()) if arr_f.size else 0.0
+            mx = float(arr_f.max()) if arr_f.size else 0.0
+            if mn >= 0.0 and mx <= 65535.0 and mx > 255.0:
+                arr_u16 = np.clip(np.rint(arr_f), 0.0, 65535.0).astype(np.uint16)
+            else:
+                p_lo, p_hi = np.percentile(arr_f, [0.1, 99.9]) if arr_f.size else (0.0, 1.0)
+                if p_hi <= p_lo:
+                    p_lo, p_hi = mn, max(mx, mn + 1e-6)
+                scaled = 100.0 + ((arr_f - float(p_lo)) / max(float(p_hi - p_lo), 1e-12)) * 59900.0
+                arr_u16 = np.clip(np.rint(scaled), 0.0, 65535.0).astype(np.uint16)
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    bigtiff = arr_u16.nbytes >= int(3.8 * (1024**3))
+    use_ij = not bigtiff
+
+    ij_meta: Dict[str, Any] = {
+        "axes": "TZCYX",
+        "finterval": float(dt_s) if float(dt_s) > 0 else 1.0,
+        "unit": "um",
+    }
+    write_kw: Dict[str, Any] = {
+        "bigtiff": bigtiff,
+        "imagej": use_ij,
+        "metadata": ij_meta,
+    }
+    if voxel_um:
+        if voxel_um.get("z") is not None and float(voxel_um["z"]) > 0:
+            ij_meta["spacing"] = float(voxel_um["z"])
+        vx = voxel_um.get("x")
+        vy = voxel_um.get("y")
+        if vx is not None and vy is not None and float(vx) > 0 and float(vy) > 0:
+            write_kw["resolution"] = (1.0 / float(vx), 1.0 / float(vy))
+
+    tifffile.imwrite(str(out_p), arr_u16, **write_kw)
+
+    if write_ijm:
+        _, Z, C, _, _ = arr_u16.shape
+        luts = list(channel_luts) if channel_luts else ["Green", "Magenta", "Cyan", "Fire", "Grays", "Yellow"]
+        ijm_lines = [
+            "// Auto-generated by cellstream.io.export_imagej_hyperstack",
+            f'open("{out_p.resolve().as_posix()}");',
+            'Stack.setDisplayMode("composite");',
+        ]
+        for c in range(C):
+            lut = luts[c % len(luts)]
+            ijm_lines.append(f"Stack.setChannel({c + 1});")
+            ijm_lines.append(f'run("{lut}");')
+            if display_ranges is not None and c < len(display_ranges):
+                cmin, cmax = float(display_ranges[c][0]), float(display_ranges[c][1])
+            else:
+                ch_slc = arr_u16[:, :, c]
+                if ch_slc.size > 0:
+                    cmin, cmax = [float(x) for x in np.percentile(ch_slc, [1.0, 99.8])]
+                    if cmax <= cmin:
+                        cmax = cmin + 1.0
+                else:
+                    cmin, cmax = 0.0, 65535.0
+            ijm_lines.append(f"setMinAndMax({cmin:.1f}, {cmax:.1f});")
+        ijm_lines.append(f"Stack.setSlice({max(1, Z // 2 + 1)});")
+        ijm_lines.append("Stack.setFrame(1);")
+        ijm_path = out_p.with_name(f"{out_p.stem}_open_in_fiji.ijm")
+        ijm_path.write_text("\n".join(ijm_lines) + "\n", encoding="utf-8")
+
+    return out_p
