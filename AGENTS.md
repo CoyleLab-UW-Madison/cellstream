@@ -71,3 +71,5 @@ custom_threshold = 2.0
   Use `python -m cellstream.cli ...` and `MPLCONFIGDIR=/tmp/mpl_cache XDG_CONFIG_HOME=/tmp/xdg_config python -m pytest ...` (no standalone wrapper binaries needed).
 - **MCP Server**:
   `python -m cellstream.cli mcp` starts a zero-dependency stdio JSON-RPC 2.0 server (`cellstream/mcp_server.py`) exposing `inspect_dataset`, `list_workflows`, `list_pipeline_stages`, `generate_workflow_toml`, `validate_pipeline_toml`, `run_pipeline_toml`, and `render_3d_volume`.
+- **Interactive Video Tutorials (`TUTORIALS/`)**:
+  Self-contained GUI & script walkthroughs live under `TUTORIALS/` (`tutorial_01_fft_and_cwt_barcodes/` for FFT barcodes + CWT `freq`/`amp` overlay, and `tutorial_02_stimulus_coupled_cwt/` for agonist-induced co-oscillation, wavelet `beta` tuning, carrier-locked CWT, and Zarr export).

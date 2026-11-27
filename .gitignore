@@ -1,5 +1,6 @@
 raw_data
 examples/raw
+TUTORIALS/**/outputs/
 *.egg-info/
 __pycache__/
 *.pyc

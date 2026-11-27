@@ -5,3 +5,4 @@ include pyproject.toml
 recursive-include cellstream *.py
 
 prune examples
+prune TUTORIALS
