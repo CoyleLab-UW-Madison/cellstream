@@ -2,8 +2,8 @@
 """
 Build the local Flamingo SPIM multi-TIFF sequence folder (`d10_s2_starved_EGF_spim/`)
 from an archived Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF`),
-preserving all 802 timepoints, 34 Z-planes, 2 spectral channels (C01=MinD carrier,
-C02=ERK reporter with 3.87 s sequential Z-sweep lag), physical voxel geometry
+preserving all 802 timepoints, 34 Z-planes, 2 spectral channels (C01=ERK-KTR responder,
+C02=MinD carrier with 3.87 s sequential Z-sweep lag), physical voxel geometry
 (dz=2.5 um, dxy=0.8125 um, dt=8.98 s), dark offset (95 AU), hydrogel border
 (for `auto_crop_tissue` demo), and the exact measured 3D (dZ, dY, dX) SPIM drift.
 
@@ -71,7 +71,7 @@ def _write_spim_metadata_files(
     Name = d10_s2_starved_EGF_32x_0p8
     Active = true
     Image file location = {out_dir}
-    Purpose = Live 3D spheroid MinD-carrier + ERK-reporter SPIM timelapse
+    Purpose = Live 3D spheroid ERK-KTR reporter (C01) + MinD carrier (C02) SPIM timelapse
   </Experiment>
   <Image>
     <Size>
@@ -87,8 +87,8 @@ def _write_spim_metadata_files(
     </Size>
   </Image>
   <Illumination>
-    <Channel_01>Laser = 488nm @ 0.95% (MinD carrier)</Channel_01>
-    <Channel_02>Laser = 561nm @ 3.03% (ERK-KTR reporter)</Channel_02>
+    <Channel_01>Laser = 488nm @ 0.95% (ERK-KTR reporter)</Channel_01>
+    <Channel_02>Laser = 561nm @ 3.03% (MinD carrier)</Channel_02>
   </Illumination>
 </MetaData>
 """

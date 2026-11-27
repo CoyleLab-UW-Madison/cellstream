@@ -46,7 +46,7 @@ def summarize_3d_drift_and_erk_architecture(
         lbl = st["masks_3d"].numpy() if "masks_3d" in st else st["masks"].numpy()
 
         shifts_p = out_dir / f"{stem}_shifts_3d.parquet"
-        sh_df = load_dataframe_safely(shifts_p) if shifts_p.exists() else pd.DataFrame()
+        sh_df = load_dataframe_safely(shifts_p) if (shifts_p.exists() or shifts_p.with_suffix(".csv").exists()) else pd.DataFrame()
         if sh_df.empty and "registration" in st and "shifts_zyx" in st["registration"]:
             s_arr = st["registration"]["shifts_zyx"].numpy()
             sh_df = pd.DataFrame(
@@ -59,9 +59,9 @@ def summarize_3d_drift_and_erk_architecture(
             )
 
         burst_p = out_dir / f"{stem}_burst_summary.parquet"
-        bs_df = load_dataframe_safely(burst_p) if burst_p.exists() else pd.DataFrame()
+        bs_df = load_dataframe_safely(burst_p) if (burst_p.exists() or burst_p.with_suffix(".csv").exists()) else pd.DataFrame()
         cells_p = out_dir / f"{stem}_cells.parquet"
-        cells_df = load_dataframe_safely(cells_p) if cells_p.exists() else pd.DataFrame()
+        cells_df = load_dataframe_safely(cells_p) if (cells_p.exists() or cells_p.with_suffix(".csv").exists()) else pd.DataFrame()
 
         # Domain centroids vs Z depth & frequency
         dom_rows = []
@@ -76,8 +76,8 @@ def summarize_3d_drift_and_erk_architecture(
                     "z_um": float(zs.mean()) * dz_um,
                     "n_vox": int(len(zs)),
                     "freq_mhz": f_med,
-                    "erk_z_max": float(np.nanmax(zsc[m])),
-                    "erk_z_med": float(np.nanmedian(zsc[m])),
+                    "mind_z_max": float(np.nanmax(zsc[m])),
+                    "mind_z_med": float(np.nanmedian(zsc[m])),
                 }
             )
         dom_df = pd.DataFrame(dom_rows)
@@ -95,10 +95,10 @@ def summarize_3d_drift_and_erk_architecture(
             {
                 "store": sp.name,
                 "n_domains_3d": n_domains,
-                "n_bursting_domains": n_bursting,
+                "n_erk_bursting_domains": n_bursting,
                 "max_shift_3d_um": max_shift_um,
-                "median_erk_freq_mhz": float(dom_df["freq_mhz"].median()) if not dom_df.empty else np.nan,
-                "max_erk_z": float(dom_df["erk_z_max"].max()) if not dom_df.empty else np.nan,
+                "median_mind_freq_mhz": float(dom_df["freq_mhz"].median()) if not dom_df.empty else np.nan,
+                "max_mind_z": float(dom_df["mind_z_max"].max()) if not dom_df.empty else np.nan,
                 "total_cells_table_rows": int(len(cells_df)),
             }
         )
@@ -123,37 +123,45 @@ def summarize_3d_drift_and_erk_architecture(
         ax.set_xlabel("Time (min)", color="#cbd5e1")
         ax.set_ylabel("Shift (um)", color="#cbd5e1")
 
-        # Panel B: Optical Equatorial Slice FM Barcode
+        # Panel B: Optical Equatorial Slice MinD Carrier FM Barcode
         ax = axes[0, 1]
         best_z = int(np.argmax((zsc >= 4.5).sum(axis=(1, 2))))
         rgb_sl = render_optical_slice_fm(freq, zsc, z_index=best_z, structural_zyx=struct, z_min=4.5, vmin=33.0, vmax=46.5)
         ax.imshow(rgb_sl, origin="upper")
-        ax.set_title(f"B. ERK Optical Slice Z={best_z} ({best_z * dz_um:.1f} um) — Zero Z-Crackle", color="#f8fafc", fontsize=11, fontweight="bold")
+        ax.set_title(f"B. MinD Optical Slice Z={best_z} ({best_z * dz_um:.0f} um) — Zero Crackle", color="#f8fafc", fontsize=10.5, fontweight="bold")
         ax.set_xticks([])
         ax.set_yticks([])
 
-        # Panel C: Axial Z depth vs ERK Frequency
+        # Panel C: Axial Z depth vs MinD Carrier Frequency (colored by ERK burst Z)
         ax = axes[1, 0]
         if not dom_df.empty:
-            sc = ax.scatter(dom_df["freq_mhz"], dom_df["z_um"], c=dom_df["erk_z_max"], cmap="inferno", s=44, alpha=0.90, edgecolors="#e2e8f0", linewidths=0.4)
+            c_col = "max_z" if "max_z" in dom_df.columns else "mind_z_max"
+            is_b = dom_df["bursting"].fillna(False).to_numpy(bool) if "bursting" in dom_df.columns else np.zeros(len(dom_df), dtype=bool)
+            sc = ax.scatter(dom_df["freq_mhz"], dom_df["z_um"], c=dom_df[c_col], cmap="inferno", s=44, alpha=0.88, edgecolors="#94a3b8", linewidths=0.45)
+            if np.any(is_b):
+                ax.scatter(dom_df.loc[is_b, "freq_mhz"], dom_df.loc[is_b, "z_um"], facecolors="none", edgecolors="#38bdf8", linewidths=1.8, s=95, label="Coupled ERK burst")
+                ax.legend(frameon=False, labelcolor="#38bdf8", fontsize=8.5, loc="lower left")
             cb = fig.colorbar(sc, ax=ax, pad=0.02)
-            cb.set_label("ERK Spectral Peak Z-Score", color="#cbd5e1", fontsize=8.5)
+            cb.set_label("ERK-KTR Burst Peak Z-Score" if c_col == "max_z" else "MinD Z-Score", color="#cbd5e1", fontsize=8.5)
             cb.ax.tick_params(colors="#cbd5e1", labelsize=8)
-        ax.set_title("C. 3D Spheroid Depth vs. ERK FM Frequency", color="#f8fafc", fontsize=11, fontweight="bold")
-        ax.set_xlabel("ERK Frequency (mHz)", color="#cbd5e1")
+        ax.set_title("C. 3D Spheroid Depth vs. MinD Carrier Frequency", color="#f8fafc", fontsize=11, fontweight="bold")
+        ax.set_xlabel("MinD Carrier Frequency (mHz)", color="#cbd5e1")
         ax.set_ylabel("Axial Z Position (um)", color="#cbd5e1")
 
-        # Panel D: Top 3D ERK Cellular Domains
+        # Panel D: ERK-KTR Coupled Responder Bursts (Ranked by Empirical-Null Peak Score)
         ax = axes[1, 1]
         if not dom_df.empty:
-            top = dom_df.sort_values("erk_z_max", ascending=False).head(12)
+            rank_col = "peak_score" if "peak_score" in dom_df.columns else "mind_z_max"
+            top = dom_df.dropna(subset=[rank_col]).sort_values(rank_col, ascending=False).head(12)
             y_pos = np.arange(len(top))
-            ax.barh(y_pos, top["erk_z_max"], color="#fb923c", alpha=0.9)
+            is_b_top = top["bursting"].fillna(False).to_numpy(bool) if "bursting" in top.columns else np.zeros(len(top), dtype=bool)
+            bar_cols = ["#fb7185" if b else "#475569" for b in is_b_top]
+            ax.barh(y_pos, top[rank_col], color=bar_cols, alpha=0.92)
             ax.set_yticks(y_pos)
             ax.set_yticklabels([f"Domain #{int(c)} ({f:.1f} mHz, {int(nv)} vx)" for c, f, nv in zip(top["cell_id"], top["freq_mhz"], top["n_vox"])], color="#e2e8f0", fontsize=8.2)
             ax.invert_yaxis()
-        ax.set_title(f"D. Top 3D ERK Cellular Domains ({n_domains} total, {n_bursting} coupled)", color="#f8fafc", fontsize=10.5, fontweight="bold")
-        ax.set_xlabel("ERK Spectral Peak Z-Score", color="#cbd5e1")
+        ax.set_title(f"D. ERK-KTR Coupled Bursts ({n_bursting}/{n_domains} Null-Verified)", color="#f8fafc", fontsize=10.2, fontweight="bold")
+        ax.set_xlabel("Coupled ERK Burst Peak Score (r+ x Z)", color="#cbd5e1")
 
         fig.suptitle(f"Tutorial 03 TOML Pipeline — 3D Spheroid Volumetric Report ({stem})", color="#ffffff", fontsize=13, fontweight="bold", y=0.98)
         fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))

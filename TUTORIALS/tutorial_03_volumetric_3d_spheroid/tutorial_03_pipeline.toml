@@ -6,8 +6,8 @@
 [defaults]
 images = "./d10_s2_starved_EGF_spim"
 output = "./outputs/toml_pipeline"
-carrier_channel = 1
-responder_channel = 0
+carrier_channel = 1        # C02 (561 nm): mCherry-MinD synthetic carrier wave
+responder_channel = 0      # C01 (488 nm): ERK-KTR reporter (cytoplasmic/nuclear)
 min_freq_mhz = 33.0
 max_freq_mhz = 46.5
 

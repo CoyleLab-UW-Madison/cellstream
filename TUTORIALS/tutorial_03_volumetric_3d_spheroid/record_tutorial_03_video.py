@@ -2,10 +2,10 @@
 """
 Record a 1920x1080 (30 fps, H.264 + 5% lo-fi hip-hop AAC) Call-and-Response
 screencast tutorial driving the real napari-cellstream 5D & 3D Tools GUI on
-a Day-10 ERK-active MCF10A spheroid (`d10_s2_starved_EGF_spim`):
+a Day-10 MCF10A spheroid (`d10_s2_starved_EGF_spim`: `C01=ERK-KTR`, `C02=MinD carrier`):
 
-  Step 1: Smart memory-bounded SPIM load -> grayscale waves in 2D slices & live 3D Volume view
-          (`ndisplay`), then Shift+Click spike-free voxel (Z=7, Y=46, X=88) in Pixel Inspector.
+  Step 1: Smart memory-bounded SPIM load -> cortical MinD waves in Channel 1 (2D slice & 3D Volume view
+          with real surface propagation), then Shift+Click spike-free voxel (Z=7, Y=46, X=88).
   Step 2: Scrubbing the Time trackbar back and forth reveals severe 3D (Z, Y, X) drift.
   Step 3: 3D Tools -> 3D Z-Stack Registration (dZ, dY, dX) locks the spheroid rock-steady across
           the 2-hour movie, dramatically purifying single-voxel MinD + ERK co-oscillation spectra.
@@ -507,7 +507,7 @@ class NapariCanvasProxy(QLabel):
             vox = tuple(float(x) for x in target.scale[-3:])
 
         lo, hi = cl_key
-        wt_thr = lo + 0.14 * max(1.0, hi - lo)
+        wt_thr = lo + 0.20 * max(1.0, hi - lo)
         rgb_3d = render_volumetric_raycast(
             scalar_zyx=vol_3d,
             weight_zyx=vol_3d,
@@ -520,8 +520,8 @@ class NapariCanvasProxy(QLabel):
             vmin=lo,
             vmax=hi,
             weight_thresh=wt_thr,
-            extinction=0.22,
-            max_grid_size=96,
+            extinction=0.34,
+            max_grid_size=128,
             bg_rgb=(0.043, 0.055, 0.078),
         )
         if len(self._vol3d_cache) > 128:
@@ -1630,12 +1630,32 @@ def main():
 
     rec.call_then_act(
         "STEP 1 / 6",
-        "Live Waves in 2D Slice & 3D Volume View",
-        "Tune {green:Channel 0 (MinD)} contrast to {gold:(5, 1350)}, briefly inspect waves, then toggle {cyan:3D Volume view} to orbit the intact spheroid in **3D**",
+        "Watch Propagating MinD Waves in 2D Slice",
+        "Switch to {green:Channel 1 (MinD carrier)}, tune contrast to {gold:(35, 420)}, and press **Play** ({gold:7 fps}) to watch cortical **MinD waves** sweep around cells",
         pill_color=(56, 189, 248),
         highlight=layer_controls,
     )
-    rec.drag_contrast_limits(layer_controls, raw_layer, (5.0, 1350.0), drag_upper=True, duration_s=1.05)
+    rec.drag_dim_slider(qt_dims, vm, axis=2, start_val=0, end_val=1, duration_s=0.65)
+    rec.drag_contrast_limits(layer_controls, raw_layer, (35.0, 420.0), drag_upper=True, duration_s=1.05)
+    cur_t = rec.configure_and_play_dims(
+        qt_dims,
+        vm,
+        axis=0,
+        fps_movie=7,
+        t_start=0,
+        duration_s=3.2,
+        set_fps_via_popup=True,
+        t_stride_per_step=1,
+        stop_at_end=True,
+    )
+
+    rec.call_then_act(
+        "STEP 1 / 6",
+        "Live MinD Surface Waves in 3D Volume View",
+        "Toggle {cyan:3D Volume view} and orbit the intact spheroid while **MinD waves** propagate live across its **3D surface**",
+        pill_color=(56, 189, 248),
+        highlight=viewer_buttons.ndisplayButton,
+    )
     rec.highlight_widget = viewer_buttons.ndisplayButton
     rec.click_button(
         viewer_buttons.ndisplayButton,
@@ -1643,20 +1663,20 @@ def main():
         post_s=0.30,
         trigger_fn=lambda: setattr(vm.dims, "ndisplay", 3),
     )
-    canvas_proxy.cam_azim = -36.0
+    canvas_proxy.cam_azim = -32.0
     canvas_proxy.render_scene()
     rec.highlight_widget = canvas_proxy
     rec.configure_and_play_dims(
         qt_dims,
         vm,
         axis=0,
-        fps_movie=15,
-        t_start=0,
-        duration_s=4.8,
-        set_fps_via_popup=True,
+        fps_movie=7,
+        t_start=cur_t,
+        duration_s=5.0,
+        set_fps_via_popup=False,
         canvas_proxy=canvas_proxy,
-        orbit_3d=(-36.0, 32.0),
-        t_stride_per_step=4,
+        orbit_3d=(-32.0, 28.0),
+        t_stride_per_step=1,
         keyframe_at_end="keyframe_t3_01_3d_volume_waves.png",
         stop_at_end=True,
     )
@@ -1665,7 +1685,7 @@ def main():
     rec.call_then_act(
         "STEP 1 / 6",
         "Single-Voxel 5D Spectrum Inspection",
-        "Return to **2D slices**, move to {gold:Z = 7}, zoom in, and {cyan:Shift + Click} a clean ERK-active cell ({gold:Z=7, Y=46, X=88}) for **Time / FFT / CWT**",
+        "Return to **2D slices**, move to {gold:Z = 7}, zoom in, and {cyan:Shift + Click} a wave-active cell ({gold:Z=7, Y=46, X=88}) for **Time / FFT / CWT**",
         pill_color=(56, 189, 248),
         highlight=viewer_buttons.ndisplayButton,
     )
@@ -1698,7 +1718,7 @@ def main():
     rec.point_then_explain(
         "STEP 1 / 6",
         "Unregistered Voxel Spectrum Baseline",
-        "Even before drift correction you can see {gold:~41 mHz} {green:MinD} & {coral:ERK} peaks — but specimen motion makes the voxel leave the cell late in time",
+        "Even before drift correction you can see {gold:~41 mHz} {coral:Ch 0 (ERK-KTR)} & {green:Ch 1 (MinD)} peaks — but specimen motion makes the voxel leave the cell late in time",
         pill_color=(56, 189, 248),
         move_fn=(lambda: rec.move_cursor(float(r1_box[0] + 0.72 * (r1_box[2] - r1_box[0])), float((r1_box[1] + r1_box[3]) * 0.5), duration_s=0.58)) if r1_box else None,
         highlight_rect=r1_box,
@@ -1781,7 +1801,8 @@ def main():
         max_wait_s=95.0,
     )
     reg_layer = [l for l in vm.layers if l.name.endswith("_reg3d")][0]
-    reg_layer.contrast_limits = (5.0, 1350.0)
+    reg_layer.contrast_limits = (35.0, 420.0)
+    vm.dims.set_current_step(2, 1)
 
     rec.call_then_act(
         "STEP 3 / 6",
@@ -1792,6 +1813,7 @@ def main():
     )
     rec.click_layer_eye(layer_list, vm, raw_layer, False, move_s=0.45)
     rec.click_layer_row(layer_list, vm, reg_layer, move_s=0.42)
+    vm.dims.set_current_step(2, 1)
     rec.drag_dim_slider(qt_dims, vm, axis=0, start_val=0, end_val=801, duration_s=2.4, pause_at_end_s=0.40, sync_sw=sw)
     rec.drag_dim_slider(qt_dims, vm, axis=0, start_val=801, end_val=0, duration_s=1.6, sync_sw=sw)
 
@@ -1812,7 +1834,7 @@ def main():
     rec.point_then_explain(
         "STEP 3 / 6",
         "Stabilized 2-Hour Single-Voxel Co-Oscillation",
-        "With 3D drift removed, {green:MinD} & {coral:ERK} lock steadily onto our {gold:41.5 mHz} target voxel for the full {gold:120-min} experiment",
+        "With 3D drift removed, {coral:Ch 0 (ERK-KTR)} & {green:Ch 1 (MinD)} lock steadily onto our {gold:41.5 mHz} target voxel for the full {gold:120-min} experiment",
         pill_color=(167, 139, 250),
         move_fn=(lambda: rec.move_cursor(float(r0_box[0] + 0.65 * (r0_box[2] - r0_box[0])), float((r0_box[1] + r0_box[3]) * 0.5), duration_s=0.55)) if r0_box else None,
         highlight_rect=r0_box,
@@ -1828,7 +1850,7 @@ def main():
     rec.call_then_act(
         "STEP 4 / 6",
         "Select 3D Volumetric FM Barcode",
-        "Switch {cyan:3D Tools} to {cyan:3D Volumetric FM Barcode} — target {coral:Ch 1 (ERK)} ({gold:33–46.5 mHz}) in {gold:6 Z-slices/batch} so memory stays bounded",
+        "Switch {cyan:3D Tools} to {cyan:3D Volumetric FM Barcode} — target {green:Ch 1 (MinD carrier)} ({gold:33–46.5 mHz}) in {gold:6 Z-slices/batch} so memory stays bounded",
         pill_color=(52, 211, 153),
         highlight=sw.tools_3d_combo,
     )

@@ -54,8 +54,10 @@ def launch_gui() -> None:
     lyr = sw.load_volumetric_stream(str(spim_dir), auto_crop_tissue=True, pool_xy=1)
     if lyr is not None:
         lyr.colormap = "gray"
+        lyr.contrast_limits = (35.0, 420.0)
         viewer.dims.set_current_step(0, 0)
         viewer.dims.set_current_step(1, max(0, lyr.data.shape[1] // 2))
+        viewer.dims.set_current_step(2, 1)  # Channel 1 = MinD carrier
     sw.toolbox_tabs.setCurrentIndex(1)  # Open 3D Tools tab
     napari.run()
 
@@ -138,7 +140,7 @@ def run_headless() -> None:
     shifts_df = build_shifts_3d_dataframe(shifts_cpu, raw_shifts_zyx=raw_cpu, dt_s=dt_s, voxel_um={"z": voxel_um[0], "y": voxel_um[1], "x": voxel_um[2]})
     shifts_df.to_csv(OUT_DIR / "tutorial_03_shifts_3d.csv", index=False)
 
-    # Z-slabbed memory-safe 3D Vocoder (Ch 1 ERK reporter; Ch 0 structural mask)
+    # Z-slabbed memory-safe 3D Vocoder (Ch 1 MinD carrier; Ch 0 ERK-KTR structural/responder mask)
     struct_sum = np.zeros((Z, H, W), dtype=np.float64)
     for t0 in range(0, T, 64):
         struct_sum += vol_reg[t0 : min(t0 + 64, T), :, 0].sum(axis=0, dtype=np.float64)
@@ -191,17 +193,17 @@ def run_headless() -> None:
     mid_z = Z // 2
     mid_y = H // 2
     ax_k0 = fig.add_subplot(gs[0, 0:2])
-    kym_raw = vol_raw[:, mid_z, 0, mid_y, :].T
+    kym_raw = vol_raw[:, mid_z, 1, mid_y, :].T
     p_hi = np.percentile(kym_raw, 99.6)
-    ax_k0.imshow(kym_raw, aspect="auto", cmap="gray", vmin=0, vmax=p_hi, origin="upper")
-    ax_k0.set_title(f"Unregistered Kymograph (Z={mid_z}, Y={mid_y}) — X & Z Drift", color="#f87171", fontsize=10, fontweight="bold")
+    ax_k0.imshow(kym_raw, aspect="auto", cmap="gray", vmin=30, vmax=p_hi, origin="upper")
+    ax_k0.set_title(f"Unregistered MinD Kymograph (Z={mid_z}, Y={mid_y}) — X & Z Drift", color="#f87171", fontsize=10, fontweight="bold")
     ax_k0.set_xlabel("Frame (8.98 s/vol)", color="#cbd5e1")
     ax_k0.set_ylabel("X (px)", color="#cbd5e1")
 
     ax_k1 = fig.add_subplot(gs[0, 2:4])
-    kym_reg = vol_reg[:, mid_z, 0, mid_y, :].T
-    ax_k1.imshow(kym_reg, aspect="auto", cmap="gray", vmin=0, vmax=p_hi, origin="upper")
-    ax_k1.set_title("After Wave-Safe 3D (dZ, dY, dX) Registration — Locked Steady", color="#34d399", fontsize=10, fontweight="bold")
+    kym_reg = vol_reg[:, mid_z, 1, mid_y, :].T
+    ax_k1.imshow(kym_reg, aspect="auto", cmap="gray", vmin=30, vmax=p_hi, origin="upper")
+    ax_k1.set_title("After Wave-Safe 3D Registration — Stabilized MinD Wave Stripes", color="#34d399", fontsize=10, fontweight="bold")
     ax_k1.set_xlabel("Frame (8.98 s/vol)", color="#cbd5e1")
     ax_k1.set_ylabel("X (px)", color="#cbd5e1")
 
@@ -214,7 +216,7 @@ def run_headless() -> None:
         ax_s.set_xticks([])
         ax_s.set_yticks([])
 
-    fig.suptitle("Tutorial 03 — 3D Registration Stabilization & Depth-Resolved ERK FM Barcodes", color="#ffffff", fontsize=12.5, fontweight="bold")
+    fig.suptitle("Tutorial 03 — 3D Registration Stabilization & Depth-Resolved MinD Carrier FM Barcodes", color="#ffffff", fontsize=12.5, fontweight="bold")
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
     fig.savefig(OUT_DIR / "tutorial_03_drift_and_slices.png", facecolor="#0b0f17", dpi=160)
     plt.close(fig)
