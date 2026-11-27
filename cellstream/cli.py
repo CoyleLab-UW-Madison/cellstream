@@ -5,15 +5,13 @@ Command Line Interface entry point for cellstream.
 """
 
 import argparse
-from importlib.metadata import PackageNotFoundError, version
 import sys
 
 
 def _get_version() -> str:
-    try:
-        return version("cellstream")
-    except PackageNotFoundError:
-        return "0.1.2-dev"
+    from . import __version__
+
+    return __version__
 
 
 def main():

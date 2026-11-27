@@ -5,7 +5,7 @@ FROM pytorch/pytorch:2.2.0-cuda11.8-cudnn8-runtime
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies (git for cloning, build-essential just in case)
+# Install system dependencies (git for cloning, build-essential for extension wheels if needed)
 RUN apt-get update && apt-get install -y \
     git \
     build-essential \
@@ -17,13 +17,11 @@ WORKDIR /app
 # Upgrade pip
 RUN pip install --upgrade pip
 
-# This URL MUST match the PyTorch and CUDA versions of the base image (torch 2.2.0, cu118)
-RUN pip install torch-scatter -f https://data.pyg.org/whl/torch-2.2.0+cu118.html
-
-# Install the rest of the dependencies
+# Install Python scientific and microscopy dependencies
 RUN pip install \
-    "numpy<2" \
+    numpy \
     pandas \
+    pyarrow \
     scipy \
     cupy-cuda11x \
     matplotlib \
@@ -31,6 +29,9 @@ RUN pip install \
     nd2 \
     zarr \
     tqdm \
+    rich \
+    psutil \
+    tomli \
     ssqueezepy \
     pystackreg
 
@@ -39,5 +40,7 @@ RUN git clone https://github.com/CoyleLab-UW-Madison/cellstream.git && \
     cd cellstream && \
     pip install -e .
 
-# Example usage: docker run --gpus all -v /local/data:/app/data cellstream-headless python /app/cellstream/examples/cellstream_cwt_example___generate_cwts.py
+# Example usage:
+#   docker run --gpus all -v /local/data:/app/data cellstream-headless cellstream run /app/data/pipeline.toml
+#   docker run --gpus all -v /local/data:/app/data cellstream-headless python /app/cellstream/examples/cwt/cellstream_cwt_example___generate_cwts.py
 CMD ["/bin/bash"]

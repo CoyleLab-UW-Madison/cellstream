@@ -4,11 +4,7 @@ cellstream
 Microscopy and single-cell signal processing analysis tools.
 """
 
-from importlib.metadata import version, PackageNotFoundError
-try:
-    __version__ = version("cellstream")
-except PackageNotFoundError:
-    __version__ = "0.1.1"  # fallback for dev/editable installs
+__version__ = "0.2.0"
 
 # Core foundation modules
 from . import io
@@ -84,6 +80,7 @@ from .phase import winding_number
 from .spatial import crop_zarr_from_masks, paint_masks_with_property
 
 __all__ = [
+    "__version__",
     "io",
     "metadata",
     "zstack",

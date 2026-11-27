@@ -1,10 +1,21 @@
 [project]
 name = "cellstream"
-version = "0.1.2"
-description = "Microscopy and single-cell signal processing analysis tools"
+version = "0.2.0"
+description = "PyTorch-accelerated digital signal processing, 3D/5D spectral restoration, and declarative workflows for single-cell and tissue microscopy"
 authors = [{ name = "Coyle Lab @ UW-Madison" }]
 readme = "README.md"
 requires-python = ">=3.9"
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 
 dependencies = [
     "numpy",
@@ -20,6 +31,11 @@ dependencies = [
     "scipy",
     "tomli; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/CoyleLab-UW-Madison/cellstream"
+Repository = "https://github.com/CoyleLab-UW-Madison/cellstream"
+"Napari Plugin" = "https://github.com/CoyleLab-UW-Madison/napari-cellstream"
 
 [project.scripts]
 cellstream = "cellstream.cli:main"
@@ -38,5 +54,3 @@ include = ["cellstream*"]
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
-
-

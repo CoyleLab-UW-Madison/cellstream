@@ -1,45 +1,51 @@
-# Unpushed Changes Summary
-This document summarizes the changes incorporated since the last official commit on `origin/main` (online GitHub repository) for both the core `cellstream` codebase and the `napari-cellstream` plugin.
+# Changelog
 
-## 🧠 Core `cellstream` Codebase Updates
-*(~32 unpushed commits on local branch compared to online remote)*
+## v0.2.0 (`cellstream2`)
+
+Building directly on `cellstream`'s GPU-accelerated DSP, phase-field, and single-cell extraction core, `v0.2.0` adds hardware-aware streaming I/O, Zarr v2/v3 portability, declarative workflows, an agent-ready MCP interface, and full 3D/5D lightsheet restoration.
+
+### Hardware Metadata & Bounded-Memory Streaming
+* **Zero-Pixel Acquisition Inspection (`cellstream.metadata`):** Added `inspect_file_metadata` and `build_folder_manifest` across Nikon `.nd2` (multi-epoch timing, pixel calibration, DMD stimulation ROIs), OME-TIFF/ImageJ `.tif`, Flamingo SPIM sequence directories (with Z-sweep lag parsing and dropped-channel filtering), and Zarr v2/v3 stores (`TCZYX` / `TZCYX`).
+* **Streaming & Memory Planning (`cellstream.io`, `cellstream.zstack`):** Added `plan_memory_strategy`, chunked `MovieStream` / `open_stream`, pure-PyTorch `scatter_mean_std`, unified Zarr v2/v3 read/write helpers, ImageJ `<4 GB` / BigTIFF hyperstack export, and configurable Z-stack reductions (`max`, `mean`, `focus_weighted`, `spectral_3d`, `keep`).
+
+### Spectral Workflows, Compartments & Manifolds
+* **Spectral Vocoder & Coupled CWT (`cellstream.spectral`):** Added `generate_vocoder_features`, split/coupled Morlet CWT responder detection (`compute_piecewise_coupled_cwt`), Fourier Z-sweep inter-channel lag restoration, 3D wave-enhanced channels, and empirical anti-phase/in-band noise surrogate verification.
+* **Subcellular Compartments, 4D Tracking & Manifolds (`cellstream.compartments`, `cellstream.manifolds`):** Added 2D and anisotropic 3D iso-frequency domain segmentation, nuclear/cytoplasmic ring splitting, spatial coherence curves, Hungarian 4D `(z, y, x, f*)` domain tracking, stoichiometry-to-frequency 2D reference manifolds, Otsu bimodal cleaning, limit-cycle isochrons, and 5-state Markov portraits.
+
+### 3D Registration & Volumetric Visualization
+* **Wave-Safe Registration (`cellstream.registration`):** Added pure-PyTorch phase-correlation 2D registration (`register_wave_safe`), regularized 3D `(dZ, dY, dX)` registration (`register_wave_safe_3d`), and nearest-neighbor label mask warping (`warp_label_masks`, `warp_label_masks_3d`).
+* **Offscreen 3D Visualization (`cellstream.viz3d`):** Added standalone pure-PyTorch/NumPy Beer-Lambert raycasting (`full`, 90-degree `cutaway`, `smoked_glass`), optical-slice FM rendering, isotropic resampling, and 2x2 showcase overview cards.
+
+### Declarative `.toml` Runner, CLI & MCP Server
+* **CLI & Presets (`cellstream.cli`, `cellstream.workflows`, `cellstream.runner`):** Added `cellstream inspect`, `cellstream templates`, `cellstream init`, and preset workflows (`glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d` with `spheroid_3d` / `lightsheet_3d` aliases).
+* **MCP Server (`cellstream.mcp_server`):** Added `cellstream mcp`, a zero-dependency stdio JSON-RPC 2.0 server exposing `inspect_dataset`, `list_workflows`, `generate_workflow_toml`, `validate_pipeline_toml`, `run_pipeline_toml`, and `render_3d_volume`.
+
+### Companion `napari-cellstream` v0.2.0 Updates
+* Metadata- & memory-aware `load_image` across `.nd2`, `.tif`, `.zarr` (v2/v3), and SPIM directories, automatic physical `mHz` Pixel Inspector axes when `dt_s` is known, and automatic physical 3D/5D `(Z, Y, X)` micron voxel `scale` propagation onto napari layers.
+
+---
+
+## Earlier Releases & Core Updates (Phase, FTLE, Streamlines & Spatial Cropping)
 
 ### Architecture & Restructuring
-* **Phase & Flow Merge:** Completely overhauled the architecture by merging the `flow/` module into `phase/` and creating a unified `cellstream.features` module. This centralizes all phase-field and flow analysis, making the API significantly cleaner and easier to maintain.
-* **Module Cleanup:** Moved `generate_phase_features` to utility files, fixed device defaults, and added comprehensive shape validation for Zarr schema handling.
+* **Phase & Flow Merge:** Unified the `flow/` and `phase/` modules under `phase/` alongside `cellstream.features`, centralizing phase-field and flow analysis into a clean API.
+* **Module & Schema Polish:** Consolidated `generate_phase_features` utilities, refined device defaults, and added shape validation for Zarr schema handling.
 
 ### Advanced Flow Dynamics (FTLE & Streamlines)
-* **High-Performance Tracing:** Replaced the older PIV approach with a GPU-accelerated particle streamline tracer.
+* **High-Performance Tracing:** Introduced a GPU-accelerated particle streamline tracer for oscillatory vector fields.
 * **FTLE Computation:** Added capabilities to compute both **Forward and Backward FTLE** (Finite-Time Lyapunov Exponent) fields.
-* **Advanced Streamline Models:** Introduced sophisticated streamline features like phase-colored particles, static streamlines, and a birth-rate particle injection model. Includes `stream_mask` support to restrict and respawn particles inside cells.
+* **Advanced Streamline Models:** Added phase-colored particles, static streamlines, and a birth-rate particle injection model with `stream_mask` support.
 
 ### Spatial Cropping & Zarr Integration
-* **Spatial Cropping:** Added spatial tools like `crop_zarr_from_masks` along with thumbnail generation.
+* **Spatial Cropping:** Added `crop_zarr_from_masks` along with per-cell thumbnail generation and `paint_masks_with_property`.
 * **Raw Datastreams:** Integrated raw datastreams and mean expression levels directly into Zarr crop outputs.
-* **Handling Enhancements:** Corrected boolean masks, resolved phase array searching logic for 4D CWT shapes, and supported Zarr stores where cells are at the root level.
+* **Array & Root-Store Support:** Enhanced boolean masks, 4D CWT array discovery, and root-level Zarr store support.
 
 ### Performance & Optimization
-* **CWT Decoupling:** Drastically accelerated CWT metadata processing by pre-aggregating temporal statistics and fully decoupling the stats engine from Pandas using tensor means.
-* **Lookups:** Pre-computed `scale_to_freq` lookups once and used advanced indexing in `query_cwt_block`.
+* **CWT Decoupling:** Accelerated CWT metadata aggregation with vectorized tensor means before DataFrame export.
+* **Lookups:** Pre-computed `scale_to_freq` lookups and used advanced indexing in `query_cwt_block`.
 
----
-
-## 🎨 `napari-cellstream` Plugin Updates
-*(~19 unpushed commits on local branch compared to online remote)*
-
-### Phase Velocity & Image Tools UI
-* **New Extraction Tool:** Added a brand new Phase Velocity extraction tool to the Image Tools widget stack, exposing the new GPU streamline tracer directly in Napari.
-* **Visualizations:** Added options for visualizing **Transport Highways**, **Static Streamlines**, and generating dense angle/magnitude images.
-* **FTLE & Vectors:** Added built-in toggles for Forward and Backward FTLE visualizations. Aligned phase velocity vectors to the 4D Napari grid scales and color maps.
-
-### Phase Features Widget Consolidation
-* **Widget Merging:** Merged the older `phase_defects_widget` into a unified `phase_features_widget`.
-* **API Delegation:** The unified widget now delegates completely to the refactored `cellstream` core API for its logic, drastically simplifying the UI code layer.
-
-### Results Routing & Zarr Saving
-* **Unified Results:** Routed all phase velocity outputs through the central Results Tree.
-* **Seamless Saving:** Added a new `save_to_zarr` toggle, allowing you to easily save pipeline outputs right back to your source Zarr stores straight from the UI.
-
----
-
-*(Note: There are also a few unstaged working changes and new example scripts like `process_zarr_crops.py` currently sitting in the local directories.)*
+### `napari-cellstream` Interactive Enhancements
+* **Phase Velocity & Image Tools UI:** Exposed GPU streamline tracing, **Transport Highways**, **Static Streamlines**, vector fields, and **Forward/Backward FTLE** toggles inside napari.
+* **Phase Features Widget Consolidation:** Merged `phase_defects_widget` into a unified `phase_features_widget` backed directly by the `cellstream` core API.
+* **Results Routing & Zarr Saving:** Routed velocity outputs through the central Results Tree with a direct `save_to_zarr` toggle.

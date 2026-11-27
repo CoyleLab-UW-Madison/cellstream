@@ -1,7 +1,6 @@
 ﻿name: cellstream-cpu-env
 channels:
   - pytorch
-  - pyg
   - conda-forge
   - defaults
 dependencies:
@@ -10,21 +9,21 @@ dependencies:
   - pytorch
   - torchvision
   - cpuonly
-  - numpy<2
+  - numpy
   - pandas
   - pyarrow
   - scipy
   - matplotlib
-  
-  - pytorch-scatter
-  
+  - psutil
+  - tqdm
+
   # Image analysis and GUI dependencies
   - napari
   - pyqt
   - rich
   - tifffile
   - zarr
-  
+
   # Pip for packages not available or reliably maintained in conda channels
   - pip
   - pip:

@@ -2,24 +2,23 @@
 channels:
   - pytorch
   - nvidia
-  - pyg
   - conda-forge
   - defaults
 dependencies:
   - python=3.10
-  # PyTorch and core scientific computing
+  # PyTorch GPU build & core scientific computing
   - pytorch=*=*cuda*
   - pytorch-cuda=11.8
   - cuda-toolkit=11.8
   - torchvision
-  - numpy<2
+  - numpy
   - pandas
   - pyarrow
   - scipy
   - cupy
-  
-  - pytorch-scatter #pyg should pull correct build
-  
+  - psutil
+  - tqdm
+
   # Image analysis and GUI dependencies
   - napari
   - pyqt
@@ -27,7 +26,7 @@ dependencies:
   - tifffile
   - zarr
   - matplotlib
-  
+
   # Pip for packages not available or reliably maintained in conda channels
   - pip
   - pip:
