@@ -1,0 +1,52 @@
+# Tutorial 01 Declarative Pipeline: Ingest -> Phase Vocoder -> FFT -> CWT -> Custom Hook
+# Run dry-run: python -m cellstream.cli run tutorial_01_pipeline.toml --dry-run
+# Run job:     python -m cellstream.cli run tutorial_01_pipeline.toml
+
+[defaults]
+images = "./example_timeseries_mini_0.tif"
+masks = "./example_timeseries_mini_0_masks.tif"
+output = "./outputs/toml_pipeline"
+carrier_channel = 1
+use_gpu = true
+
+# 1. Stage raw movie & segmentation masks into shared Zarr workspace
+[[jobs]]
+type = "ingest"
+z_policy = "max"
+normalize_histogram = false
+
+# 2. High-resolution Phase Vocoder FM barcode + cross-channel MinE/MinD phase offset
+[[jobs]]
+type = "vocoder"
+d_channel = 1
+e_channel = 0
+min_freq_mhz = 16.0
+max_freq_mhz = 85.0
+
+# 3. Full-field FFT matching the GUI tutorial parameters (bins 6–40)
+[[jobs]]
+type = "fft"
+process_full_field = true
+cutoff_frequency_bin = 6
+max_bin = 40
+batch_size = 512
+
+# 4. Carrier-locked CWT matching GUI scales 90–145 on Channel 1 (MinD)
+[[jobs]]
+type = "cwt"
+process_full_field = true
+min_scale = 90
+max_scale = 145
+num_filter_banks = 1
+blocks = 128
+
+[jobs.channel_outputs]
+"0" = ["amp", "freq", "z_score"]
+"1" = ["amp", "freq", "z_score"]
+
+# 5. Custom Python hook generating filtered barcode CSV/Parquet + diagnostic 4-panel plot
+[[jobs]]
+type = "custom"
+callable = "./tutorial_01_hooks.py:summarize_and_plot_barcodes"
+table_name = "high_snr_barcode_cells"
+z_min = 4.0

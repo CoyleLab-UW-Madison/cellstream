@@ -1,0 +1,49 @@
+# Tutorial 02 Declarative Pipeline: Ingest -> Morlet Coupled CWT -> Beta=6 CWT -> Custom Hook
+# Run dry-run: python -m cellstream.cli run tutorial_02_pipeline.toml --dry-run
+# Run job:     python -m cellstream.cli run tutorial_02_pipeline.toml
+
+[defaults]
+images = "./timeseries_for_cwt.tif"
+masks = "./timeseries_masks_for_cwt.tif"
+output = "./outputs/toml_pipeline"
+carrier_channel = 0
+use_gpu = true
+
+# 1. Stage registered stimulus movie & dynamic track masks into Zarr workspace
+[[jobs]]
+type = "ingest"
+z_policy = "max"
+normalize_histogram = false
+
+# 2. Piecewise carrier-coupled Morlet CWT statistical responder analysis
+[[jobs]]
+type = "coupled_cwt"
+coupling_mode = "morlet"
+responder_channel = 2
+signal_channels = [1, 2]
+min_freq_mhz = 35.0
+max_freq_mhz = 95.0
+stim_frame = 61
+save_wave_channels = true
+
+# 3. Pixelwise time-resolved CWT with high temporal precision (gmw beta=6, scales 30–90)
+[[jobs]]
+type = "cwt"
+process_full_field = true
+min_scale = 30
+max_scale = 90
+num_filter_banks = 1
+blocks = 64
+wavelet = "('gmw', {'gamma': 3, 'beta': 6})"
+
+[jobs.channel_outputs]
+"0" = ["amp", "freq", "z_score"]
+"1" = ["amp", "freq", "z_score"]
+"2" = ["amp", "freq", "z_score"]
+
+# 4. Custom Python hook merging Morlet calls + beta=6 CWT fold changes & plotting summary sheet
+[[jobs]]
+type = "custom"
+callable = "./tutorial_02_hooks.py:plot_coupled_responder_report"
+table_name = "agonist_responder_summary"
+stim_frame = 61
