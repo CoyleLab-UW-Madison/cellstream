@@ -8,11 +8,11 @@ Fast, PyTorch-accelerated digital signal processing, spectral restoration, and d
 
 ## Key Capabilities
 
-- **Spectral & Phase-Field Signal Processing**: Fast FFT, CWT, STFT, Hilbert transforms, FIR/bandpass filter banks, Phase Vocoder FM barcode maps (`generate_vocoder_features`), piecewise/coupled CWT responder analysis, topological winding numbers, Forward/Backward FTLE, and GPU particle streamlines (`cellstream.phase`).
-- **Single-Cell, Subcellular & Tissue Geometry**: Pure-PyTorch per-label time-series extraction (`scatter_mean_std`, `extract_single_cell_data`), nuclear/cytoplasmic compartment splitting (`cellstream.compartments`), 2D/3D iso-frequency domain segmentation & Hungarian 4D `(z, y, x, f*)` tracking, stoichiometry-to-frequency 2D manifolds & limit-cycle isochrons (`cellstream.manifolds`), and per-cell Zarr cropping (`cellstream.spatial`).
-- **Hardware-Aware Metadata & Bounded-Memory Streaming**: Zero-pixel inspection (`inspect_file_metadata`, `build_folder_manifest`) across Nikon `.nd2` (including multi-epoch stitches and DMD stimulation ROIs), OME-TIFF/ImageJ `.tif`, Flamingo SPIM sequence directories, and Zarr v2/v3 stores; automatic RAM/VRAM planning (`plan_memory_strategy`) and chunked `MovieStream` iteration.
-- **Z-Stacks, 3D SPIM Restoration & Volumetric Rendering**: Flexible Z-stack policies (`max`, `mean`, `focus_weighted`, post-spectral `spectral_3d`, and 5D `keep`), wave-safe 2D and 3D `(dZ, dY, dX)` registration with label-mask warping (`cellstream.registration`), Fourier inter-channel Z-sweep lag correction, ImageJ/BigTIFF hyperstack export, and standalone offscreen 3D raycast / cutaway wedge / smoked-glass showcase rendering (`cellstream.viz3d`).
-- **Declarative `.toml` Workflows, CLI & MCP Server**: Reproducible pipelines via `cellstream run`, six built-in workflow presets (`cellstream templates` / `cellstream init`), and a zero-dependency stdio Model Context Protocol server (`cellstream mcp`) so coding agents can inspect acquisitions, author TOMLs, execute jobs, and render 3D views.
+- **Pixel-to-Tissue Spectral & Wave Analysis**: Map oscillation frequencies, amplitudes, phases, and time-varying wave packets across every pixel, trace wave propagation highways and topological phase defects, and detect downstream signaling responses coupled to a dynamic carrier.
+- **Single-Cell, Subcellular & Domain Profiling**: Extract per-cell and nuclear/cytoplasmic time-series from segmentation masks, segment and track coherent iso-frequency domains in 2D monolayers or 3D tissues, and map how protein stoichiometry shapes oscillation frequency.
+- **Automatic Metadata & Out-of-Core Streaming**: Process multi-gigabyte Nikon `.nd2`, OME-TIFF/ImageJ `.tif`, lightsheet sequence folders, and Zarr datasets within available RAM/VRAM, automatically carrying forward frame intervals, physical micron scales, multi-epoch stitches, and optogenetic stimulation ROIs.
+- **3D Z-Stack & Volumetric Lightsheet Restoration**: Analyze 3D Z-stacks without canceling out-of-phase waves across planes, correct 2D/3D sample drift while preserving traveling waves, align sequential Z-sweep channel delays, export ImageJ-ready hyperstacks, and render 3D volumetric, cutaway, and showcase views.
+- **Turnkey `.toml` Workflows & Agent Integration**: Run reproducible multi-step analyses from concise `.toml` configs (`cellstream run`), scaffold pipelines from built-in presets (`cellstream init`), or connect AI assistants via `cellstream mcp` to inspect datasets, configure workflows, and render 3D outputs.
 
 ---
 
@@ -37,7 +37,7 @@ For interactive browsing and pixel-level diagnostics, pair `cellstream` with the
 For compute servers and containerized jobs, use the included `Dockerfile` to run `cellstream` headlessly with CUDA acceleration.
 
 ### Manual Installation
-Install PyTorch for your CPU, CUDA, or MPS setup (per-label reductions run natively in pure PyTorch with standard PyTorch wheels—no extra custom scatter extension builds are required), then install `cellstream`:
+Install [PyTorch](https://pytorch.org/) for your system (CUDA, Apple Silicon MPS, or CPU), then install `cellstream`:
 
 ```bash
 pip install git+https://github.com/CoyleLab-UW-Madison/cellstream
@@ -75,12 +75,12 @@ cellstream run pipeline.toml
 
 | Preset (`.toml` workflow) | Example Config | Purpose |
 |---|---|---|
-| `glp1r_coupling` | [glp1r_coupling.toml](examples/workflows/glp1r_coupling.toml) | Carrier-coupled split Morlet CWT responder analysis with empirical null gating |
-| `opto_dmd_triage` | [opto_dmd_triage.toml](examples/workflows/opto_dmd_triage.toml) | Optogenetic DMD ROI partitioning, drift triage, and PRE/ON/POST Phase Vocoder states |
-| `stemcell_vocoder` | [stemcell_vocoder.toml](examples/workflows/stemcell_vocoder.toml) | Dual-channel Phase Vocoder FM barcodes, iso-frequency domains, 2D manifold & spatial coherence |
-| `nls_wave_navigator` | [nls_wave_navigator.toml](examples/workflows/nls_wave_navigator.toml) | Single-pass windowed navigator, nuclear/cytoplasmic compartment split & limit-cycle isochrons |
-| `zstack_3d_waves` | [zstack_3d_waves.toml](examples/workflows/zstack_3d_waves.toml) | 5D `(T, Z, C, Y, X)` post-spectral Z-stack wave projection preserving out-of-phase 3D oscillations |
-| `volumetric_3d` *(aliases: `spheroid_3d`, `lightsheet_3d`)* | [spheroid_3d_lightsheet.toml](examples/workflows/spheroid_3d_lightsheet.toml) | End-to-end 3D SPIM restoration, `(dZ, dY, dX)` wave-safe registration, 4D tracking & `viz3d` cards |
+| `glp1r_coupling` | [glp1r_coupling.toml](examples/workflows/glp1r_coupling.toml) | Identify downstream cellular signaling responses coupled to a dynamic oscillatory carrier |
+| `opto_dmd_triage` | [opto_dmd_triage.toml](examples/workflows/opto_dmd_triage.toml) | Partition optogenetic DMD stimulation regions, screen out focal drift, and classify pre/on/post responses |
+| `stemcell_vocoder` | [stemcell_vocoder.toml](examples/workflows/stemcell_vocoder.toml) | Profile dual-channel oscillators, segment spatial frequency domains, map stoichiometry-to-frequency relationships, and measure neighborhood coherence |
+| `nls_wave_navigator` | [nls_wave_navigator.toml](examples/workflows/nls_wave_navigator.toml) | Stream long movies in rolling windows, separate nuclear vs. cytoplasmic dynamics, and trace oscillation phase portraits |
+| `zstack_3d_waves` | [zstack_3d_waves.toml](examples/workflows/zstack_3d_waves.toml) | Quantify oscillations across 5D Z-stacks without averaging away out-of-phase 3D wave activity across focal planes |
+| `volumetric_3d` *(aliases: `spheroid_3d`, `lightsheet_3d`)* | [spheroid_3d_lightsheet.toml](examples/workflows/spheroid_3d_lightsheet.toml) | Process multi-channel 3D lightsheet time-series from drift and channel-lag correction through 4D domain tracking and volumetric rendering |
 
 Classic job-chain configurations (`cwt`, `fft`, `stft`, `phase`, `crop`) remain supported alongside presets; see `examples/tomls/`.
 
