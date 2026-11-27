@@ -364,10 +364,10 @@ def render_volumetric_raycast(
         if np.any(quiet_domain_mask):
             rgb_np[quiet_domain_mask] = np.array([0.32, 0.35, 0.40], dtype=np.float32)
             alpha_np[quiet_domain_mask] = 0.70
-        elif structural_zyx is not None:
-            shell_mask = (st_norm > 0.25) & (~active_mask)
+        if structural_zyx is not None:
+            shell_mask = (st_norm > 0.22) & (~active_mask) & (~quiet_domain_mask)
             rgb_np[shell_mask] = np.array([0.28, 0.30, 0.35], dtype=np.float32)
-            alpha_np[shell_mask] = 0.25 * st_norm[shell_mask]
+            alpha_np[shell_mask] = 0.22 * st_norm[shell_mask]
 
         alpha_np[active_mask] = 1.0
 

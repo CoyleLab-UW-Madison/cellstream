@@ -382,7 +382,11 @@ class MovieStream:
                     arr5d = arr5d[:, :, list(channels), :, :]
                 return arr5d
 
-        frames = [self._read_single_raw_t(t) for t in idx_list]
+        if self.metadata.format == "spim_dir" and len(idx_list) > 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(idx_list))) as ex:
+                frames = list(ex.map(self._read_single_raw_t, idx_list))
+        else:
+            frames = [self._read_single_raw_t(t) for t in idx_list]
         arr5d = np.stack(frames, axis=0)
         if channels is not None:
             arr5d = arr5d[:, :, list(channels), :, :]

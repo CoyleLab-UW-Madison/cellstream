@@ -916,6 +916,21 @@ def run_vocoder_stage(
             device=device,
         )
 
+        if ts.dim() == 5:
+            if str(eff_z).lower() == "keep":
+                struct = ts[:, :, 0].float().mean(dim=0)
+            else:
+                struct = ts[:, :, 0].float().mean(dim=0).max(dim=0).values
+        else:
+            struct = ts[:, car_ch].float().mean(dim=0)
+
+        if ts.dim() == 5 and str(eff_z).lower() == "keep" and "z_score" in voc:
+            st_np = struct.detach().cpu().numpy() if isinstance(struct, torch.Tensor) else np.asarray(struct, dtype=np.float32)
+            p20, p95 = np.percentile(st_np, [20.0, 95.0])
+            if p95 > 4.0 * max(p20, 1.0):
+                tmask = st_np > max(p20 * 2.0 + 1.5, p20 + 0.03 * (p95 - p20))
+                voc["z_score"][:, ~tmask] = 0.0
+
         for k, v in voc.items():
             if k == "_attrs":
                 continue
@@ -925,14 +940,6 @@ def run_vocoder_stage(
         _write_zarr_array(root, "z_score", voc["z_score"][car_ch])
         _write_zarr_array(root, "amp_phys", voc["amp_phys"][car_ch])
         _write_zarr_array(root, "phase", voc["phase"][car_ch])
-
-        if ts.dim() == 5:
-            if str(eff_z).lower() == "keep":
-                struct = ts[:, :, car_ch].float().mean(dim=0)
-            else:
-                struct = ts[:, :, car_ch].float().mean(dim=0).max(dim=0).values
-        else:
-            struct = ts[:, car_ch].float().mean(dim=0)
         _write_zarr_array(root, "structural", struct)
 
         if "masks" in root:

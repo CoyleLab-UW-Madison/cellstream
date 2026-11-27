@@ -1,6 +1,7 @@
 raw_data
 examples/raw
 TUTORIALS/**/outputs/
+TUTORIALS/tutorial_03_volumetric_3d_spheroid/d10_s2_starved_EGF_spim/
 *.egg-info/
 __pycache__/
 *.pyc

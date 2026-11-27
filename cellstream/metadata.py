@@ -1179,15 +1179,49 @@ def _inspect_spim_dir(path: Path) -> AcquisitionMetadata:
     stack_acq_s = (stack_acq_us / 1e6) if (stack_acq_us and stack_acq_us > 0) else None
     interval_s = _parse_dd_hh_mm_ss(wf_kv.get("Interval (dd:hh:mm:ss)"))
     duration_cfg_s = _parse_dd_hh_mm_ss(wf_kv.get("Duration (dd:hh:mm:ss)"))
+    fm_step_t = _safe_num(fm_kv.get("StepSizeT"))
+
+    def _parse_timing_table(tf_path: Path) -> List[Tuple[float, Optional[float]]]:
+        rows: List[Tuple[float, Optional[float]]] = []
+        try:
+            for line in tf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or "=" in s or ":" in s:
+                    continue
+                parts = s.split()
+                t_val = _safe_num(parts[0])
+                if t_val is None:
+                    continue
+                dt_val = _safe_num(parts[1]) if len(parts) >= 2 else None
+                rows.append((t_val, dt_val))
+        except Exception:
+            return []
+        return rows
+
+    timing_tables: List[Tuple[Path, List[Tuple[float, Optional[float]]]]] = [
+        (tf, _parse_timing_table(tf)) for tf in timing_files
+    ]
 
     dt_s: Optional[float] = None
     if interval_s is not None and interval_s > 0.0:
         dt_s = interval_s
+    elif fm_step_t is not None and fm_step_t > 0.0:
+        dt_s = fm_step_t
     elif T > 1 and duration_cfg_s is not None and duration_cfg_s > 0.0:
         dt_s = duration_cfg_s / float(T - 1)
-    elif stack_acq_s is not None and stack_acq_s > 0.0:
+    elif timing_tables and timing_tables[0][1]:
+        first_rows = timing_tables[0][1]
+        col_dts = [r[1] for r in first_rows if r[1] is not None and r[1] > 0.0]
+        if col_dts:
+            dt_s = float(np.median(np.asarray(col_dts, dtype=np.float64)))
+        elif len(first_rows) > 1:
+            diffs = np.diff(np.asarray([r[0] for r in first_rows], dtype=np.float64))
+            pos = diffs[diffs > 1e-4]
+            if len(pos) > 0:
+                dt_s = float(np.median(pos))
+    if dt_s is None and stack_acq_s is not None and stack_acq_s > 0.0:
         dt_s = stack_acq_s * max(1, C) * 1.15
-    elif T > 1:
+    elif dt_s is None and T > 1:
         try:
             t_steps = [frame_paths[i][0].stat().st_mtime - frame_paths[0][0].stat().st_mtime for i in range(min(T, 6))]
             diffs = np.diff(np.asarray(t_steps, dtype=np.float64))
@@ -1204,14 +1238,28 @@ def _inspect_spim_dir(path: Path) -> AcquisitionMetadata:
     multi_lasers = str(wf_kv.get("Run stack with multiple lasers on", "false")).strip().lower() == "true"
     channel_delays_s = [0.0] * C
     if C > 1 and not multi_lasers:
+        table_t0: Dict[str, float] = {}
+        for tf_path, rows in timing_tables:
+            if not rows:
+                continue
+            for tag in c_tags:
+                if f"_{tag}_" in tf_path.name or tf_path.name.startswith(f"{tag}_"):
+                    table_t0[tag] = float(rows[0][0])
+                    break
         mtimes_t0: List[float] = []
         try:
             mtimes_t0 = [fp.stat().st_mtime for fp in frame_paths[0]]
         except Exception:
             mtimes_t0 = []
+        base_table_t0 = table_t0.get(c_tags[0]) if c_tags else None
         for k in range(1, C):
             lag_k: Optional[float] = None
-            if len(mtimes_t0) == C:
+            tag_k = c_tags[k] if k < len(c_tags) else ""
+            if base_table_t0 is not None and tag_k in table_t0:
+                dt_k = float(table_t0[tag_k] - base_table_t0)
+                if dt_k >= 0.0 and (not dt_s or dt_k < dt_s):
+                    lag_k = dt_k
+            if lag_k is None and len(mtimes_t0) == C:
                 dm = float(mtimes_t0[k] - mtimes_t0[0])
                 if dt_s and dt_s > 0 and (0.05 * dt_s <= dm <= 0.95 * dt_s):
                     lag_k = dm

@@ -578,6 +578,7 @@ def _upsampled_dft_phase_corr_3d(
     ref: torch.Tensor,
     upsample_factor: int = 8,
     max_shift_zyx: Optional[Tuple[float, float, float]] = None,
+    chunk_n: int = 24,
 ) -> torch.Tensor:
     """
     Compute sub-voxel `(dz, dy, dx)` shifts aligning 3D volumes `mov` `(N, Z, H, W)` to `ref` `(Z, H, W)`.
@@ -585,41 +586,22 @@ def _upsampled_dft_phase_corr_3d(
     """
     N, Z, H, W = mov.shape
     device = mov.device
-    F_ref = torch.fft.fftn(ref.float(), dim=(-3, -2, -1))
-    F_mov = torch.fft.fftn(mov.float(), dim=(-3, -2, -1))
-    cross = F_mov * torch.conj(F_ref).unsqueeze(0)
-    # Regularize cross-power denominator so dead Nyquist bins do not amplify ringing
-    reg_eps = 0.005 * cross.abs().amax(dim=(-3, -2, -1), keepdim=True).clamp(min=1e-12)
-    cross_norm = cross / (cross.abs() + reg_eps)
-    cc = torch.fft.ifftn(cross_norm, dim=(-3, -2, -1)).real  # (N, Z, H, W)
+    F_ref_conj = torch.conj(torch.fft.fftn(ref.float(), dim=(-3, -2, -1))).unsqueeze(0)
 
     fz_idx = torch.fft.fftfreq(Z, d=1.0, device=device) * Z
     fy_idx = torch.fft.fftfreq(H, d=1.0, device=device) * H
     fx_idx = torch.fft.fftfreq(W, d=1.0, device=device) * W
-
+    valid: Optional[torch.Tensor] = None
     if max_shift_zyx is not None:
         lz, ly, lx = [float(v) for v in max_shift_zyx]
         valid = (
             (fz_idx.abs().view(Z, 1, 1) <= lz)
             & (fy_idx.abs().view(1, H, 1) <= ly)
             & (fx_idx.abs().view(1, 1, W) <= lx)
-        )
-        cc = cc.masked_fill(~valid.unsqueeze(0), -1e9)
-
-    flat_idx = cc.view(N, -1).argmax(dim=-1)
-    hw = H * W
-    iz_raw = flat_idx // hw
-    rem = flat_idx % hw
-    iy_raw = rem // W
-    ix_raw = rem % W
-
-    sz_int = torch.where(iz_raw > Z // 2, iz_raw - Z, iz_raw).float()
-    sy_int = torch.where(iy_raw > H // 2, iy_raw - H, iy_raw).float()
-    sx_int = torch.where(ix_raw > W // 2, ix_raw - W, ix_raw).float()
+        ).unsqueeze(0)
 
     up = max(1, int(upsample_factor))
-    if up <= 1:
-        return torch.stack([sz_int, sy_int, sx_int], dim=-1)
+    shifts_out = torch.empty((N, 3), dtype=torch.float32, device=device)
 
     fz_freq = torch.fft.fftfreq(Z, d=1.0, device=device)
     fy_freq = torch.fft.fftfreq(H, d=1.0, device=device)
@@ -627,25 +609,51 @@ def _upsampled_dft_phase_corr_3d(
     n_sub = int(math.ceil(up * 1.5))
     offsets = torch.arange(-n_sub // 2, -n_sub // 2 + n_sub, dtype=torch.float32, device=device) / float(up)
     M = len(offsets)
-    cpx_dtype = cross_norm.dtype
+    hw = H * W
+    step = max(1, int(chunk_n))
 
-    shifts_out = torch.empty((N, 3), dtype=torch.float32, device=device)
-    for t in range(N):
-        cand_z = sz_int[t] + offsets
-        cand_y = sy_int[t] + offsets
-        cand_x = sx_int[t] + offsets
-        kz = torch.exp(2j * math.pi * cand_z.unsqueeze(1) * fz_freq.unsqueeze(0)).to(cpx_dtype)
-        ky = torch.exp(2j * math.pi * cand_y.unsqueeze(1) * fy_freq.unsqueeze(0)).to(cpx_dtype)
-        kx = torch.exp(2j * math.pi * cand_x.unsqueeze(1) * fx_freq.unsqueeze(0)).to(cpx_dtype)
-        sub_cc = torch.einsum("mz,zyx,ny,px->mnp", kz, cross_norm[t], ky, kx).real
-        best_flat = int(sub_cc.argmax().item())
-        bz = best_flat // (M * M)
-        rem_sub = best_flat % (M * M)
-        by = rem_sub // M
-        bx = rem_sub % M
-        shifts_out[t, 0] = cand_z[bz] if Z > 1 else 0.0
-        shifts_out[t, 1] = cand_y[by]
-        shifts_out[t, 2] = cand_x[bx]
+    for s in range(0, N, step):
+        e = min(s + step, N)
+        nb = e - s
+        F_mov = torch.fft.fftn(mov[s:e].float(), dim=(-3, -2, -1))
+        cross = F_mov * F_ref_conj
+        reg_eps = 0.005 * cross.abs().amax(dim=(-3, -2, -1), keepdim=True).clamp(min=1e-12)
+        cross_norm = cross / (cross.abs() + reg_eps)
+        cc = torch.fft.ifftn(cross_norm, dim=(-3, -2, -1)).real  # (nb, Z, H, W)
+        if valid is not None:
+            cc = cc.masked_fill(~valid, -1e9)
+
+        flat_idx = cc.view(nb, -1).argmax(dim=-1)
+        iz_raw = flat_idx // hw
+        rem = flat_idx % hw
+        iy_raw = rem // W
+        ix_raw = rem % W
+
+        sz_int = torch.where(iz_raw > Z // 2, iz_raw - Z, iz_raw).float()
+        sy_int = torch.where(iy_raw > H // 2, iy_raw - H, iy_raw).float()
+        sx_int = torch.where(ix_raw > W // 2, ix_raw - W, ix_raw).float()
+
+        if up <= 1:
+            shifts_out[s:e] = torch.stack([sz_int, sy_int, sx_int], dim=-1)
+            continue
+
+        cpx_dtype = cross_norm.dtype
+        for t in range(nb):
+            cand_z = sz_int[t] + offsets
+            cand_y = sy_int[t] + offsets
+            cand_x = sx_int[t] + offsets
+            kz = torch.exp(2j * math.pi * cand_z.unsqueeze(1) * fz_freq.unsqueeze(0)).to(cpx_dtype)
+            ky = torch.exp(2j * math.pi * cand_y.unsqueeze(1) * fy_freq.unsqueeze(0)).to(cpx_dtype)
+            kx = torch.exp(2j * math.pi * cand_x.unsqueeze(1) * fx_freq.unsqueeze(0)).to(cpx_dtype)
+            sub_cc = torch.einsum("mz,zyx,ny,px->mnp", kz, cross_norm[t], ky, kx).real
+            best_flat = int(sub_cc.argmax().item())
+            bz = best_flat // (M * M)
+            rem_sub = best_flat % (M * M)
+            by = rem_sub // M
+            bx = rem_sub % M
+            shifts_out[s + t, 0] = cand_z[bz] if Z > 1 else 0.0
+            shifts_out[s + t, 1] = cand_y[by]
+            shifts_out[s + t, 2] = cand_x[bx]
     return shifts_out
 
 

@@ -1,0 +1,63 @@
+# Tutorial 03 — Declarative Composable 3D Volumetric Pipeline
+# Run from inside TUTORIALS/tutorial_03_volumetric_3d_spheroid/:
+#   cellstream run tutorial_03_pipeline.toml
+# (First run `python prepare_tutorial_03_data.py` if `d10_s2_starved_EGF_spim/` does not yet exist.)
+
+[defaults]
+images = "./d10_s2_starved_EGF_spim"
+output = "./outputs/toml_pipeline"
+carrier_channel = 1
+responder_channel = 0
+min_freq_mhz = 33.0
+max_freq_mhz = 46.5
+
+[[jobs]]
+type = "ingest"
+z_policy = "keep"
+auto_crop_tissue = true
+margin_xy_px = 12
+dark_offset_percentile = 1.0
+pool_xy = 1
+
+[[jobs]]
+type = "register"
+reg_channel = 0
+temporal_block_s = 30.0
+upsample_factor = 6
+
+[[jobs]]
+type = "lag_align"
+align_to_channel = 0
+
+[[jobs]]
+type = "vocoder"
+z_policy = "keep"
+
+[[jobs]]
+type = "segment_domains"
+z_thresh = 4.5
+freq_cliff_mhz = 2.0
+node_bridge_um = 1.8
+min_voxels = 18
+
+[[jobs]]
+type = "coupled_cwt"
+coupling_mode = "burst_null"
+mask_key = "masks_3d"
+fdr_alpha = 0.05
+min_burst_cycles = 4.0
+save_wave_channels = false
+
+[[jobs]]
+type = "viz3d"
+modes = ["showcase", "cutaway", "smoked_glass"]
+z_min = 4.5
+azimuth_deg = 35.0
+elevation_deg = 24.0
+cutaway_deg = 90.0
+max_grid_size = 160
+
+[[jobs]]
+type = "custom"
+callable = "./tutorial_03_hooks.py:summarize_3d_drift_and_erk_architecture"
+table_name = "spheroid_3d_summary"
