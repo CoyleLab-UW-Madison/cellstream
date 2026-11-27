@@ -27,6 +27,7 @@ from . import spectral
 from . import compartments
 from . import manifolds
 from . import workflows
+from . import stages
 from . import phase
 from .phase import phase_velocity
 from . import pixels
@@ -59,6 +60,7 @@ from .metadata import (
 from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
 from .spectral import generate_vocoder_features, compute_piecewise_coupled_cwt
 from .runner import run_pipeline
+from .stages import list_pipeline_stages
 from .workflows import list_workflow_templates, write_workflow_template
 from .zstack import reduce_z_stack, project_spectral_across_z, compute_z_focus_weights
 from .large_data import convert_to_t_chunked_zarr, process_t_chunked_zarr
@@ -99,6 +101,7 @@ __all__ = [
     "compartments",
     "manifolds",
     "workflows",
+    "stages",
     "phase",
     "pixels",
     "experimental",
@@ -127,6 +130,7 @@ __all__ = [
     "generate_vocoder_features",
     "compute_piecewise_coupled_cwt",
     "run_pipeline",
+    "list_pipeline_stages",
     "list_workflow_templates",
     "write_workflow_template",
     "reduce_z_stack",

@@ -58,6 +58,12 @@ def main():
         help="List built-in declarative workflow presets for `.toml` pipelines",
     )
 
+    # Subcommand: cellstream stages
+    subparsers.add_parser(
+        "stages",
+        help="List atomic composable `[[jobs]]` stage bricks and custom Python hook options",
+    )
+
     # Subcommand: cellstream init <preset>
     init_parser = subparsers.add_parser(
         "init",
@@ -68,6 +74,11 @@ def main():
     init_parser.add_argument("--images", default="./images", help="Images directory or file path")
     init_parser.add_argument("--masks", default=None, help="Optional masks directory or file path")
     init_parser.add_argument("--results-dir", default="./results", help="Output results directory path")
+    init_parser.add_argument(
+        "--composable",
+        action="store_true",
+        help="Emit the decomposed multi-stage `[[jobs]]` pipeline instead of the compact macro preset",
+    )
 
     # Subcommand: cellstream mcp
     subparsers.add_parser(
@@ -138,6 +149,12 @@ def main():
 
         for item in list_workflow_templates():
             print(f"{item['name']}: {item['description']}")
+    elif args.command == "stages":
+        from .stages import list_pipeline_stages
+
+        for st in list_pipeline_stages():
+            modes = "/".join(st["modes"])
+            print(f"{st['name']} [{st['category']} | {modes}]: {st['description']}")
     elif args.command == "init":
         from .workflows.templates import get_workflow_template, write_workflow_template
 
@@ -148,6 +165,7 @@ def main():
                     images=args.images,
                     masks=args.masks,
                     output=args.results_dir,
+                    composable=args.composable,
                 )
             )
         else:
@@ -157,6 +175,7 @@ def main():
                 images=args.images,
                 masks=args.masks,
                 output=args.results_dir,
+                composable=args.composable,
             )
             print(f"Wrote workflow template '{args.preset}' to {written}")
     elif args.command == "mcp":

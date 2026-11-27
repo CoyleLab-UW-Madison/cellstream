@@ -1,0 +1,55 @@
+# Composable Hybrid Pipeline Example:
+# Mix 3D restoration, Vocoder frequency mapping, 3D domain segmentation,
+# carrier-coupled burst detection, and 3D rendering in one `.toml` file.
+#
+# Run dry-run: cellstream run examples/workflows/composable_hybrid_pipeline.toml --dry-run
+# Run job:     cellstream run examples/workflows/composable_hybrid_pipeline.toml
+
+[defaults]
+images = "./images"
+output = "./results_hybrid"
+carrier_channel = 0
+responder_channel = 1
+min_freq_mhz = 12.0
+max_freq_mhz = 48.0
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "ingest"
+z_policy = "keep"
+auto_crop_tissue = true
+margin_xy_px = 16
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "register"
+reg_channel = 0
+temporal_block_s = 30.0
+
+[[jobs]]
+type = "vocoder"
+z_policy = "keep"
+
+[[jobs]]
+type = "segment_domains"
+z_thresh = 4.5
+freq_cliff_mhz = 2.25
+
+[[jobs]]
+type = "coupled_cwt"
+coupling_mode = "auto"
+save_wave_channels = true
+
+[[jobs]]
+type = "viz3d"
+modes = ["showcase", "cutaway"]
+
+# Optional custom Python stage hook:
+# [[jobs]]
+# type = "custom"
+# callable = "./my_metrics.py:score_domains"
+# table_name = "custom_scores"

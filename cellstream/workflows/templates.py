@@ -128,6 +128,56 @@ PRESET_ALIASES = {
     "lightsheet_3d": "volumetric_3d",
 }
 
+COMPOSABLE_PRESET_JOBS: Dict[str, List[Dict[str, Any]]] = {
+    "glp1r_coupling": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "register", "reg_channel": 0},
+        {"type": "coupled_cwt", "coupling_mode": "morlet"},
+    ],
+    "opto_dmd_triage": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "register", "reg_channel": 0},
+        {"type": "compartments", "compartment_mode": "dmd"},
+        {"type": "vocoder"},
+    ],
+    "stemcell_vocoder": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "register", "reg_channel": 0},
+        {"type": "vocoder"},
+        {"type": "segment_domains"},
+        {"type": "manifold"},
+        {"type": "coherence"},
+    ],
+    "nls_wave_navigator": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "compartments", "compartment_mode": "nuclear_cyto"},
+        {"type": "windowed_vocoder"},
+    ],
+    "zstack_3d_waves": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "vocoder"},
+        {"type": "segment_domains"},
+        {"type": "manifold"},
+        {"type": "coherence"},
+    ],
+    "volumetric_3d": [
+        {"type": "manifest"},
+        {"type": "ingest", "z_policy": "keep", "auto_crop_tissue": True},
+        {"type": "lag_align"},
+        {"type": "register", "reg_channel": 0},
+        {"type": "vocoder", "z_policy": "keep"},
+        {"type": "segment_domains"},
+        {"type": "track_4d"},
+        {"type": "coupled_cwt", "coupling_mode": "burst_null", "save_wave_channels": True},
+        {"type": "viz3d", "modes": ["showcase"]},
+    ],
+}
+
 
 def list_workflow_templates() -> List[Dict[str, str]]:
     """Return a summary list of built-in workflow presets."""
@@ -153,6 +203,7 @@ def get_workflow_template(
     masks: Optional[str] = None,
     output: str = "./results",
     overrides: Optional[Dict[str, Any]] = None,
+    composable: bool = False,
 ) -> str:
     """Render a commented, ready-to-run TOML configuration string for `name`."""
     key = PRESET_ALIASES.get(str(name).strip().lower(), str(name).strip().lower())
@@ -168,8 +219,9 @@ def get_workflow_template(
     if overrides:
         defaults.update(overrides)
 
+    mode_tag = " (composable stages)" if composable else ""
     lines = [
-        f"# cellstream workflow preset: {key}",
+        f"# cellstream workflow preset: {key}{mode_tag}",
         f"# {spec['description']}",
         "",
         "[defaults]",
@@ -178,7 +230,8 @@ def get_workflow_template(
         if v is not None:
             lines.append(f"{k} = {_format_toml_value(v)}")
     lines.append("")
-    for job in spec["jobs"]:
+    jobs = COMPOSABLE_PRESET_JOBS.get(key, spec["jobs"]) if composable else spec["jobs"]
+    for job in jobs:
         lines.append("[[jobs]]")
         for jk, jv in job.items():
             if jv is not None:
@@ -194,6 +247,7 @@ def write_workflow_template(
     masks: Optional[str] = None,
     output: str = "./results",
     overrides: Optional[Dict[str, Any]] = None,
+    composable: bool = False,
 ) -> Path:
     """Write a preset TOML template to disk."""
     out_p = Path(output_path)
@@ -205,6 +259,7 @@ def write_workflow_template(
             masks=masks,
             output=output,
             overrides=overrides,
+            composable=composable,
         ),
         encoding="utf-8",
     )

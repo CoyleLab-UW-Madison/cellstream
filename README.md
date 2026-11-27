@@ -84,6 +84,44 @@ cellstream run pipeline.toml
 
 Classic job-chain configurations (`cwt`, `fft`, `stft`, `phase`, `crop`) remain supported alongside presets; see `examples/tomls/`.
 
+### Designing Custom Workflows (Composable Stages)
+
+Workflows can be assembled freely in `.toml` from modular Zarr-backed building blocks—and even extended with your own Python functions—without editing `cellstream`:
+
+```bash
+# List every available stage brick and its inputs/outputs
+cellstream stages
+
+# Export any preset in decomposed multi-stage form to customize or reorder steps
+cellstream init volumetric_3d --composable -o my_pipeline.toml
+```
+
+Mix restoration, compartment splitting, spectral transforms, 4D tracking, 3D visualization, or a `custom` Python hook (`callable = "my_metrics.py:score"`) directly inside `[[jobs]]` (see [composable_hybrid_pipeline.toml](examples/workflows/composable_hybrid_pipeline.toml)):
+
+```toml
+[defaults]
+images = "./raw_movies"
+output = "./results"
+
+[[jobs]]
+type = "ingest"
+
+[[jobs]]
+type = "register"
+reg_channel = 0
+
+[[jobs]]
+type = "compartments"
+compartment_mode = "nuclear_cyto"
+
+[[jobs]]
+type = "vocoder"
+
+[[jobs]]
+type = "custom"
+callable = "./my_metrics.py:score"
+```
+
 ---
 
 ## Python API & Examples
@@ -136,7 +174,8 @@ Example MCP client entry:
 Exposed MCP tools:
 - `inspect_dataset`: Read acquisition metadata and memory budgets for `.nd2`, `.tif`, `.zarr`, SPIM directories, or entire folders.
 - `list_workflows`: Inspect all built-in workflow presets and their default parameters.
-- `generate_workflow_toml`: Generate a tailored `.toml` workflow file with custom overrides.
+- `list_pipeline_stages`: List all atomic composable `[[jobs]]` pipeline bricks and `custom` hook parameters.
+- `generate_workflow_toml`: Generate a tailored `.toml` workflow file with custom overrides (compact or `composable = true`).
 - `validate_pipeline_toml`: Parse and dry-run validate a `.toml` pipeline without processing pixel arrays.
 - `run_pipeline_toml`: Execute (or dry-run) any `.toml` job or preset pipeline.
 - `render_3d_volume`: Render `full`, `cutaway`, `smoked_glass`, `slice`, or 2x2 `showcase` PNG cards from a `spectral3d` `.zarr` store.

@@ -18,6 +18,7 @@ from . import __version__ as CELLSTREAM_VERSION
 from .io import plan_memory_strategy
 from .metadata import build_folder_manifest, inspect_file_metadata
 from .runner import load_job_config, resolve_job_params, run_pipeline
+from .stages import list_pipeline_stages
 from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
 from .workflows.templates import (
     WORKFLOW_PRESETS,
@@ -48,8 +49,13 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "list_pipeline_stages",
+        "description": "List atomic composable `[[jobs]]` pipeline bricks (ingest, lag_align, register, compartments, vocoder, segment_domains, windowed_vocoder, track_4d, coupled_cwt, manifold, coherence, crop_cells, phase, viz3d, export_hyperstack, custom) and their parameters.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "generate_workflow_toml",
-        "description": "Generate a declarative .toml configuration for one of the built-in workflow presets.",
+        "description": "Generate a declarative .toml configuration for one of the built-in workflow presets (compact or decomposed into composable stages).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -59,6 +65,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "masks": {"type": "string", "description": "Optional masks file or directory path."},
                 "overrides": {"type": "object", "description": "Optional [defaults] parameter overrides."},
                 "output_path": {"type": "string", "description": "Optional path to write the generated .toml file."},
+                "composable": {"type": "boolean", "default": False, "description": "Emit explicit composable multi-stage [[jobs]] bricks instead of a macro preset."},
             },
             "required": ["preset", "images", "output"],
         },
@@ -149,13 +156,18 @@ def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
             ]
         }
 
+    if name == "list_pipeline_stages":
+        return {"stages": list_pipeline_stages()}
+
     if name == "generate_workflow_toml":
+        composable = bool(args.get("composable", False))
         toml_str = get_workflow_template(
             name=args["preset"],
             images=args["images"],
             masks=args.get("masks"),
             output=args["output"],
             overrides=args.get("overrides"),
+            composable=composable,
         )
         written_to = None
         if args.get("output_path"):
@@ -166,9 +178,10 @@ def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
                 masks=args.get("masks"),
                 output=args["output"],
                 overrides=args.get("overrides"),
+                composable=composable,
             )
             written_to = str(p)
-        return {"toml": toml_str, "written_path": written_to}
+        return {"toml": toml_str, "written_path": written_to, "composable": composable}
 
     if name == "validate_pipeline_toml":
         cfg = load_job_config(args["config_path"])
