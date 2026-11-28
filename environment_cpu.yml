@@ -30,5 +30,5 @@ dependencies:
       - nd2
       - ssqueezepy  # CWT backend
       - pystackreg  # Registration backend
-      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git
-      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git
+      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2
+      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2

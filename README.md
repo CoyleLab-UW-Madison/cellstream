@@ -19,36 +19,36 @@ Fast, PyTorch-accelerated digital signal processing, spectral restoration, and d
 ## Installation
 
 ### Interactive Exploration
-For interactive browsing and pixel-level diagnostics, pair `cellstream` with the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream)** plugin. Conda environment definitions are provided for single-command setup:
+For interactive browsing and pixel-level diagnostics, pair `cellstream` with the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin. Conda environment definitions are provided for single-command setup (pass `-n cellstream2-env` to install side-by-side with an existing `0.1.x` environment):
 
 - **GPU / CUDA systems:**
   ```bash
-  conda env create -f environment_cuda.yml
-  conda activate cellstream-env
+  conda env create -f environment_cuda.yml -n cellstream2-env
+  conda activate cellstream2-env
   ```
 
 - **CPU-only / macOS systems:**
   ```bash
-  conda env create -f environment_cpu.yml
-  conda activate cellstream-cpu-env
+  conda env create -f environment_cpu.yml -n cellstream2-cpu
+  conda activate cellstream2-cpu
   ```
 
 ### Headless Batch Processing
-For compute servers and containerized jobs, use the included `Dockerfile` to run `cellstream` headlessly with CUDA acceleration.
+For compute servers and containerized jobs, use the included `Dockerfile` (`CELLSTREAM_BRANCH=cellstream2`) to run `cellstream` headlessly with CUDA acceleration.
 
 ### Manual Installation
-Install [PyTorch](https://pytorch.org/) for your system (CUDA, Apple Silicon MPS, or CPU), then install `cellstream`:
+Install [PyTorch](https://pytorch.org/) for your system (CUDA, Apple Silicon MPS, or CPU), then install `cellstream` from the `cellstream2` branch:
 
 ```bash
-pip install git+https://github.com/CoyleLab-UW-Madison/cellstream
+pip install git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2
 # Or with optional registration (pystackreg), profiling (psutil), and napari extras:
-pip install "cellstream[all] @ git+https://github.com/CoyleLab-UW-Madison/cellstream"
+pip install "cellstream[all] @ git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2"
 ```
 
-And for the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream)** plugin:
+And for the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin:
 
 ```bash
-pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream
+pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2
 ```
 
 ---

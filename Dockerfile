@@ -36,7 +36,8 @@ RUN pip install \
     pystackreg
 
 # Clone and install the cellstream repository
-RUN git clone https://github.com/CoyleLab-UW-Madison/cellstream.git && \
+ARG CELLSTREAM_BRANCH=cellstream2
+RUN git clone --branch ${CELLSTREAM_BRANCH} https://github.com/CoyleLab-UW-Madison/cellstream.git && \
     cd cellstream && \
     pip install -e .
 
