@@ -171,3 +171,80 @@ normalize_histogram = false
     assert "amp" in root["stft"]
     assert "freq_mhz" in root["stft"]
     assert np.isclose(float(root.attrs["stft_dt_s"]), 32.0)
+
+
+def test_uint16_lazy_and_torch_transforms_and_napari_patch(tmp_path):
+    """Ensure uint16 LazyMovieStream/arrays/tensors work in DSP ops and patch_napari_for_torch skips removed attrs."""
+    import sys
+    import types
+    from cellstream.fft.utils import generate_fft_features
+    from cellstream.filters import apply_fir_filter, create_ir_filter
+    from cellstream.hilbert import hilbert_transform
+    from cellstream.utils import (
+        convolve_along_timeseries,
+        downsample,
+        hann_image_series,
+        normalize_histogram,
+    )
+    from cellstream.viz import color_by_axis, patch_napari_for_torch
+
+    tif_path, gt = _make_synthetic_fm_tiff(tmp_path / "uint16_dsp.ome.tif", T=40, H=24, W=24)
+    lazy = LazyMovieStream(tif_path)
+    try:
+        # LazyMovieStream downsample_by < 1.0 bugfix check
+        ds_roi = lazy.extract_roi(downsample_by=0.5)
+        assert ds_roi.shape == (40, 1, 12, 12)
+        assert ds_roi.dtype == torch.float32
+
+        # Direct FFT / CWT / STFT on raw LazyMovieStream and np.uint16
+        fft_res = generate_fft_features(
+            lazy,
+            normalize_histogram=True,
+            max_bin=12,
+            batch_size="auto",
+            fft_features_to_process=["full_amplitude", "normalized_amplitude", "phase", "z_score"],
+            device=torch.device("cpu"),
+        )
+        assert fft_res["z_score"].shape == (12, 1, 24, 24)
+    finally:
+        lazy.close()
+
+    arr_u16 = gt[:, None, :, :].astype(np.uint16)
+    test_inputs = [arr_u16]
+    if hasattr(torch, "uint16"):
+        test_inputs.append(torch.from_numpy(arr_u16))
+
+    ir = create_ir_filter(0.1, window_size=9)
+    for inp in test_inputs:
+        assert normalize_histogram(inp).dtype == torch.float32
+        assert downsample(inp, 0.5).shape == (40, 1, 12, 12)
+        assert generate_fft_features(inp, normalize_histogram=True, max_bin=8, device=torch.device("cpu"))["z_score"].dtype == torch.float32
+        assert generate_cwt_image_cellstreams(inp, min_scale=2, max_scale=10, blocks=2, use_gpu=False, normalize_histogram=True)[0]["amp"].dtype == torch.float32
+        assert generate_stft_image_cellstreams(inp, n_fft=16, hop_length=4, blocks=2, use_gpu=False, normalize_histogram=True)[0]["amp"].dtype == torch.float32
+        assert hilbert_transform(inp, normalize_histogram=True)["amplitude"].dtype == torch.float32
+        assert apply_fir_filter(inp, ir).dtype == torch.float32
+        assert hann_image_series(inp, norm_histogram=True).dtype == torch.float32
+        assert convolve_along_timeseries(inp, [1.0, -1.0]).dtype == torch.float32
+        assert color_by_axis(inp[:4, 0], axis=0).dtype == torch.float32
+
+    # Simulate napari >= 0.5 where napari.view_image was removed
+    class _FakeViewer:
+        def add_image(self, data, **kw):
+            return data
+
+        def add_labels(self, data, **kw):
+            return data
+
+    fake_napari = types.ModuleType("napari")
+    fake_napari.Viewer = _FakeViewer
+    orig_mod = sys.modules.get("napari")
+    sys.modules["napari"] = fake_napari
+    try:
+        patch_napari_for_torch()
+        patch_napari_for_torch()  # idempotent
+        assert _FakeViewer().add_image(torch.zeros(2, 2)).__class__ is np.ndarray
+    finally:
+        if orig_mod is not None:
+            sys.modules["napari"] = orig_mod
+        else:
+            sys.modules.pop("napari", None)

@@ -13,6 +13,10 @@ def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
     Apply a colormap along the specified axis (e.g., frequency or filter banks).
     Returns an RGB image tensor where the chosen axis is reduced and a trailing '3' dimension is added.
     """
+    from .utils import _coerce_tensor
+
+    img = _coerce_tensor(img, float_for_dsp=True)
+
     if axis < 0:
         axis = img.ndim + axis
 
@@ -70,6 +74,9 @@ def patch_napari_for_torch():
         print("Napari not found. Skipping patch.")
         return
 
+    if getattr(napari.Viewer, "_cellstream_torch_patched", False):
+        return
+
     def _to_numpy(x):
         if isinstance(x, torch.Tensor):
             return x.detach().cpu().numpy()
@@ -87,16 +94,15 @@ def patch_napari_for_torch():
             return func(_to_numpy(data), *args, **kwargs)
         return wrapper
 
-    napari.Viewer.add_image = _wrap(napari.Viewer.add_image)
-    napari.Viewer.add_labels = _wrap(napari.Viewer.add_labels)
-    napari.Viewer.add_points = _wrap(napari.Viewer.add_points)
-    napari.Viewer.add_shapes = _wrap(napari.Viewer.add_shapes)
+    for meth_name in ("add_image", "add_labels", "add_points", "add_shapes"):
+        if hasattr(napari.Viewer, meth_name):
+            setattr(napari.Viewer, meth_name, _wrap(getattr(napari.Viewer, meth_name)))
 
-    napari.view_image = _wrap_func(napari.view_image)
-    napari.view_labels = _wrap_func(napari.view_labels)
-    napari.view_points = _wrap_func(napari.view_points)
-    napari.view_shapes = _wrap_func(napari.view_shapes)
-    
+    for fn_name in ("view_image", "view_labels", "view_points", "view_shapes"):
+        if hasattr(napari, fn_name):
+            setattr(napari, fn_name, _wrap_func(getattr(napari, fn_name)))
+
+    napari.Viewer._cellstream_torch_patched = True
     print("Napari patched for Torch.")
 
 def map_data_onto_mask(mask, df, column):

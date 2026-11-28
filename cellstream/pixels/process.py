@@ -44,8 +44,11 @@ def profile_image_pixels(
     else:
         run_metadata['img'] = "Unknown Image Format"
 
-    if not isinstance(img, torch.Tensor):
-        img = torch.tensor(img)
+    from ..utils import normalize_dims
+
+    img = normalize_dims(img, 1)
+    if not img.is_floating_point():
+        img = img.float()
         
     if device is None:
         device = 'cuda' if torch.cuda.is_available() else 'cpu'

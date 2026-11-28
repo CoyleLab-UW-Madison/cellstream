@@ -25,6 +25,8 @@ def hilbert_transform(
     """
     from .utils import get_auto_batch_size
     image = normalize_dims(image, 1)
+    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
+        image = image.float()
     T, C, X, Y = image.shape
     
     if normalize_histogram:

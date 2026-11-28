@@ -157,6 +157,8 @@ def generate_fft_features(
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
 
     image = normalize_dims(image, 1)
+    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
+        image = image.float()
 
     if downsample_by is not None:
         logger.info(f"Downsampling image by {downsample_by} ...")

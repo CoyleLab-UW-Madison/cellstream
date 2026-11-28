@@ -418,6 +418,12 @@ def register_and_transform_image_timeseries(
     as well as StackReg modes, falling back cleanly to wave-safe registration when
     `pystackreg` is unavailable.
     """
+    from .utils import normalize_dims
+
+    img = normalize_dims(img, 1)
+    if not img.is_floating_point():
+        img = img.float()
+
     if str(registration_mode).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR"):
         reg_img, shifts = register_wave_safe(
             img,

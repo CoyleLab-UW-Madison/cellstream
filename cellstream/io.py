@@ -888,6 +888,11 @@ class LazyMovieStream:
             return arr.astype(dtype, copy=False)
         return arr
 
+    def astype(self, dtype, copy: bool = True) -> np.ndarray:
+        """Materialize full stream cast to `dtype` (compat helper for ndarray callers)."""
+        arr = self.__array__(dtype=dtype)
+        return arr.copy() if copy else arr
+
     def sample_contrast_limits(self, low_pct: float = 1.0, high_pct: float = 99.5, n_samples: int = 5) -> Tuple[float, float]:
         """Compute robust intensity bounds by inspecting only a few evenly spaced frames."""
         n_s = max(1, min(int(n_samples), self._T))
@@ -1012,9 +1017,12 @@ class LazyMovieStream:
                 raw_roi = raw[:, :, :, ry0:ry1, rx0:rx1]
                 red = self._reduce_z_batch(raw_roi)
                 ten = torch.from_numpy(np.ascontiguousarray(red.astype(np.float32, copy=False)))
-                if downsample_by is not None and float(downsample_by) > 1.0:
-                    from .utils import downsample as _ds
-                    ten = _ds(ten, float(downsample_by))
+                if downsample_by is not None:
+                    ds_val = float(downsample_by)
+                    ds_scale = ds_val if 0.0 < ds_val < 0.999 else (1.0 / ds_val if ds_val > 1.001 else 1.0)
+                    if ds_scale < 0.999:
+                        from .utils import downsample as _ds
+                        ten = _ds(ten, ds_scale)
                 chunks.append(ten)
                 if progress_cb is not None:
                     progress_cb(min(total, pos + len(sub_t)), total)
@@ -1024,6 +1032,18 @@ class LazyMovieStream:
 def open_stream(path: Union[str, Path]) -> MovieStream:
     """Open a `.nd2`, `.tif`/`.tiff`, or `.zarr` file as a bounded-memory `MovieStream`."""
     return MovieStream(path)
+
+
+def _safe_torch_from_numpy(arr_np: np.ndarray) -> torch.Tensor:
+    """Convert a numpy array to a Torch tensor, fixing byteorder and >=16-bit unsigned dtypes."""
+    arr = np.asarray(arr_np)
+    if arr.dtype.byteorder not in ("=", "|"):
+        arr = arr.astype(arr.dtype.newbyteorder("="))
+    if arr.dtype == np.uint16:
+        arr = arr.astype(np.int32, copy=False)
+    elif arr.dtype in (np.uint32, np.uint64):
+        arr = arr.astype(np.int64, copy=False)
+    return torch.from_numpy(np.ascontiguousarray(arr))
 
 
 class TorchZarrStore:
@@ -1070,18 +1090,16 @@ class TorchZarrStore:
 
     def get_slice(self, key: str, slices: Any = slice(None)) -> torch.Tensor:
         """Lazily read a slice of a Zarr array without materializing the full array into RAM."""
-        if self._is_array:
-            arr_np = np.asarray(self._z[slices])
-        else:
+        if not self._is_array:
             if key not in self._z:
                 raise KeyError(f"Key '{key}' not found. Available keys: {self.keys()}")
             item = self._z[key]
             if not hasattr(item, "shape"):
                 raise TypeError(f"Key '{key}' is a Zarr group, not an array.")
             arr_np = np.asarray(item[slices])
-        if arr_np.dtype.byteorder not in ("=", "|"):
-            arr_np = arr_np.astype(arr_np.dtype.newbyteorder("="))
-        return torch.from_numpy(arr_np)
+        else:
+            arr_np = np.asarray(self._z[slices])
+        return _safe_torch_from_numpy(arr_np)
 
     def __repr__(self):
         if RICH_AVAILABLE:
@@ -1143,12 +1161,12 @@ class TorchZarrStore:
             if not hasattr(item, "shape"):
                 return TorchZarrStore(item)
 
-            return torch.from_numpy(np.asarray(item[:]))
+            return _safe_torch_from_numpy(np.asarray(item[:]))
         else:
             if isinstance(key, str):
-                return torch.from_numpy(np.asarray(self._z[:]))
+                return _safe_torch_from_numpy(np.asarray(self._z[:]))
 
-            return torch.as_tensor(np.asarray(self._z[key]))
+            return _safe_torch_from_numpy(np.asarray(self._z[key]))
 
 
 def load_zarr(path):

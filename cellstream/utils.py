@@ -11,6 +11,44 @@ import torch.nn.functional as F
 import numpy as np
 from tqdm.auto import tqdm
 
+def _promote_unsupported_uint(tensor: torch.Tensor, float_for_dsp: bool = False) -> torch.Tensor:
+    """Promote PyTorch unsigned int types >=16-bit whose kernels lack math ops (e.g. mean/unique)."""
+    uint_dtypes = tuple(
+        dt for name in ("uint16", "uint32", "uint64") if (dt := getattr(torch, name, None)) is not None
+    )
+    if float_for_dsp:
+        if not tensor.is_complex() and tensor.dtype not in (torch.float32, torch.float64):
+            return tensor.float()
+        return tensor
+    if uint_dtypes and tensor.dtype in uint_dtypes:
+        target = torch.int64 if tensor.dtype == getattr(torch, "uint64", None) else torch.int32
+        return tensor.to(dtype=target)
+    return tensor
+
+
+def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
+    """Convert LazyMovieStream, numpy/zarr array, or tensor cleanly into a kernel-safe torch.Tensor."""
+    if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
+        tensor = image.extract_roi()
+        return _promote_unsupported_uint(tensor, float_for_dsp=float_for_dsp)
+
+    if isinstance(image, torch.Tensor):
+        return _promote_unsupported_uint(image, float_for_dsp=float_for_dsp)
+
+    arr = np.asarray(image)
+    if arr.dtype.byteorder not in ("=", "|"):
+        arr = arr.astype(arr.dtype.newbyteorder("="))
+    if float_for_dsp:
+        if not np.issubdtype(arr.dtype, np.complexfloating) and arr.dtype not in (np.float32, np.float64):
+            arr = arr.astype(np.float32, copy=False)
+    else:
+        if arr.dtype == np.uint16:
+            arr = arr.astype(np.int32, copy=False)
+        elif arr.dtype in (np.uint32, np.uint64):
+            arr = arr.astype(np.int64, copy=False)
+    return torch.as_tensor(arr)
+
+
 def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
     """
     Ensure the image tensor is 4D (T, C, X, Y) (or 5D if z_policy='keep').
@@ -20,8 +58,7 @@ def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
     - Explicit `axes` (e.g. 'TZCYX', 'TZYX', 'ZCYX', 'TCYX', 'TYX', 'CYX', 'YX')
       permutes and normalizes arbitrary axis orderings deterministically.
     """
-    if not isinstance(image, torch.Tensor):
-        image = torch.as_tensor(image)
+    image = _coerce_tensor(image, float_for_dsp=False)
 
     if axes is not None:
         ax = str(axes).upper().replace("H", "Y").replace("W", "X")
@@ -241,6 +278,7 @@ def downsample(tensor, scale, is_mask=False):
     """
     Spatially downsample an image or mask tensor.
     """
+    tensor = _coerce_tensor(tensor, float_for_dsp=not is_mask)
     original_dim = tensor.dim()
     dtype = tensor.dtype
 
@@ -278,8 +316,8 @@ def filter_masks_by_area(masks, min_area):
         return masks
         
     is_numpy = not isinstance(masks, torch.Tensor)
-    if is_numpy:
-        masks = torch.from_numpy(masks)
+    orig_dtype = np.asarray(masks).dtype if is_numpy else masks.dtype
+    masks = _coerce_tensor(masks, float_for_dsp=False)
         
     unique, counts = torch.unique(masks, return_counts=True)
     # Mask out background
@@ -296,14 +334,19 @@ def filter_masks_by_area(masks, min_area):
         masks[mask_to_zero] = 0
         
     if is_numpy:
-        return masks.numpy()
+        return masks.cpu().numpy().astype(orig_dtype, copy=False)
+    if masks.dtype != orig_dtype:
+        return masks.to(dtype=orig_dtype)
     return masks
 
 def normalize_histogram(image):
     """
     Normalize image intensity per-frame to zero mean and unit variance.
     """
+    image = _coerce_tensor(image, float_for_dsp=True)
     image = normalize_dims(image, 1)
+    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
+        image = image.float()
     T, C, X, Y = image.shape
     image_flat = image.reshape(T, C, X * Y)
     means = image_flat.mean(axis=2, keepdim=True)
@@ -315,6 +358,8 @@ def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     """
     Apply a 1D convolution along the time axis (dimension 0).
     """
+    video_tensor = _coerce_tensor(video_tensor, float_for_dsp=True)
+    video_tensor = normalize_dims(video_tensor, 1)
     T, C, H, W = video_tensor.shape
     # Reshape to (N, 1, T) for Conv1d
     input_reshaped = video_tensor.permute(1, 2, 3, 0).reshape(-1, 1, T)
@@ -323,7 +368,7 @@ def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     padding = (kernel_size - 1) // 2
 
     conv = torch.nn.Conv1d(1, 1, kernel_size=kernel_size, padding=padding, bias=False)
-    conv.weight.data = torch.as_tensor(kernel_weights, dtype=torch.float32).view(1, 1, -1)
+    conv.weight.data = torch.as_tensor(kernel_weights, dtype=video_tensor.dtype, device=video_tensor.device).view(1, 1, -1)
     conv.weight.requires_grad_(False)
 
     output_chunks = []
@@ -345,6 +390,9 @@ def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
     if norm_histogram:
         series_a = normalize_histogram(series_a)
         series_b = normalize_histogram(series_b)
+    else:
+        series_a = _coerce_tensor(series_a, float_for_dsp=True)
+        series_b = _coerce_tensor(series_b, float_for_dsp=True)
     
     # Unfold into windows
     a_unfold = series_a.unfold(0, window, step) # (num_windows, 1, H, W, window_size)
@@ -374,6 +422,8 @@ def hann_image_series(img,norm_histogram=False):
     #for convenience
     if norm_histogram==True:
         img=normalize_histogram(img)
+    else:
+        img = normalize_dims(_coerce_tensor(img, float_for_dsp=True), 1)
         
     T=img.shape[0]
     hann=torch.hann_window(T, device=img.device)

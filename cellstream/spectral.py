@@ -163,8 +163,9 @@ def generate_vocoder_features(
     Phase Vocoder frequency estimates (`freq_mhz`), physical oscillation amplitude,
     cycle validation, and cross-channel delay-compensated phase coupling (`dphi_deg`).
     """
-    if not isinstance(image, torch.Tensor):
-        image = torch.as_tensor(image)
+    from .utils import _coerce_tensor
+
+    image = _coerce_tensor(image, float_for_dsp=True)
 
     if image.dim() == 5 and str(z_policy).lower() == "spectral_3d":
         Z = image.shape[1]

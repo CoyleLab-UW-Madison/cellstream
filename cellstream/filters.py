@@ -87,6 +87,8 @@ def apply_fir_filter(image, impulse_response, batch_size='auto'):
     """
     from .utils import get_auto_batch_size
     image = normalize_dims(image, 1)
+    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
+        image = image.float()
     T, C, X, Y = image.shape
     N = C * X * Y
     
@@ -102,7 +104,7 @@ def apply_fir_filter(image, impulse_response, batch_size='auto'):
     input_reshaped = image.permute(1, 2, 3, 0).reshape(N, 1, T)
 
     # Ensure impulse response is (1, 1, K)
-    kernel = torch.as_tensor(impulse_response, dtype=torch.float32)
+    kernel = torch.as_tensor(impulse_response, dtype=image.dtype, device=image.device)
     if kernel.ndim == 1:
         kernel = kernel.view(1, 1, -1)
     elif kernel.ndim == 2:

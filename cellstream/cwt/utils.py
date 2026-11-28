@@ -342,6 +342,8 @@ def generate_cwt_image_cellstreams(
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
     img = normalize_dims(img, 1)
+    if not img.is_complex() and img.dtype not in (torch.float32, torch.float64):
+        img = img.float()
 
     if sampling is not None and t_stride > 1:
         sampling = dict(sampling)
