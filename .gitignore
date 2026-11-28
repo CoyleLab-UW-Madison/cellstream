@@ -2,6 +2,8 @@ raw_data
 examples/raw
 TUTORIALS/**/outputs/
 TUTORIALS/tutorial_03_volumetric_3d_spheroid/d10_s2_starved_EGF_spim/
+TUTORIALS/tutorial_04_long_timeseries_fm_tracking/*.tif
+TUTORIALS/tutorial_04_long_timeseries_fm_tracking/*.ome.tif
 *.egg-info/
 __pycache__/
 *.pyc

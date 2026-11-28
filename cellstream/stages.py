@@ -197,11 +197,11 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
     {
         "name": "stft",
         "category": "Spectral & Coupling",
-        "modes": ["folder"],
-        "reads": ["raw files + masks"],
-        "writes": ["stft summary tables"],
-        "key_params": ["carrier_channel", "window_size", "hop_size"],
-        "description": "Compute single-cell short-time Fourier transform spectra across folders.",
+        "modes": ["folder", "zarr"],
+        "reads": ["raw files or processed/raw_timeseries"],
+        "writes": ["stft/{amp,freq_mhz,phase,z_score} or stft summary tables"],
+        "key_params": ["carrier_channel", "n_fft", "hop_length", "detrend_window", "min_freq_mhz", "max_freq_mhz"],
+        "description": "Compute GPU-accelerated Short-Time Fourier Transform spectrograms and peak ridges across movies or Zarr stores.",
     },
     {
         "name": "pixels",
@@ -1910,3 +1910,94 @@ def run_custom_stage(
     if isinstance(result, (str, Path)):
         return str(result)
     return result
+
+
+def run_stft_stage(
+    zarr_path: Union[str, Path],
+    output: Optional[Union[str, Path]] = None,
+    carrier_channel: int = 0,
+    min_freq_mhz: float = 8.0,
+    max_freq_mhz: float = 65.0,
+    n_fft: int = 256,
+    win_length: Optional[int] = None,
+    hop_length: int = 4,
+    detrend_window: Optional[int] = 15,
+    num_filter_banks: int = 1,
+    blocks: Union[int, str] = "auto",
+    use_gpu: bool = True,
+    mean_center: bool = True,
+    normalize_histogram: bool = False,
+) -> Dict[str, Any]:
+    """Compute GPU STFT ridges and amplitude maps into shared Zarr store(s)."""
+    from .metadata import freq_mhz_to_fft_bins
+    from .stft.utils import generate_stft_image_cellstreams
+
+    stft_stores: List[str] = []
+    last_dt = None
+    for sp in iter_zarr_stores(zarr_path):
+        root = _open_group_rw(sp)
+        ts, _ = _get_active_timeseries(root)
+        meta = _read_acq_meta(root, sp)
+
+        if ts.dim() == 5:
+            ts_4d = ts.max(dim=1).values
+        else:
+            ts_4d = ts
+        T = int(ts_4d.shape[0])
+        C = int(ts_4d.shape[1])
+        car_ch = min(max(0, int(carrier_channel)), C - 1)
+        dt_s = float(meta.dt_s or (1.0 / float(meta.fs_hz) if meta.fs_hz else 1.0))
+        fs_hz = 1.0 / max(dt_s, 1e-12)
+
+        lo_bin, hi_bin = freq_mhz_to_fft_bins(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=fs_hz,
+            n_frames=int(n_fft),
+        )
+        max_nyq = int(n_fft) // 2 + 1
+        hi_bin_eff = max_nyq if hi_bin is None else min(max_nyq, max(lo_bin + 1, int(hi_bin)))
+
+        ch_outputs = {c: ["amp", "freq", "phase", "z_score"] for c in range(C)}
+        res = generate_stft_image_cellstreams(
+            ts_4d,
+            n_fft=int(n_fft),
+            win_length=int(win_length) if win_length is not None else None,
+            hop_length=int(hop_length),
+            detrend_window=detrend_window,
+            freq_unit="mhz",
+            min_bin=int(lo_bin),
+            max_bin=int(hi_bin_eff),
+            num_filter_banks=int(num_filter_banks),
+            blocks=blocks,
+            use_gpu=bool(use_gpu),
+            normalize_histogram=bool(normalize_histogram),
+            mean_center=bool(mean_center),
+            carrier_channel=car_ch,
+            channel_outputs=ch_outputs,
+            sampling={"fs": fs_hz, "N": T},
+        )
+
+        for c in range(C):
+            ch_dict = res[c]
+            for k, v in ch_dict.items():
+                out_k = "freq_mhz" if k == "freq" else k
+                _write_zarr_array(root, f"stft/ch{c}/{out_k}", v)
+        car_dict = res[car_ch]
+        _write_zarr_array(root, "stft/amp", car_dict["amp"])
+        _write_zarr_array(root, "stft/freq_mhz", car_dict["freq"])
+        _write_zarr_array(root, "stft/phase", car_dict["phase"])
+        _write_zarr_array(root, "stft/z_score", car_dict["z_score"])
+
+        eff_dt = float(res.get("_attrs", {}).get("effective_dt_s", dt_s * max(1, int(hop_length))))
+        last_dt = eff_dt
+        root.attrs["stft_dt_s"] = eff_dt
+        root.attrs["stft_hop_length"] = int(hop_length)
+        root.attrs["stft_n_fft"] = int(n_fft)
+        root.attrs["stft_detrend_window"] = int(detrend_window) if detrend_window is not None else 0
+        root.attrs["stft_min_freq_mhz"] = float(min_freq_mhz)
+        root.attrs["stft_max_freq_mhz"] = float(max_freq_mhz)
+        root.attrs["stft_carrier_channel"] = int(car_ch)
+        stft_stores.append(str(sp))
+
+    return {"stft_stores": stft_stores, "stft_dt_s": last_dt}

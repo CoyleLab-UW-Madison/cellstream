@@ -674,6 +674,353 @@ class MovieStream:
         )
 
 
+class LazyMovieStream:
+    """Bounded-memory duck-array adapter around :class:`MovieStream`.
+
+    Exposes ``ndim``, ``shape``, ``dtype``, and slice-based indexing compatible
+    with napari without materializing an entire multi-hour recording into RAM.
+    Includes an LRU frame cache, fast chunked pixel-trace extraction for the
+    Pixel Inspector, and bounded ROI tensor extraction.
+    """
+
+    def __init__(
+        self,
+        path_or_stream: Union[str, Path, MovieStream],
+        z_policy: str = "max",
+        channels: Optional[Sequence[int]] = None,
+        cache_max_frames: int = 128,
+        pixel_cache_max: int = 64,
+    ):
+        from collections import OrderedDict
+        import threading
+
+        if isinstance(path_or_stream, MovieStream):
+            self.stream = path_or_stream
+            self._owns_stream = False
+        else:
+            self.stream = MovieStream(path_or_stream)
+            self._owns_stream = True
+
+        self.path = self.stream.path
+        self.metadata = self.stream.metadata
+        self.is_lazy = True
+        self.z_policy = str(z_policy).lower()
+        self.channels = [int(c) for c in channels] if channels is not None else None
+        self.cache_max_frames = max(4, int(cache_max_frames))
+        self.pixel_cache_max = max(4, int(pixel_cache_max))
+        self._frame_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
+        self._pixel_cache: "OrderedDict[Tuple[int, int, Optional[int]], np.ndarray]" = OrderedDict()
+        self._lock = threading.RLock()
+
+        sizes = self.metadata.sizes
+        self._T = int(sizes.get("T", 1))
+        self._Z = int(sizes.get("Z", 1))
+        self._C = len(self.channels) if self.channels is not None else int(sizes.get("C", 1))
+        self._Y = int(sizes.get("Y", 1))
+        self._X = int(sizes.get("X", 1))
+        self._keep_z = self.z_policy in ("keep", "spectral_3d") and self._Z > 1
+
+        try:
+            self.dtype = np.dtype(self.metadata.dtype or "float32")
+        except Exception:
+            self.dtype = np.dtype("float32")
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        if self._keep_z:
+            return (self._T, self._Z, self._C, self._Y, self._X)
+        return (self._T, self._C, self._Y, self._X)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return int(np.prod(self.shape))
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.size * self.dtype.itemsize)
+
+    def __len__(self) -> int:
+        return self._T
+
+    def close(self) -> None:
+        if self._owns_stream:
+            self.stream.close()
+
+    def _reduce_z_batch(self, arr_5d: np.ndarray) -> np.ndarray:
+        """Convert `(B, Z, C, Y, X)` to `(B, C, Y, X)` or keep `(B, Z, C, Y, X)`."""
+        if self._keep_z:
+            return arr_5d
+        if arr_5d.shape[1] == 1:
+            return arr_5d[:, 0]
+        if self.z_policy == "mean":
+            return arr_5d.mean(axis=1)
+        if self.z_policy == "slice":
+            return arr_5d[:, arr_5d.shape[1] // 2]
+        return arr_5d.max(axis=1)
+
+    def _get_frame(self, t_idx: int) -> np.ndarray:
+        t_idx = int(t_idx)
+        if t_idx < 0:
+            t_idx += self._T
+        if t_idx < 0 or t_idx >= self._T:
+            raise IndexError(f"Frame index {t_idx} out of range [0, {self._T})")
+        with self._lock:
+            cached = self._frame_cache.get(t_idx)
+            if cached is not None:
+                self._frame_cache.move_to_end(t_idx)
+                return cached
+            raw = self.stream.read_raw_chunk_np([t_idx], channels=self.channels)
+            reduced = self._reduce_z_batch(raw)[0]
+            if reduced.dtype != self.dtype:
+                reduced = reduced.astype(self.dtype, copy=False)
+            self._frame_cache[t_idx] = reduced
+            while len(self._frame_cache) > self.cache_max_frames:
+                self._frame_cache.popitem(last=False)
+            return reduced
+
+    def _get_frames_batch(self, t_indices: Sequence[int]) -> np.ndarray:
+        norm_idx = []
+        for idx in t_indices:
+            ii = int(idx)
+            if ii < 0:
+                ii += self._T
+            if ii < 0 or ii >= self._T:
+                raise IndexError(f"Frame index {ii} out of range [0, {self._T})")
+            norm_idx.append(ii)
+        if not norm_idx:
+            return np.empty((0,) + self.shape[1:], dtype=self.dtype)
+        if len(norm_idx) == 1:
+            return self._get_frame(norm_idx[0])[np.newaxis, ...]
+
+        out_frames: List[Optional[np.ndarray]] = [None] * len(norm_idx)
+        missing_pos: List[Tuple[int, int]] = []
+        with self._lock:
+            for pos, t_idx in enumerate(norm_idx):
+                cached = self._frame_cache.get(t_idx)
+                if cached is not None:
+                    self._frame_cache.move_to_end(t_idx)
+                    out_frames[pos] = cached
+                else:
+                    missing_pos.append((pos, t_idx))
+
+            if missing_pos:
+                unique_missing = sorted(set(t for _, t in missing_pos))
+                raw = self.stream.read_raw_chunk_np(unique_missing, channels=self.channels)
+                reduced = self._reduce_z_batch(raw)
+                if reduced.dtype != self.dtype:
+                    reduced = reduced.astype(self.dtype, copy=False)
+                fetched_map = {}
+                for k, t_idx in enumerate(unique_missing):
+                    fr = reduced[k]
+                    fetched_map[t_idx] = fr
+                    self._frame_cache[t_idx] = fr
+                while len(self._frame_cache) > self.cache_max_frames:
+                    self._frame_cache.popitem(last=False)
+                for pos, t_idx in missing_pos:
+                    out_frames[pos] = fetched_map[t_idx]
+
+        return np.stack([f for f in out_frames if f is not None], axis=0)
+
+    def _normalize_key(self, key: Any) -> Tuple[Any, ...]:
+        if not isinstance(key, tuple):
+            key = (key,)
+        n_dims = self.ndim
+        out: List[Any] = []
+        expanded_ellipsis = False
+        for item in key:
+            if item is Ellipsis:
+                if expanded_ellipsis:
+                    raise IndexError("an index can only have a single ellipsis ('...')")
+                expanded_ellipsis = True
+                n_explicit = sum(1 for k in key if k is not Ellipsis and k is not None)
+                n_pad = max(0, n_dims - n_explicit)
+                out.extend([slice(None)] * n_pad)
+            else:
+                out.append(item)
+        while sum(1 for k in out if k is not None) < n_dims:
+            out.append(slice(None))
+        return tuple(out)
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        norm_key = self._normalize_key(key)
+        # Filter out np.newaxis (None) tokens only to track axis slots cleanly
+        axis_selectors: List[Any] = []
+        newaxis_positions: List[int] = []
+        for idx_pos, item in enumerate(norm_key):
+            if item is None:
+                newaxis_positions.append(idx_pos)
+            else:
+                axis_selectors.append(item)
+
+        t_sel = axis_selectors[0]
+        rest_sel = tuple(axis_selectors[1:])
+
+        if isinstance(t_sel, (int, np.integer)):
+            frame = self._get_frame(int(t_sel))
+            res = frame[rest_sel] if rest_sel else frame
+        elif isinstance(t_sel, slice):
+            start, stop, step = t_sel.indices(self._T)
+            t_list = list(range(start, stop, step))
+            batch = self._get_frames_batch(t_list)
+            res = batch[(slice(None),) + rest_sel] if rest_sel else batch
+        else:
+            t_arr = np.asarray(t_sel)
+            if t_arr.dtype == bool:
+                t_list = list(np.flatnonzero(t_arr))
+            else:
+                t_list = [int(x) for x in t_arr.ravel()]
+            batch = self._get_frames_batch(t_list)
+            res = batch[(slice(None),) + rest_sel] if rest_sel else batch
+            if t_arr.ndim > 1 and t_arr.dtype != bool:
+                res = res.reshape(t_arr.shape + res.shape[1:])
+
+        for pos in newaxis_positions:
+            res = np.expand_dims(res, axis=min(pos, res.ndim))
+        return np.asarray(res, dtype=self.dtype)
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        arr = self._get_frames_batch(list(range(self._T)))
+        if dtype is not None:
+            return arr.astype(dtype, copy=False)
+        return arr
+
+    def sample_contrast_limits(self, low_pct: float = 1.0, high_pct: float = 99.5, n_samples: int = 5) -> Tuple[float, float]:
+        """Compute robust intensity bounds by inspecting only a few evenly spaced frames."""
+        n_s = max(1, min(int(n_samples), self._T))
+        idxs = np.unique(np.linspace(0, max(0, self._T - 1), n_s, dtype=int))
+        sample_frames = self._get_frames_batch([int(i) for i in idxs]).astype(np.float32, copy=False)
+        lo, hi = np.percentile(sample_frames, [float(low_pct), float(high_pct)])
+        if float(hi) <= float(lo):
+            hi = float(lo) + 1.0
+        return float(lo), float(hi)
+
+    def read_pixel_trace(
+        self,
+        row: int,
+        col: int,
+        z: Optional[int] = None,
+        progress_cb=None,
+    ) -> np.ndarray:
+        """Read full-length `(T, C)` trace at pixel `(row, col)` with LRU caching."""
+        r = int(np.clip(int(row), 0, self._Y - 1))
+        c_idx = int(np.clip(int(col), 0, self._X - 1))
+        z_eff = int(np.clip(int(z), 0, self._Z - 1)) if (z is not None and self._Z > 1) else None
+        cache_key = (r, c_idx, z_eff)
+        with self._lock:
+            cached = self._pixel_cache.get(cache_key)
+            if cached is not None:
+                self._pixel_cache.move_to_end(cache_key)
+                return cached.copy()
+
+        trace_out = np.zeros((self._T, self._C), dtype=np.float64)
+        # Fast direct slice if stream is backed by Zarr
+        if self.stream.metadata.format == "zarr" and self.stream._zarr_arr is not None:
+            ax = list(self.stream.metadata.raw_axes)
+            slc: List[Any] = [slice(None)] * len(ax)
+            if "Y" in ax:
+                slc[ax.index("Y")] = r
+            if "X" in ax:
+                slc[ax.index("X")] = c_idx
+            if "Z" in ax and z_eff is not None:
+                slc[ax.index("Z")] = z_eff
+            raw_pt = np.asarray(self.stream._zarr_arr[tuple(slc)], dtype=np.float64)
+            rem_ax = [a for a, s in zip(ax, slc) if isinstance(s, slice)]
+            # Reorder remaining dims into (T, Z?, C)
+            if "Z" in rem_ax and raw_pt.ndim >= 2:
+                z_pos = rem_ax.index("Z")
+                if self.z_policy == "mean":
+                    raw_pt = raw_pt.mean(axis=z_pos)
+                elif self.z_policy == "slice":
+                    raw_pt = np.take(raw_pt, self._Z // 2, axis=z_pos)
+                else:
+                    raw_pt = raw_pt.max(axis=z_pos)
+                rem_ax = [a for a in rem_ax if a != "Z"]
+            if "T" in rem_ax:
+                t_pos = rem_ax.index("T")
+                if t_pos != 0:
+                    raw_pt = np.moveaxis(raw_pt, t_pos, 0)
+            if raw_pt.ndim == 1:
+                trace_out[:, 0] = raw_pt
+            else:
+                if self.channels is not None:
+                    raw_pt = raw_pt[:, self.channels]
+                trace_out = raw_pt.astype(np.float64, copy=False)
+        else:
+            batch_size = 512
+            with self._lock:
+                for t0 in range(0, self._T, batch_size):
+                    t1 = min(self._T, t0 + batch_size)
+                    chunk = self.stream.read_raw_chunk_np(range(t0, t1), channels=self.channels)
+                    pt_chunk = chunk[:, :, :, r, c_idx]
+                    if z_eff is not None:
+                        pt_5d = pt_chunk[:, z_eff, :]
+                    elif pt_chunk.shape[1] == 1:
+                        pt_5d = pt_chunk[:, 0, :]
+                    elif self.z_policy == "mean":
+                        pt_5d = pt_chunk.mean(axis=1)
+                    elif self.z_policy == "slice":
+                        pt_5d = pt_chunk[:, pt_chunk.shape[1] // 2, :]
+                    else:
+                        pt_5d = pt_chunk.max(axis=1)
+                    trace_out[t0:t1] = pt_5d
+                    if progress_cb is not None:
+                        progress_cb(t1, self._T)
+
+        with self._lock:
+            self._pixel_cache[cache_key] = trace_out.copy()
+            while len(self._pixel_cache) > self.pixel_cache_max:
+                self._pixel_cache.popitem(last=False)
+        return trace_out
+
+    def extract_roi(
+        self,
+        t_start: int = 0,
+        t_end: Optional[int] = None,
+        t_stride: int = 1,
+        y0: int = 0,
+        y1: Optional[int] = None,
+        x0: int = 0,
+        x1: Optional[int] = None,
+        downsample_by: Optional[float] = None,
+        progress_cb=None,
+    ) -> torch.Tensor:
+        """Materialize a spatio-temporal ROI slice into a float32 tensor without loading the whole movie."""
+        ts0 = max(0, int(t_start))
+        ts1 = self._T if t_end is None else min(self._T, int(t_end))
+        stride = max(1, int(t_stride))
+        ry0 = max(0, int(y0))
+        ry1 = self._Y if y1 is None else min(self._Y, int(y1))
+        rx0 = max(0, int(x0))
+        rx1 = self._X if x1 is None else min(self._X, int(x1))
+        if ts1 <= ts0 or ry1 <= ry0 or rx1 <= rx0:
+            raise ValueError(
+                f"Invalid ROI bounds: t=[{ts0},{ts1}), y=[{ry0},{ry1}), x=[{rx0},{rx1})."
+            )
+
+        t_indices = list(range(ts0, ts1, stride))
+        batch_size = 256
+        chunks: List[torch.Tensor] = []
+        total = len(t_indices)
+        with self._lock:
+            for pos in range(0, total, batch_size):
+                sub_t = t_indices[pos : pos + batch_size]
+                raw = self.stream.read_raw_chunk_np(sub_t, channels=self.channels)
+                raw_roi = raw[:, :, :, ry0:ry1, rx0:rx1]
+                red = self._reduce_z_batch(raw_roi)
+                ten = torch.from_numpy(np.ascontiguousarray(red.astype(np.float32, copy=False)))
+                if downsample_by is not None and float(downsample_by) > 1.0:
+                    from .utils import downsample as _ds
+                    ten = _ds(ten, float(downsample_by))
+                chunks.append(ten)
+                if progress_cb is not None:
+                    progress_cb(min(total, pos + len(sub_t)), total)
+        return torch.cat(chunks, dim=0)
+
+
 def open_stream(path: Union[str, Path]) -> MovieStream:
     """Open a `.nd2`, `.tif`/`.tiff`, or `.zarr` file as a bounded-memory `MovieStream`."""
     return MovieStream(path)

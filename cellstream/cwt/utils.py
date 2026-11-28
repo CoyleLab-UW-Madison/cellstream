@@ -45,23 +45,26 @@ def query_cwt_block(
     bank_method="max_pool",
     sampling=None,
     freqs_lookup=None,
+    freq_unit="hz",
     **ssqueezepy_cwt_kwargs,
 ):
     """
     Process a block of data using CWT with selective outputs
     Args:
-        data: Input tensor of shape (N, T) where N=number of pixels, T=timepoints
+        data: Input tensor of shape (N, C, T) where N=number of pixels, T=timepoints
         outputs: Tuple of requested outputs ('amp', 'freq', 'phase')
         bank_method: describes how filterbanks will be constructed from the carrier signal
                 'max_pool' -> applies adaptive max pooling to collapse the scales down to num_filter_banks
                 'sort' -> take the top num_filter_banks amplitude peaks
+        freq_unit: ``"hz"`` (default) or ``"mhz"``.
         **kwargs: Forwarded to ssqueezepy.cwt
     Returns:
         Dictionary of requested outputs
     """
 
     # Force environment variable BEFORE import
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
+    gpu_active = bool(use_gpu and torch.cuda.is_available())
+    os.environ["SSQ_GPU"] = "1" if gpu_active else "0"
     ssqueezepy_cwt_kwargs.pop("show_progress", None)
     from ssqueezepy import cwt
 
@@ -70,6 +73,7 @@ def query_cwt_block(
 
     # Prepare shapes
     BATCH_SIZE, C, T = data.shape
+    target_device = torch.device("cuda") if gpu_active else data.device
 
     # prepare channel-specific containers
     split_channels = {}
@@ -78,8 +82,9 @@ def query_cwt_block(
     split_channels_full_std = {}
 
     for channel in channel_outputs:
-        # Compute CWT with forwarded parameters
-        Twx, scales = cwt(data[:, channel, :], **ssqueezepy_cwt_kwargs)
+        # Compute CWT with forwarded parameters on target device
+        ch_in = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+        Twx, scales = cwt(ch_in, **ssqueezepy_cwt_kwargs)
         if isinstance(Twx, np.ndarray):
             Twx = torch.tensor(Twx)
         # Always compute full power sums for normalized outputs
@@ -129,6 +134,8 @@ def query_cwt_block(
             blank_series = np.ones(T)
             _, scales = cwt(blank_series, **ssqueezepy_cwt_kwargs)
             freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs).astype("float32")
+            if str(freq_unit).lower() == "mhz":
+                freqs_lookup = freqs_lookup * 1000.0
         
         if isinstance(freqs_lookup, np.ndarray):
             freqs_lookup_tensor = torch.from_numpy(freqs_lookup)
@@ -268,6 +275,8 @@ def _infer_blocks(
 
         # Max pixels we can process in a single block
         max_pixels_in_block = mem_to_use / (total_mem_per_pixel + 1e-9)
+        if use_gpu and T > 1500:
+            max_pixels_in_block = min(max_pixels_in_block, 128 if T > 4000 else 512)
 
         # How many blocks we need (minimum 1)
         num_blocks = total_pixels / (max_pixels_in_block + 1e-9)
@@ -296,6 +305,9 @@ def generate_cwt_image_cellstreams(
     channel_outputs=None,
     sampling=None,
     return_timeseries=False,
+    temporal_stride=1,
+    detrend_window=None,
+    freq_unit="hz",
     **ssqueezepy_cwt_kwargs,
 ):
     """
@@ -322,15 +334,18 @@ def generate_cwt_image_cellstreams(
 
     rich_progress = ssqueezepy_cwt_kwargs.pop("rich_progress", None)
     rich_cell_name = ssqueezepy_cwt_kwargs.pop("rich_cell_name", "cell")
+    progress_cb = ssqueezepy_cwt_kwargs.pop("progress_cb", None)
     disable_tqdm = rich_progress is not None
+    t_stride = max(1, int(temporal_stride))
 
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
     img = normalize_dims(img, 1)
 
-    if sampling is not None:
-        pass
+    if sampling is not None and t_stride > 1:
+        sampling = dict(sampling)
+        sampling["fs"] = float(sampling["fs"]) / float(t_stride)
 
     # image pre-processing
     if downsample_by is not None:
@@ -340,6 +355,22 @@ def generate_cwt_image_cellstreams(
     if normalize_histogram is not False:
         logger.info("Performing histogram normalization on image ...")
         img = norm_hist(img)
+
+    if t_stride > 1:
+        logger.info(f"Applying temporal stride {t_stride} before CWT ...")
+        img = img[::t_stride]
+        if sampling is not None:
+            sampling["N"] = int(img.shape[0])
+
+    if detrend_window is not None and int(detrend_window) >= 3:
+        T_len, C_len, X_len, Y_len = img.shape
+        pad = min(int(detrend_window) // 2, max(0, T_len - 1))
+        if pad >= 1:
+            k_eff = 2 * pad + 1
+            flat = img.float().permute(1, 2, 3, 0).reshape(-1, 1, T_len)
+            padded = torch.nn.functional.pad(flat, (pad, pad), mode="reflect")
+            trend = torch.nn.functional.avg_pool1d(padded, kernel_size=k_eff, stride=1)
+            img = (flat - trend).reshape(C_len, X_len, Y_len, T_len).permute(3, 0, 1, 2).contiguous()
 
     if mean_center is not False:
         logger.info("Mean centering timeseries ...")
@@ -384,6 +415,8 @@ def generate_cwt_image_cellstreams(
         blank_series = np.ones(T)
         _, scales = cwt(blank_series, **ssqueezepy_cwt_kwargs)
         freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs).astype("float32")
+        if str(freq_unit).lower() == "mhz":
+            freqs_lookup = freqs_lookup * 1000.0
 
     logger.info("Generating CWT cellstreams")
     rich_progress = ssqueezepy_cwt_kwargs.pop("rich_progress", None)
@@ -414,8 +447,10 @@ def generate_cwt_image_cellstreams(
             carrier_channel=carrier_channel,
             channel_outputs=channel_outputs,
             use_gpu=use_gpu,
+            bank_method=bank_method,
             sampling=sampling,
             freqs_lookup=freqs_lookup,
+            freq_unit=freq_unit,
             **ssqueezepy_cwt_kwargs,
         )
         # Fill in preallocated tensors
@@ -424,6 +459,8 @@ def generate_cwt_image_cellstreams(
                 val = block_result[c][k]  # (this_block_size, num_filter_banks, T)
                 final[c][k][cursor:end] = val
         cursor = end
+        if progress_cb is not None:
+            progress_cb(b + 1, blocks)
         if rich_progress:
             rich_progress.advance(task)
             
@@ -463,6 +500,8 @@ def generate_cwt_image_cellstreams(
         "channel_outputs": channel_outputs,
         "sampling": sampling,
         "return_timeseries": return_timeseries,
+        "temporal_stride": t_stride,
+        "freq_unit": freq_unit,
     }
     for k, v in ssqueezepy_cwt_kwargs.items():
         attrs[k] = v

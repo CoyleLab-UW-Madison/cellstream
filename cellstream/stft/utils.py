@@ -21,40 +21,50 @@ def query_stft_block(
     sampling=None,
     n_fft=256,
     win_length=None,
+    hop_length=1,
+    freq_unit="hz",
     **torch_stft_kwargs,
 ):
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
+    hop_len = max(1, int(hop_length))
     BATCH_SIZE, C, T = data.shape
+    target_device = torch.device("cuda") if (use_gpu and torch.cuda.is_available()) else data.device
 
     split_channels = {}
     split_channels_full_power_sums = {}
     split_channels_full_means = {}
     split_channels_full_std = {}
 
-    window = torch_stft_kwargs.pop('window', None)
+    window = torch_stft_kwargs.pop("window", None)
     if window is None:
         win_len = win_length if win_length is not None else n_fft
-        window = torch.hann_window(win_len).to(data.device)
+        window = torch.hann_window(win_len, dtype=torch.float32, device=target_device)
+    else:
+        window = window.to(device=target_device, dtype=torch.float32)
 
+    T_out = None
     for channel in channel_outputs:
-        input_data = data[:, channel, :]
-        
+        input_data = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+
         Twx = torch.stft(
-            input_data, 
-            n_fft=n_fft, 
-            hop_length=1, 
-            win_length=win_length, 
-            window=window, 
-            center=True, 
-            pad_mode='reflect', 
+            input_data,
+            n_fft=n_fft,
+            hop_length=hop_len,
+            win_length=win_length,
+            window=window,
+            center=True,
+            pad_mode="reflect",
             return_complex=True,
-            **torch_stft_kwargs
+            **torch_stft_kwargs,
         )
-        
-        Twx = Twx[..., :T]
-        
+
+        if hop_len == 1:
+            Twx = Twx[..., :T]
+        if T_out is None:
+            T_out = int(Twx.shape[-1])
+
         # Always compute full power sums for normalized outputs
         split_channels_full_power_sums[channel] = Twx.abs().sum(
             axis=1, keepdims=True
@@ -64,6 +74,9 @@ def query_stft_block(
             split_channels_full_std[channel] = Twx.abs().std(axis=1, keepdims=True)
         Twx_sub = Twx[:, min_bin:max_bin, :].clone()
         split_channels[channel] = Twx_sub
+
+    if T_out is None:
+        T_out = T if hop_len == 1 else (1 + T // hop_len)
 
     
     # Helper to extract carrier from a given channel
@@ -91,10 +104,12 @@ def query_stft_block(
 
     freqs_lookup = None
     if sampling is not None:
-        fs = sampling["fs"]
+        fs = float(sampling["fs"])
         num_bins = (n_fft // 2) + 1
-        freqs_lookup = np.linspace(0, fs/2, num_bins)
-        freqs_lookup = torch.from_numpy(freqs_lookup.astype("float32")).broadcast_to(BATCH_SIZE, T, -1)
+        freqs_lookup = np.linspace(0, fs / 2.0, num_bins)
+        if str(freq_unit).lower() == "mhz":
+            freqs_lookup = freqs_lookup * 1000.0
+        freqs_lookup = torch.from_numpy(freqs_lookup.astype("float32")).broadcast_to(BATCH_SIZE, T_out, -1)
         freqs_lookup = freqs_lookup.permute(0, 2, 1)
 
     for channel, returns in channel_outputs.items():
@@ -159,10 +174,13 @@ def _infer_blocks(
     channel_outputs,
     buffer_fraction=0.5,
     n_fft=256,
+    hop_length=1,
     **torch_stft_kwargs,
 ):
     T, C, X, Y = img_shape
     total_pixels = X * Y
+    hop_len = max(1, int(hop_length))
+    T_eff = T if hop_len == 1 else max(1, (T // hop_len) + 1)
 
     if use_gpu:
         try:
@@ -189,13 +207,14 @@ def _infer_blocks(
             warnings.warn("psutil not found, falling back to 10")
             return 10
 
-    import torch
     num_bins = (n_fft // 2) + 1
-    
-    mem_per_pixel_stft = num_bins * T * 8  
+
+    mem_per_pixel_stft = num_bins * T_eff * 16
     num_channels_to_process = len(channel_outputs)
-    total_mem_per_pixel = (mem_per_pixel_stft * 2) + (num_bins * T * 8 * num_channels_to_process)
+    total_mem_per_pixel = (mem_per_pixel_stft * 2) + (num_bins * T_eff * 8 * num_channels_to_process)
     max_pixels_in_block = mem_to_use / (total_mem_per_pixel + 1e-9)
+    if use_gpu and T_eff > 1500:
+        max_pixels_in_block = min(max_pixels_in_block, 256 if T_eff > 4000 else 1024)
     num_blocks = total_pixels / (max_pixels_in_block + 1e-9)
     num_blocks = max(1, num_blocks)
 
@@ -220,20 +239,30 @@ def generate_stft_image_cellstreams(
     channel_outputs=None,
     sampling=None,
     return_timeseries=False,
+    hop_length=1,
+    detrend_window=None,
+    freq_unit="hz",
     **torch_stft_kwargs,
 ):
     """
     Process image in blocks with selective outputs and kwargs forwarding
     Args:
-        img: Input array (T, X, Y)
-        outputs:
+        img: Input array (T, X, Y) or (T, C, X, Y)
+        hop_length: STFT stride along time axis (1 keeps full temporal resolution).
+        detrend_window: Optional rolling-mean filter width (in frames) subtracted
+            prior to STFT to remove slow baseline drift.
+        freq_unit: ``"hz"`` (default) or ``"mhz"``.
         return_timeseries: If True, adds the preprocessed timeseries to the results dictionary.
-        **kwargs: Forwarded to ssqueezepy.stft
+        **kwargs: Forwarded to torch.stft
     Returns:
-        Dictionary of requested outputs as numpy arrays
+        Dictionary of requested outputs as tensors
     """
     # gpu environment setup for squeezepy
     os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
+    progress_cb = torch_stft_kwargs.pop("progress_cb", None)
+    rich_progress = torch_stft_kwargs.pop("rich_progress", None)
+    rich_sub_task = torch_stft_kwargs.pop("rich_sub_task", None)
+    hop_len = max(1, int(hop_length))
 
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
@@ -252,6 +281,16 @@ def generate_stft_image_cellstreams(
         logger.info("Performing histogram normalization on image ...")
         img = norm_hist(img)
 
+    if detrend_window is not None and int(detrend_window) >= 3:
+        T_len, C_len, X_len, Y_len = img.shape
+        pad = min(int(detrend_window) // 2, max(0, T_len - 1))
+        if pad >= 1:
+            k_eff = 2 * pad + 1
+            flat = img.float().permute(1, 2, 3, 0).reshape(-1, 1, T_len)
+            padded = torch.nn.functional.pad(flat, (pad, pad), mode="reflect")
+            trend = torch.nn.functional.avg_pool1d(padded, kernel_size=k_eff, stride=1)
+            img = (flat - trend).reshape(C_len, X_len, Y_len, T_len).permute(3, 0, 1, 2).contiguous()
+
     if mean_center is not False:
         logger.info("Mean centering timeseries ...")
         img = img - img.mean(axis=0)
@@ -261,6 +300,8 @@ def generate_stft_image_cellstreams(
                 img.shape,
                 use_gpu=use_gpu,
                 channel_outputs=channel_outputs,
+                n_fft=n_fft,
+                hop_length=hop_len,
                 **torch_stft_kwargs,
             )
             logger.info(f"Automatically determined block size: {blocks}")
@@ -268,6 +309,12 @@ def generate_stft_image_cellstreams(
     preprocessed_timeseries = img
     # reshape image for blocked processing
     T, C, X, Y = img.shape
+    if hop_len == 1:
+        T_out = T
+    else:
+        win_len = torch_stft_kwargs.get("win_length", None)
+        dummy_w = torch.hann_window(win_len if win_len is not None else n_fft)
+        T_out = int(torch.stft(torch.zeros(T), n_fft=n_fft, hop_length=hop_len, win_length=win_len, window=dummy_w, center=True, pad_mode="reflect", return_complex=True).shape[-1])
     img = img.reshape(T, C, X * Y).permute(2, 1, 0)  # shape is now (x*y,c,t)
 
     # pre-allocate outputs
@@ -275,7 +322,7 @@ def generate_stft_image_cellstreams(
     final = {c: {} for c in channel_outputs}
     for c in channel_outputs:
         for k in channel_outputs[c]:
-            final[c][k] = torch.zeros((X * Y, num_filter_banks, T), dtype=torch.float32)
+            final[c][k] = torch.zeros((X * Y, num_filter_banks, T_out), dtype=torch.float32)
 
     # setup blocked processing loop parameters
     total_pixels = X * Y
@@ -286,7 +333,7 @@ def generate_stft_image_cellstreams(
     logger.info("Generating STFT cellstreams")
     cursor = 0  # position in block to process
 
-    for b in tqdm(range(blocks), desc="STFT Blocks", leave=False):
+    for b in tqdm(range(blocks), desc="STFT Blocks", leave=False, disable=(rich_progress is not None)):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
         block = img[cursor:end]  # (this_block_size, C, T)
@@ -300,21 +347,27 @@ def generate_stft_image_cellstreams(
             carrier_channel=carrier_channel,
             channel_outputs=channel_outputs,
             use_gpu=use_gpu,
+            bank_method=bank_method,
             sampling=sampling,
+            n_fft=n_fft,
+            hop_length=hop_len,
+            freq_unit=freq_unit,
             **torch_stft_kwargs,
         )
         # Fill in preallocated tensors
         for c in channel_outputs:
             for k in channel_outputs[c]:
-                val = block_result[c][k]  # (this_block_size, num_filter_banks, T)
+                val = block_result[c][k]  # (this_block_size, num_filter_banks, T_out)
                 final[c][k][cursor:end] = val
         cursor = end
+        if progress_cb is not None:
+            progress_cb(b + 1, blocks)
 
     # reshape
     for c in channel_outputs:
         for k in channel_outputs[c]:
             final[c][k] = (
-                final[c][k].permute(2, 1, 0).reshape(T, num_filter_banks, X, Y)
+                final[c][k].permute(2, 1, 0).reshape(T_out, num_filter_banks, X, Y)
             )
 
     # adjust to match channel names if need be
@@ -327,6 +380,10 @@ def generate_stft_image_cellstreams(
         result["timeseries"] = preprocessed_timeseries
 
     attrs = {
+        "n_fft": n_fft,
+        "hop_length": hop_len,
+        "detrend_window": detrend_window,
+        "freq_unit": freq_unit,
         "min_bin": min_bin,
         "max_bin": max_bin,
         "num_filter_banks": num_filter_banks,
@@ -342,7 +399,10 @@ def generate_stft_image_cellstreams(
         "channel_outputs": channel_outputs,
         "sampling": sampling,
         "return_timeseries": return_timeseries,
+        "output_T": T_out,
     }
+    if sampling is not None and sampling.get("fs"):
+        attrs["effective_dt_s"] = float(hop_len) / float(sampling["fs"])
     for k, v in torch_stft_kwargs.items():
         attrs[k] = v
 

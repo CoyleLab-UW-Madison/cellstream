@@ -1,0 +1,40 @@
+[pipeline]
+name = "tutorial_04_22h_fm_tracking"
+stop_on_error = true
+
+[[jobs]]
+name = "ingest_22h_movie"
+type = "ingest"
+images = "u2os_nls_minde_22h.ome.tif"
+downsample_by = 0.5
+output = "outputs/toml_run/zarr"
+
+[[jobs]]
+name = "scout_windowed_vocoder"
+type = "windowed_vocoder"
+window_s = 360.0
+step_s = 180.0
+carrier_channel = 0
+min_freq_mhz = 10.0
+max_freq_mhz = 62.0
+
+[[jobs]]
+name = "gpu_stft_transform"
+type = "stft"
+carrier_channel = 0
+n_fft = 256
+hop_length = 4
+detrend_window = 15
+min_freq_mhz = 10.0
+max_freq_mhz = 62.0
+normalize_histogram = false
+mean_center = true
+use_gpu = true
+
+[[jobs]]
+name = "report_fm_modulation_and_flashes"
+type = "custom"
+callable = "tutorial_04_hooks.py:summarize_22h_fm_modulation_and_flashes"
+output = "outputs"
+table_name = "toml_22h_fm_summary.csv"
+report_png = "outputs/toml_22h_fm_modulation_report.png"

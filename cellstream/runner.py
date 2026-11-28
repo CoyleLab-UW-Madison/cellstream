@@ -71,7 +71,7 @@ JOB_DISPATCH = {
     },
     "stft": {
         "folder": ("cellstream.stft", "process_folder_stft_cellstreams"),
-        "zarr": None,
+        "zarr": ("cellstream.stages", "run_stft_stage"),
     },
     "phase": {
         "folder": None,
@@ -325,8 +325,6 @@ def resolve_job_params(
     # Check if job type supports the resolved mode
     dispatch_info = JOB_DISPATCH[job_type][mode]
     if dispatch_info is None:
-        if mode == "zarr" and job_type == "stft":
-            raise ValueError("STFT does not yet support Zarr store processing (zarr mode). Use folder mode instead.")
         if mode == "folder" and JOB_DISPATCH[job_type]["folder"] is None:
             raise ValueError(
                 f"Job type '{job_type}' operates on Zarr stores and does not support raw folder mode. "

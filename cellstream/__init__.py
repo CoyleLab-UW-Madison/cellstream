@@ -47,6 +47,7 @@ from .io import (
     TorchZarrStore,
     MemoryPlan,
     MovieStream,
+    LazyMovieStream,
     open_stream,
     plan_memory_strategy,
 )
@@ -123,6 +124,7 @@ __all__ = [
     "TorchZarrStore",
     "MemoryPlan",
     "MovieStream",
+    "LazyMovieStream",
     "open_stream",
     "plan_memory_strategy",
     "AcquisitionMetadata",
