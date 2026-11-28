@@ -68,7 +68,13 @@ from .spectral import (
     verify_coupled_bursts_with_null,
 )
 from .utils import downsample, normalize_histogram
-from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
+from .viz3d import (
+    render_optical_slice_fm,
+    render_volumetric_raycast,
+    render_volumetric_wave_movie,
+    save_volumetric_showcase_card,
+    save_volumetric_wave_montage,
+)
 from .workflows._common import (
     discover_image_and_mask_pairs,
     extract_cell_traces_from_stack,
@@ -941,6 +947,11 @@ def run_vocoder_stage(
         _write_zarr_array(root, "amp_phys", voc["amp_phys"][car_ch])
         _write_zarr_array(root, "phase", voc["phase"][car_ch])
         _write_zarr_array(root, "structural", struct)
+        root.attrs["carrier_channel"] = int(car_ch)
+        if e_channel is not None:
+            root.attrs["responder_channel"] = int(e_channel)
+        root.attrs["min_freq_mhz"] = float(min_freq_mhz)
+        root.attrs["max_freq_mhz"] = float(max_freq_mhz)
 
         if "masks" in root:
             masks_np = _read_zarr_np(root["masks"])
@@ -1637,8 +1648,15 @@ def run_viz3d_stage(
     z_min: float = 3.5,
     max_grid_size: int = 160,
     title: Optional[str] = None,
+    carrier_channel: Optional[int] = None,
+    responder_channel: Optional[int] = None,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    wave_cmap: str = "coolwarm_heated",
+    start_frame: int = -1,
+    frame_stride: int = -1,
 ) -> Dict[str, Any]:
-    """Render offscreen 3D raycasts, cutaways, smoked-glass shells, slices, or 2x2 showcase cards."""
+    """Render offscreen 3D raycasts, cutaways, smoked-glass shells, wave strips, slices, or 2x2 showcase cards."""
     req_modes = [mode] if mode is not None else ([modes] if isinstance(modes, str) else list(modes))
     rendered: List[str] = []
     for sp in iter_zarr_stores(zarr_path):
@@ -1650,12 +1668,19 @@ def run_viz3d_stage(
         vx = meta.voxel_um or {}
         voxel_zyx = (float(vx.get("z") or 2.5), float(vx.get("y") or 0.8), float(vx.get("x") or 0.8))
 
+        car_ch = int(carrier_channel if carrier_channel is not None else root.attrs.get("carrier_channel", 0))
         freq = _read_zarr_np(root["freq_mhz"])
         z_sc = _read_zarr_np(root["z_score"])
+        if freq.ndim == 4:
+            freq = freq[min(max(0, car_ch), freq.shape[0] - 1)]
+        if z_sc.ndim == 4:
+            z_sc = z_sc[min(max(0, car_ch), z_sc.shape[0] - 1)]
         if freq.ndim == 2:
             freq = freq[np.newaxis, :, :]
             z_sc = z_sc[np.newaxis, :, :]
         struct = _read_zarr_np(root["structural"]) if "structural" in root else None
+        if struct is not None and struct.ndim == 4:
+            struct = struct[0]
         if struct is not None and struct.ndim == 2:
             struct = struct[np.newaxis, :, :]
         lbl3d = None
@@ -1674,6 +1699,7 @@ def run_viz3d_stage(
 
         out_dir = _resolve_output_dir(sp, output)
         stem = _clean_stem(sp)
+        ts_5d = None
         for m_name in req_modes:
             ml = str(m_name).lower()
             out_png = out_dir / f"{stem}_{ml}.png"
@@ -1700,6 +1726,49 @@ def run_viz3d_stage(
                     z_min=z_min,
                 )
                 mpimg.imsave(str(out_png), rgb)
+            elif ml in ("fm_wave_cutaway", "responder_wave_cutaway"):
+                if ts_5d is None and ("processed" in root or "raw_timeseries" in root):
+                    ts_5d, _ = _get_active_timeseries(root)
+                if ts_5d is None or ts_5d.dim() not in (4, 5):
+                    logger.warning(f"Skipping '{ml}' on {sp}: requires 4D/5D timeseries in Zarr.")
+                    continue
+                n_ch = int(ts_5d.shape[2]) if ts_5d.dim() == 5 else 1
+                resp_ch = int(responder_channel if responder_channel is not None else root.attrs.get("responder_channel", 0 if n_ch > 1 else 0))
+                f0 = float(min_freq_mhz if min_freq_mhz is not None else root.attrs.get("min_freq_mhz", 8.0))
+                f1 = float(max_freq_mhz if max_freq_mhz is not None else root.attrs.get("max_freq_mhz", 65.0))
+                eff_stride = int(frame_stride) if int(frame_stride) > 0 else (1 if ml == "fm_wave_cutaway" else 4)
+                mov = render_volumetric_wave_movie(
+                    vol=ts_5d,
+                    freq_zyx=freq,
+                    z_score_zyx=z_sc,
+                    structural_zyx=struct,
+                    domain_labels_zyx=lbl3d,
+                    mode=ml,
+                    wave_channel=car_ch if ml == "fm_wave_cutaway" else resp_ch,
+                    dt_s=float(meta.dt_s or 1.0),
+                    min_freq_mhz=f0,
+                    max_freq_mhz=f1,
+                    voxel_um=voxel_zyx,
+                    start_frame=int(start_frame),
+                    num_frames=4,
+                    frame_stride=eff_stride,
+                    subframe_interp=1,
+                    wave_cmap=wave_cmap,
+                    azimuth_deg=azimuth_deg,
+                    elevation_deg=elevation_deg,
+                    cutaway_deg=cutaway_deg,
+                    cutaway_azimuth_deg=azimuth_deg,
+                    vmin_freq=f0,
+                    vmax_freq=f1,
+                    z_min=z_min,
+                    max_grid_size=min(144, int(max_grid_size)),
+                )
+                save_volumetric_wave_montage(
+                    out_png,
+                    fm_wave_movie=mov if ml == "fm_wave_cutaway" else None,
+                    responder_wave_movie=mov if ml == "responder_wave_cutaway" else None,
+                    title=title or f"cellstream 3D Cutaway Waves ({ml}): {stem}",
+                )
             else:
                 rgb = render_volumetric_raycast(
                     scalar_zyx=z_sc if ml == "smoked_glass" else freq,

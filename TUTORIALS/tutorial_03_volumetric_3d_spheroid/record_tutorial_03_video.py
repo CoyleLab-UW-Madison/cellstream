@@ -1980,9 +1980,130 @@ def main():
         axis=0,
         fps_movie=12,
         t_start=0,
-        duration_s=5.8,
+        duration_s=3.4,
         set_fps_via_popup=True,
         keyframe_at_end="keyframe_t3_07_3d_raycast_turntable.png",
+        stop_at_end=True,
+    )
+
+    # 6b: Interactive 3D Cutaway Wave Playback — FM Barcode + Translucent MinD Waves
+    wave_w = tools3d_mod.wave_cutaway_3d_widget
+    rec.call_then_act(
+        "STEP 6 / 6",
+        "3D Tools -> 3D Cutaway Wave Playback (MinD)",
+        "Switch to {cyan:3D Cutaway Wave Playback} ({gold:fm_wave_cutaway, Ch 1}) to project translucent {green:MinD waves} onto the 90° FM cutaway",
+        pill_color=(34, 211, 238),
+        highlight=sw.tools_3d_combo,
+    )
+    rec.select_combobox_item(sw.tools_3d_combo, "3D Cutaway Wave Playback", move_s=0.55, post_s=0.25)
+    rec.select_combobox_item(wave_w.wave_mode.native, "fm_wave_cutaway", move_s=0.45, post_s=0.18)
+    wave_w.wave_mode.value = "fm_wave_cutaway"
+    rec.type_into_spinbox(wave_w.wave_channel, 1, typed_str="1", move_s=0.40)
+    rec.type_into_spinbox(wave_w.start_frame, 600, typed_str="600", move_s=0.42)
+    rec.type_into_spinbox(wave_w.num_frames, 24, typed_str="24", move_s=0.42)
+    wave_w.frame_stride.value = 1
+    wave_w.subframe_interp.value = 2
+    wave_w.cutaway_deg.value = 90.0
+    wave_w.elevation_deg.value = 20.0
+    wave_w.rock_angle_deg.value = 20.0
+    wave_w.z_min.value = 4.5
+    wave_w.max_grid_size.value = 144
+    wave_w.use_gpu.value = True
+    app.processEvents()
+
+    wave_btn = wave_w.call_button.native
+    trigger_worker_button(
+        app,
+        rec,
+        wave_btn,
+        launch_fn=lambda: wave_w(),
+        ready_fn=lambda: any(l.name == "3D_Cutaway_FM_MinD_Waves" for l in vm.layers),
+        min_hold_s=1.2,
+        max_wait_s=60.0,
+    )
+    fm_wave_lyr = vm.layers["3D_Cutaway_FM_MinD_Waves"]
+    rec.click_layer_eye(layer_list, vm, ray_lyr, False, move_s=0.40)
+    rec.click_layer_row(layer_list, vm, fm_wave_lyr, move_s=0.40)
+    vm.dims.set_range(0, (0.0, float(max(1, len(fm_wave_lyr.data) - 1)), 1.0))
+    vm.dims.set_current_step(0, 0)
+    canvas_proxy.render_scene()
+
+    rec.point_then_explain(
+        "STEP 6 / 6",
+        "Live Translucent MinD Waves Over 3D FM Scaffold",
+        "Play {coral:3D_Cutaway_FM_MinD_Waves} — luminous **MinD wave crests** sweep in real time over both exterior barcodes and carved 90° interior walls",
+        pill_color=(34, 211, 238),
+        move_fn=lambda: rec.move_to_widget(canvas_proxy, duration_s=0.48),
+        highlight=canvas_proxy,
+        settle_s=0.20,
+        admire_s=1.4,
+    )
+    rec.configure_and_play_dims(
+        qt_dims,
+        vm,
+        axis=0,
+        fps_movie=15,
+        t_start=0,
+        duration_s=4.8,
+        set_fps_via_popup=False,
+        keyframe_at_end="keyframe_t3_07b_fm_mind_wave_cutaway.png",
+        stop_at_end=True,
+    )
+
+    # 6c: Cool-Warm Heated ERK Signaling Waves Inside the Cutaway Sphere
+    rec.call_then_act(
+        "STEP 6 / 6",
+        "Cutaway Sphere + Cool-Warm Heated ERK Waves",
+        "Switch to {gold:responder_wave_cutaway} ({coral:Ch 0 ERK-KTR}, {gold:coolwarm_heated}, {gold:stride=3}) to watch multicellular **ERK waves** fire inside the 3D cutout",
+        pill_color=(251, 113, 133),
+        highlight=wave_w.wave_mode.native,
+    )
+    rec.select_combobox_item(wave_w.wave_mode.native, "responder_wave_cutaway", move_s=0.45, post_s=0.18)
+    wave_w.wave_mode.value = "responder_wave_cutaway"
+    rec.type_into_spinbox(wave_w.wave_channel, 0, typed_str="0", move_s=0.40)
+    rec.select_combobox_item(wave_w.wave_cmap.native, "coolwarm_heated", move_s=0.45, post_s=0.18)
+    wave_w.wave_cmap.value = "coolwarm_heated"
+    rec.type_into_spinbox(wave_w.start_frame, 570, typed_str="570", move_s=0.42)
+    rec.type_into_spinbox(wave_w.num_frames, 36, typed_str="36", move_s=0.42)
+    rec.type_into_spinbox(wave_w.frame_stride, 3, typed_str="3", move_s=0.40)
+    wave_w.subframe_interp.value = 1
+    app.processEvents()
+
+    trigger_worker_button(
+        app,
+        rec,
+        wave_btn,
+        launch_fn=lambda: wave_w(),
+        ready_fn=lambda: any(l.name == "3D_Cutaway_ERK_Waves" for l in vm.layers),
+        min_hold_s=1.2,
+        max_wait_s=60.0,
+    )
+    erk_wave_lyr = vm.layers["3D_Cutaway_ERK_Waves"]
+    rec.click_layer_eye(layer_list, vm, fm_wave_lyr, False, move_s=0.40)
+    rec.click_layer_row(layer_list, vm, erk_wave_lyr, move_s=0.40)
+    vm.dims.set_range(0, (0.0, float(max(1, len(erk_wave_lyr.data) - 1)), 1.0))
+    vm.dims.set_current_step(0, 0)
+    canvas_proxy.render_scene()
+
+    rec.point_then_explain(
+        "STEP 6 / 6",
+        "Interactive Cool-Warm Heated 3D ERK Playback",
+        "Play {coral:3D_Cutaway_ERK_Waves} — icy sapphire troughs flip to fiery crimson & gold as coordinated **ERK-KTR waves** ignite across the spheroid",
+        pill_color=(251, 113, 133),
+        move_fn=lambda: rec.move_to_widget(canvas_proxy, duration_s=0.48),
+        highlight=canvas_proxy,
+        settle_s=0.20,
+        admire_s=1.4,
+    )
+    rec.configure_and_play_dims(
+        qt_dims,
+        vm,
+        axis=0,
+        fps_movie=12,
+        t_start=0,
+        duration_s=5.0,
+        set_fps_via_popup=False,
+        keyframe_at_end="keyframe_t3_07c_erk_heated_wave_cutaway.png",
         stop_at_end=True,
     )
 

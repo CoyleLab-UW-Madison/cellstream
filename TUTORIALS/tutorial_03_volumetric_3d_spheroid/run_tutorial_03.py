@@ -74,7 +74,12 @@ def run_headless() -> None:
         compute_wave_safe_shifts_3d,
     )
     from cellstream.spectral import generate_vocoder_features, shift_channel_lag_fourier
-    from cellstream.viz3d import render_optical_slice_fm, save_volumetric_showcase_card
+    from cellstream.viz3d import (
+        render_optical_slice_fm,
+        render_volumetric_wave_movie,
+        save_volumetric_showcase_card,
+        save_volumetric_wave_montage,
+    )
     from cellstream.zstack import estimate_dark_offset, find_tissue_bbox_3d, pool_volume_xy
 
     warnings.filterwarnings("ignore")
@@ -231,6 +236,58 @@ def run_headless() -> None:
         title="Tutorial 03 — d10 Spheroid 3D Raycast, Cutaway & Smoked-Glass Coupling",
         z_min=4.5,
         max_grid_size=160,
+    )
+
+    fm_wave_mov = render_volumetric_wave_movie(
+        vol=vol_reg,
+        freq_zyx=freq_car,
+        z_score_zyx=zscore_car,
+        structural_zyx=structural,
+        domain_labels_zyx=masks_3d,
+        mode="fm_wave_cutaway",
+        wave_channel=1,
+        dt_s=dt_s,
+        min_freq_mhz=33.0,
+        max_freq_mhz=46.5,
+        voxel_um=voxel_um,
+        start_frame=600 if T > 624 else -1,
+        num_frames=4,
+        frame_stride=1,
+        subframe_interp=1,
+        azimuth_deg=35.0,
+        elevation_deg=20.0,
+        rock_angle_deg=18.0,
+        cutaway_deg=90.0,
+        cutaway_azimuth_deg=35.0,
+        z_min=4.5,
+        max_grid_size=144,
+    )
+    erk_wave_mov = render_volumetric_wave_movie(
+        vol=vol_reg,
+        structural_zyx=structural,
+        mode="responder_wave_cutaway",
+        wave_channel=0,
+        dt_s=dt_s,
+        voxel_um=voxel_um,
+        start_frame=590 if T > 650 else -1,
+        num_frames=4,
+        frame_stride=14 if T > 100 else 2,
+        subframe_interp=1,
+        wave_cmap="coolwarm_heated",
+        azimuth_deg=35.0,
+        elevation_deg=20.0,
+        rock_angle_deg=18.0,
+        cutaway_deg=90.0,
+        cutaway_azimuth_deg=35.0,
+        max_grid_size=144,
+    )
+    save_volumetric_wave_montage(
+        OUT_DIR / "tutorial_03_3d_cutaway_waves.png",
+        fm_wave_movie=fm_wave_mov,
+        responder_wave_movie=erk_wave_mov,
+        title="Tutorial 03 — 3D Cutaway Wave Playback: MinD Translucent Overlay & ERK Cool-Warm Heated Waves",
+        fm_label="FM Barcode Cutaway + Translucent MinD Waves (Ch 1)",
+        responder_label="90° Cutaway + Cool-Warm Heated ERK Waves (Ch 0)",
     )
     print(f"[tutorial_03] Headless analysis complete ({len(dom_rows)} 3D domains). Outputs in {OUT_DIR}", flush=True)
 

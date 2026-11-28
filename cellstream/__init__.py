@@ -77,7 +77,13 @@ from .utils import (
 )
 from .analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
 from .viz import color_by_axis, patch_napari_for_torch, map_data_onto_mask
-from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
+from .viz3d import (
+    render_optical_slice_fm,
+    render_volumetric_raycast,
+    render_volumetric_wave_movie,
+    save_volumetric_showcase_card,
+    save_volumetric_wave_montage,
+)
 from .phase import winding_number
 from .spatial import crop_zarr_from_masks, paint_masks_with_property
 
@@ -153,7 +159,9 @@ __all__ = [
     "patch_napari_for_torch",
     "render_optical_slice_fm",
     "render_volumetric_raycast",
+    "render_volumetric_wave_movie",
     "save_volumetric_showcase_card",
+    "save_volumetric_wave_montage",
     "winding_number",
     "crop_zarr_from_masks",
     "paint_masks_with_property",

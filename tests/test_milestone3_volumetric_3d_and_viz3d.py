@@ -46,7 +46,9 @@ from cellstream.viz3d import (
     apply_cutaway_wedge_mask,
     render_optical_slice_fm,
     render_volumetric_raycast,
+    render_volumetric_wave_movie,
     save_volumetric_showcase_card,
+    save_volumetric_wave_montage,
 )
 from cellstream.workflows._common import extract_cell_traces_from_volume
 from cellstream.workflows.templates import expand_preset_config
@@ -456,6 +458,59 @@ max_grid_size = 64
         tmp_path / "direct_card.png", f3, z3, structural_zyx=s3, domain_labels_zyx=m3, max_grid_size=48
     )
     assert card_p.exists()
+
+    # Verify wave-cutaway 3D movie renderers (`fm_wave_cutaway` & `responder_wave_cutaway`)
+    reg_st = load_zarr(str(reg_zarr))
+    vol_5d = reg_st["processed"].numpy() if "processed" in reg_st.keys() else reg_st["raw_timeseries"].numpy()
+    fm_mov = render_volumetric_wave_movie(
+        vol=vol_5d,
+        freq_zyx=f3,
+        z_score_zyx=z3,
+        structural_zyx=s3,
+        domain_labels_zyx=m3,
+        mode="fm_wave_cutaway",
+        wave_channel=0,
+        dt_s=8.0,
+        min_freq_mhz=14.0,
+        max_freq_mhz=50.0,
+        voxel_um=(2.5, 0.25, 0.25),
+        start_frame=0,
+        num_frames=4,
+        frame_stride=1,
+        subframe_interp=2,
+        z_min=3.0,
+        max_grid_size=48,
+        device="cpu",
+    )
+    assert fm_mov.ndim == 4 and fm_mov.shape[0] == 7 and fm_mov.shape[-1] == 3
+    assert fm_mov.dtype == np.uint8
+    assert float(np.abs(fm_mov[1].astype(np.float32) - fm_mov[0].astype(np.float32)).mean()) > 0.05
+
+    resp_mov = render_volumetric_wave_movie(
+        vol=vol_5d,
+        structural_zyx=s3,
+        mode="responder_wave_cutaway",
+        wave_channel=1,
+        dt_s=8.0,
+        voxel_um=(2.5, 0.25, 0.25),
+        start_frame=0,
+        num_frames=4,
+        frame_stride=2,
+        subframe_interp=1,
+        wave_cmap="coolwarm_heated",
+        max_grid_size=48,
+        device="cpu",
+    )
+    assert resp_mov.ndim == 4 and resp_mov.shape[0] == 4 and resp_mov.shape[-1] == 3
+    assert resp_mov.dtype == np.uint8
+    assert float(np.abs(resp_mov[2].astype(np.float32) - resp_mov[0].astype(np.float32)).mean()) > 0.05
+
+    montage_p = save_volumetric_wave_montage(
+        tmp_path / "wave_montage.png",
+        fm_wave_movie=fm_mov,
+        responder_wave_movie=resp_mov,
+    )
+    assert montage_p.exists() and montage_p.stat().st_size > 1000
 
     # Check shipped spheroid_3d_lightsheet.toml loads cleanly
     from cellstream.runner import load_job_config

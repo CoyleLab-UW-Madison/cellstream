@@ -50,11 +50,12 @@ save_wave_channels = false
 
 [[jobs]]
 type = "viz3d"
-modes = ["showcase", "cutaway", "smoked_glass"]
+modes = ["showcase", "cutaway", "smoked_glass", "fm_wave_cutaway", "responder_wave_cutaway"]
 z_min = 4.5
 azimuth_deg = 35.0
-elevation_deg = 24.0
+elevation_deg = 20.0
 cutaway_deg = 90.0
+wave_cmap = "coolwarm_heated"
 max_grid_size = 160
 
 [[jobs]]

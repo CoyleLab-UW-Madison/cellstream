@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 
 from matplotlib import colormaps as mpl_cmaps
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 import torch
 import torch.nn.functional as F
 
@@ -254,6 +255,85 @@ def _camera_rotation_matrix(azimuth_deg: float, elevation_deg: float) -> torch.T
     )
 
 
+def _coerce_3d_array(
+    arr: Union[np.ndarray, torch.Tensor],
+    channel_index: int = 0,
+) -> np.ndarray:
+    """Convert `(H, W)`, `(Z, H, W)`, or `(C, Z, H, W)` array to contiguous `(Z, H, W)`."""
+    np_arr = arr.detach().cpu().numpy() if isinstance(arr, torch.Tensor) else np.asarray(arr)
+    if np_arr.ndim == 2:
+        np_arr = np_arr[np.newaxis, :, :]
+    elif np_arr.ndim == 4:
+        ch = max(0, min(np_arr.shape[0] - 1, int(channel_index)))
+        np_arr = np_arr[ch]
+    elif np_arr.ndim != 3:
+        raise ValueError(f"Expected 2D/3D/4D spatial array, got shape {np_arr.shape}")
+    return np.ascontiguousarray(np_arr)
+
+
+def _raycast_rgba_volume_3d(
+    rgb_np: np.ndarray,
+    alpha_np: np.ndarray,
+    azimuth_deg: float = -24.0,
+    elevation_deg: float = 20.0,
+    extinction: float = 0.22,
+    shade_strength: float = 0.35,
+    bg_rgb: Tuple[float, float, float] = (0.04, 0.06, 0.09),
+    damp_shade: bool = False,
+    device: Optional[str] = None,
+) -> np.ndarray:
+    """GPU/CPU-accelerated Beer-Lambert front-to-back raycast of an isotropic `(D, H, W, 3)` RGB + `(D, H, W)` alpha grid."""
+    D, H, W = alpha_np.shape
+    dev_str = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(dev_str)
+
+    R = _camera_rotation_matrix(azimuth_deg=azimuth_deg, elevation_deg=elevation_deg).to(dev)
+    vol_np = np.concatenate([np.moveaxis(rgb_np, -1, 0), alpha_np[np.newaxis, ...]], axis=0)
+    vol_rgba = torch.from_numpy(np.ascontiguousarray(vol_np, dtype=np.float32)).unsqueeze(0).to(dev)
+
+    S = max(D, H, W)
+    scale_aspect = 1.10 * torch.tensor([float(S) / float(W), float(S) / float(H), float(S) / float(D)], dtype=torch.float32, device=dev)
+    M = torch.diag(scale_aspect) @ R
+    theta = torch.zeros((1, 3, 4), dtype=torch.float32, device=dev)
+    theta[0, :3, :3] = M
+
+    with torch.no_grad():
+        grid = F.affine_grid(theta, (1, 4, S, S, S), align_corners=True)
+        rot_rgba = F.grid_sample(vol_rgba, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0]
+        rgb_rot = rot_rgba[:3]
+        alpha_rot = rot_rgba[3].clamp(min=0.0)
+
+        if float(shade_strength) > 0.0 and S >= 3:
+            a_pad = F.pad(alpha_rot.unsqueeze(0).unsqueeze(0), (1, 1, 1, 1, 1, 1), mode="constant", value=0.0)[0, 0]
+            gz = 0.5 * (a_pad[2:, 1:-1, 1:-1] - a_pad[:-2, 1:-1, 1:-1])
+            gy = 0.5 * (a_pad[1:-1, 2:, 1:-1] - a_pad[1:-1, :-2, 1:-1])
+            gx = 0.5 * (a_pad[1:-1, 1:-1, 2:] - a_pad[1:-1, 1:-1, :-2])
+            gnorm = torch.sqrt((gx**2 + gy**2 + gz**2).clamp(min=1e-8))
+            nx, ny, nz = -gx / gnorm, -gy / gnorm, -gz / gnorm
+            lx, ly, lz = -0.45, -0.55, -0.70
+            l_len = math.sqrt(lx * lx + ly * ly + lz * lz)
+            ndotl = ((nx * lx + ny * ly + nz * lz) / l_len).clamp(min=0.0, max=1.0)
+            grad_mag = (gnorm * 2.5).clamp(min=0.0, max=1.0)
+            eff_shade = float(shade_strength) * (0.25 if damp_shade else 1.0) * grad_mag
+            shade = (1.0 - eff_shade) + eff_shade * (0.25 + 0.75 * ndotl)
+            rgb_shaded = rgb_rot * shade.unsqueeze(0)
+        else:
+            rgb_shaded = rgb_rot
+
+        a_step = 1.0 - torch.exp(-float(extinction) * alpha_rot)
+        ones_front = torch.ones((1, S, S), dtype=a_step.dtype, device=dev)
+        trans_body = torch.cumprod((1.0 - a_step[:-1]).clamp(min=1e-6), dim=0)
+        trans = torch.cat([ones_front, trans_body], dim=0)
+        weights = trans * a_step
+        fg_rgb = (weights.unsqueeze(0) * rgb_shaded).sum(dim=1)
+        total_alpha = weights.sum(dim=0).clamp(min=0.0, max=1.0)
+
+        bg_t = torch.tensor(bg_rgb, dtype=torch.float32, device=dev).view(3, 1, 1)
+        comp_rgb = fg_rgb + (1.0 - total_alpha.unsqueeze(0)) * bg_t
+        out = np.clip(np.moveaxis(comp_rgb.detach().cpu().numpy(), 0, -1), 0.0, 1.0).astype(np.float32)
+    return out
+
+
 def render_volumetric_raycast(
     scalar_zyx: Union[np.ndarray, torch.Tensor],
     weight_zyx: Optional[Union[np.ndarray, torch.Tensor]] = None,
@@ -275,6 +355,7 @@ def render_volumetric_raycast(
     shade_strength: float = 0.35,
     max_grid_size: int = 160,
     bg_rgb: Tuple[float, float, float] = (0.04, 0.06, 0.09),
+    device: Optional[str] = None,
 ) -> np.ndarray:
     """
     Pure-PyTorch 3D Beer-Lambert volumetric raycaster supporting:
@@ -286,15 +367,16 @@ def render_volumetric_raycast(
     if mode_l not in ("full", "cutaway", "smoked_glass"):
         raise ValueError(f"Unknown render mode '{mode}'. Expected 'full', 'cutaway', or 'smoked_glass'.")
 
+    scalar_3d = _coerce_3d_array(scalar_zyx)
     sc_iso, _ = resample_isotropic_volume(
-        scalar_zyx, voxel_um=voxel_um, max_grid_size=max_grid_size, is_mask=False
+        scalar_3d, voxel_um=voxel_um, max_grid_size=max_grid_size, is_mask=False
     )
     D, H, W = sc_iso.shape
     sc_np = sc_iso.detach().cpu().numpy()
 
     if weight_zyx is not None:
         wt_iso, _ = resample_isotropic_volume(
-            weight_zyx, voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False
+            _coerce_3d_array(weight_zyx), voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False
         )
         wt_np = wt_iso.detach().cpu().numpy()
     else:
@@ -302,7 +384,7 @@ def render_volumetric_raycast(
 
     if structural_zyx is not None:
         st_iso, _ = resample_isotropic_volume(
-            structural_zyx, voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False
+            _coerce_3d_array(structural_zyx), voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False
         )
         st_np = st_iso.detach().cpu().numpy()
         p_lo, p_hi = np.percentile(st_np, [5.0, 99.0])
@@ -313,11 +395,10 @@ def render_volumetric_raycast(
     lbl_np: Optional[np.ndarray] = None
     if domain_labels_zyx is not None:
         lbl_iso, _ = resample_isotropic_volume(
-            domain_labels_zyx, voxel_um=voxel_um, target_shape=(D, H, W), is_mask=True
+            _coerce_3d_array(domain_labels_zyx), voxel_um=voxel_um, target_shape=(D, H, W), is_mask=True
         )
         lbl_np = lbl_iso.detach().cpu().numpy()
 
-    # Optional whole-domain scalar painting for crisp single-cell glow / FM uniformity
     eff_scalar = sc_np.copy()
     quiet_domain_mask = np.zeros((D, H, W), dtype=bool)
     if lbl_np is not None:
@@ -329,7 +410,6 @@ def render_volumetric_raycast(
             quiet_domain_mask = (lbl_np > 0) & (~active_mask)
         else:
             active_mask = (lbl_np > 0) & np.isfinite(sc_np) & (wt_np >= float(weight_thresh))
-            # Smooth domain frequencies softly while preserving interior structure
             for cid in [int(x) for x in np.unique(lbl_np) if int(x) > 0]:
                 cm = active_mask & (lbl_np == cid)
                 if np.any(cm):
@@ -376,7 +456,6 @@ def render_volumetric_raycast(
         if cutaway_azimuth_deg is not None:
             wedge_az_deg = float(cutaway_azimuth_deg)
         else:
-            # Direction from specimen center toward camera (`z_c = -1`) in object coordinates
             cam_front = R @ torch.tensor([0.0, 0.0, -1.0], dtype=torch.float32)
             wedge_az_deg = math.degrees(math.atan2(float(cam_front[1].item()), float(cam_front[0].item())))
         kept = apply_cutaway_wedge_mask(
@@ -387,53 +466,485 @@ def render_volumetric_raycast(
         )
         alpha_np[~kept] = 0.0
 
-    # Assemble (1, 4, D, H, W) tensor and rotate into cubic camera volume (S, S, S)
-    vol_rgba = torch.from_numpy(
-        np.concatenate([np.moveaxis(rgb_np, -1, 0), alpha_np[np.newaxis, ...]], axis=0)
-    ).unsqueeze(0).float()
+    return _raycast_rgba_volume_3d(
+        rgb_np=rgb_np,
+        alpha_np=alpha_np,
+        azimuth_deg=azimuth_deg,
+        elevation_deg=elevation_deg,
+        extinction=extinction,
+        shade_strength=shade_strength,
+        bg_rgb=bg_rgb,
+        damp_shade=(mode_l == "smoked_glass"),
+        device=device,
+    )
 
-    S = max(D, H, W)
-    scale_aspect = 1.10 * torch.tensor([float(S) / float(W), float(S) / float(H), float(S) / float(D)], dtype=torch.float32)
-    M = torch.diag(scale_aspect) @ R
-    theta = torch.zeros((1, 3, 4), dtype=torch.float32)
-    theta[0, :3, :3] = M
 
-    grid = F.affine_grid(theta, (1, 4, S, S, S), align_corners=True)
-    rot_rgba = F.grid_sample(vol_rgba, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0]
-    rgb_rot = rot_rgba[:3]      # (3, S, S, S)
-    alpha_rot = rot_rgba[3].clamp(min=0.0)  # (S, S, S)
+def _coolwarm_heated_rgba(
+    z_val: np.ndarray,
+    st_norm: np.ndarray,
+    tmask: np.ndarray,
+    cmap_name: str = "coolwarm_heated",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map signed 3D wave Z-scores into RGB + Beer-Lambert opacity over a smoked-glass tissue shell."""
+    cl = str(cmap_name).lower()
+    u = np.clip(z_val / 2.5, -1.0, 1.0)
+    neg = np.clip(-u, 0.0, 1.0)
+    pos = np.clip(u, 0.0, 1.0)
+    base = np.array([0.20, 0.24, 0.32], dtype=np.float32)
 
-    # 3D opacity-gradient surface shading (emissive smoked-glass skips darkening inner cores)
-    if float(shade_strength) > 0.0 and S >= 3:
-        a_pad = F.pad(alpha_rot.unsqueeze(0).unsqueeze(0), (1, 1, 1, 1, 1, 1), mode="constant", value=0.0)[0, 0]
-        gz = 0.5 * (a_pad[2:, 1:-1, 1:-1] - a_pad[:-2, 1:-1, 1:-1])
-        gy = 0.5 * (a_pad[1:-1, 2:, 1:-1] - a_pad[1:-1, :-2, 1:-1])
-        gx = 0.5 * (a_pad[1:-1, 1:-1, 2:] - a_pad[1:-1, 1:-1, :-2])
-        gnorm = torch.sqrt((gx**2 + gy**2 + gz**2).clamp(min=1e-8))
-        # Outward surface normal points along decreasing opacity (-grad)
-        nx, ny, nz = -gx / gnorm, -gy / gnorm, -gz / gnorm
-        lx, ly, lz = -0.45, -0.55, -0.70
-        l_len = math.sqrt(lx * lx + ly * ly + lz * lz)
-        ndotl = ((nx * lx + ny * ly + nz * lz) / l_len).clamp(min=0.0, max=1.0)
-        grad_mag = (gnorm * 2.5).clamp(min=0.0, max=1.0)
-        eff_shade = float(shade_strength) * (0.25 if mode_l == "smoked_glass" else 1.0) * grad_mag
-        shade = (1.0 - eff_shade) + eff_shade * (0.25 + 0.75 * ndotl)
-        rgb_shaded = rgb_rot * shade.unsqueeze(0)
+    if cl == "coolwarm_heated":
+        cool_mid = np.array([0.12, 0.48, 0.92], dtype=np.float32)
+        cool_hi = np.array([0.48, 0.88, 1.00], dtype=np.float32)
+        warm_lo = np.array([0.85, 0.14, 0.10], dtype=np.float32)
+        warm_mid = np.array([1.00, 0.52, 0.06], dtype=np.float32)
+        warm_hi = np.array([1.00, 0.95, 0.62], dtype=np.float32)
+        c_rgb = np.where(
+            (neg < 0.55)[..., None],
+            base + (neg / 0.55)[..., None] * (cool_mid - base),
+            cool_mid + ((neg - 0.55) / 0.45)[..., None] * (cool_hi - cool_mid),
+        )
+        w_rgb = np.where(
+            (pos < 0.45)[..., None],
+            base + (pos / 0.45)[..., None] * (warm_lo - base),
+            np.where(
+                (pos < 0.80)[..., None],
+                warm_lo + ((pos - 0.45) / 0.35)[..., None] * (warm_mid - warm_lo),
+                warm_mid + ((pos - 0.80) / 0.20)[..., None] * (warm_hi - warm_mid),
+            ),
+        )
+        rgb = np.where((u >= 0.0)[..., None], w_rgb, c_rgb)
+        alpha = 0.11 * st_norm + 0.52 * (neg**1.35) + 0.98 * (pos**1.15)
+    elif cl in ("afmhot", "inferno"):
+        pos_u = np.clip((z_val + 0.20) / 2.70, 0.0, 1.0)
+        hot_rgb = _sample_colormap_rgb(pos_u, cl)
+        blend = np.clip(pos_u / 0.25, 0.0, 1.0)
+        rgb = base * (1.0 - blend[..., None]) + hot_rgb * blend[..., None]
+        alpha = 0.11 * st_norm + 0.95 * (np.clip(z_val / 2.4, 0.0, 1.0) ** 1.15)
+    elif cl == "coolwarm":
+        cm_rgb = _sample_colormap_rgb(0.5 * (u + 1.0), "coolwarm")
+        blend = np.clip(np.abs(u) / 0.22, 0.0, 1.0)
+        rgb = base * (1.0 - blend[..., None]) + cm_rgb * blend[..., None]
+        alpha = 0.11 * st_norm + 0.82 * (np.abs(u) ** 1.25)
     else:
-        rgb_shaded = rgb_rot
+        rgb = _sample_colormap_rgb(0.5 * (u + 1.0), cl)
+        alpha = 0.12 * st_norm + 0.85 * (np.abs(u) ** 1.2)
 
-    # Beer-Lambert front-to-back compositing along camera depth (dim=1 -> dim=0 after squeeze)
-    a_step = 1.0 - torch.exp(-float(extinction) * alpha_rot)
-    ones_front = torch.ones((1, S, S), dtype=a_step.dtype, device=a_step.device)
-    trans_body = torch.cumprod((1.0 - a_step[:-1]).clamp(min=1e-6), dim=0)
-    trans = torch.cat([ones_front, trans_body], dim=0)  # (S, S, S)
-    weights = trans * a_step  # (S, S, S)
-    fg_rgb = (weights.unsqueeze(0) * rgb_shaded).sum(dim=1)  # (3, S, S)
-    total_alpha = weights.sum(dim=0).clamp(min=0.0, max=1.0)
+    alpha = np.where(tmask, alpha, 0.0).astype(np.float32)
+    return np.clip(rgb, 0.0, 1.0).astype(np.float32), alpha
 
-    bg_t = torch.tensor(bg_rgb, dtype=torch.float32).view(3, 1, 1)
-    comp_rgb = fg_rgb + (1.0 - total_alpha.unsqueeze(0)) * bg_t
-    return np.clip(np.moveaxis(comp_rgb.detach().cpu().numpy(), 0, -1), 0.0, 1.0).astype(np.float32)
+
+def _extract_wave_frames_for_3d(
+    vol_tzyx: np.ndarray,
+    mode_l: str,
+    t0: int,
+    t1: int,
+    frame_stride: int,
+    subframe_interp: int,
+    dt_s: float,
+    min_freq_mhz: float,
+    max_freq_mhz: float,
+    tmask_raw: np.ndarray,
+    device: str,
+) -> list[np.ndarray]:
+    """Extract normalized 3D wave Z-score frames `(Z, H, W)` memory-safely along Z-slabs."""
+    T, Z, H, W = vol_tzyx.shape
+    raw_idx = list(range(t0, t1, max(1, int(frame_stride))))
+    if not raw_idx:
+        raw_idx = [max(0, min(T - 1, t0))]
+
+    if mode_l == "fm_wave_cutaway":
+        pad_margin = 28
+        w0 = max(0, raw_idx[0] - pad_margin)
+        w1 = min(T, raw_idx[-1] + pad_margin + 1)
+        T_win = w1 - w0
+        dev = torch.device(device)
+        pad_t = min(max(0, T_win - 1), max(4, T_win // 4)) if T_win > 1 else 0
+        T_pad = T_win + 2 * pad_t
+        freqs_mhz = torch.fft.fftfreq(T_pad, d=float(dt_s), device=dev) * 1000.0
+        f_lo = 0.88 * float(min_freq_mhz)
+        f_hi = 1.12 * float(max_freq_mhz)
+        band_pos = (freqs_mhz >= f_lo) & (freqs_mhz <= f_hi)
+        if not bool(band_pos.any()):
+            f_mid = 0.5 * (f_lo + f_hi)
+            pos_m = freqs_mhz > 0
+            if bool(pos_m.any()):
+                nearest = int(torch.argmin(torch.where(pos_m, (freqs_mhz - f_mid).abs(), torch.tensor(1e9, device=dev))).item())
+                band_pos[nearest] = True
+        mask_an = torch.where(band_pos, torch.tensor(2.0, device=dev), torch.tensor(0.0, device=dev))
+
+        rel_idx = [r - w0 for r in raw_idx]
+        n_sel = len(rel_idx)
+        u_sel = np.empty((n_sel, Z, H, W), dtype=np.complex64)
+        rms_raw = np.empty((Z, H, W), dtype=np.float32)
+
+        with torch.no_grad():
+            z_slab = 8
+            for z0 in range(0, Z, z_slab):
+                z1 = min(Z, z0 + z_slab)
+                slab_t = torch.from_numpy(np.ascontiguousarray(vol_tzyx[w0:w1, z0:z1], dtype=np.float32)).to(dev)
+                slab_t = slab_t - slab_t.mean(dim=0, keepdim=True)
+                flat = slab_t.permute(1, 2, 3, 0).reshape(-1, T_win)
+                if pad_t > 0:
+                    flat_p = F.pad(flat.unsqueeze(1), (pad_t, pad_t), mode="reflect").squeeze(1)
+                else:
+                    flat_p = flat
+                spec = torch.fft.fft(flat_p, dim=-1)
+                u_p = torch.fft.ifft(spec * mask_an.unsqueeze(0), dim=-1)[:, pad_t : pad_t + T_win]
+                u_slab = u_p.T.reshape(T_win, z1 - z0, H, W)
+                rms_slab = torch.sqrt((u_slab.real**2).mean(dim=0).clamp(min=1e-12))
+                u_sel[:, z0:z1] = u_slab[rel_idx].cpu().numpy()
+                rms_raw[z0:z1] = rms_slab.cpu().numpy()
+
+        rms_fg = rms_raw[tmask_raw] if np.any(tmask_raw) else rms_raw.ravel()
+        rms_floor = max(1e-3, float(np.percentile(rms_fg, 30.0)))
+        denom = np.maximum(rms_raw, rms_floor)
+
+        do_polar = int(subframe_interp) > 1 and int(frame_stride) == 1 and n_sel >= 2
+        if not do_polar:
+            return [(u_sel[k].real / denom).astype(np.float32) for k in range(n_sel)]
+
+        frames_out: list[np.ndarray] = []
+        sub = int(subframe_interp)
+        for k in range(n_sel - 1):
+            u0 = u_sel[k]
+            u1 = u_sel[k + 1]
+            amp0 = np.abs(u0)
+            amp1 = np.abs(u1)
+            phi0 = np.angle(u0)
+            cross = u1 * np.conj(u0)
+            dphi = np.arctan2(cross.imag, cross.real)
+            for s in range(sub):
+                a = float(s) / float(sub)
+                amp_i = (1.0 - a) * amp0 + a * amp1
+                real_i = amp_i * np.cos(phi0 + a * dphi)
+                frames_out.append((real_i / denom).astype(np.float32))
+        frames_out.append((u_sel[-1].real / denom).astype(np.float32))
+        return frames_out
+
+    # responder_wave_cutaway: smooth detrended fluorescence dynamics preserving 2-15 min ERK waves
+    pad_margin = 48
+    w0 = max(0, raw_idx[0] - pad_margin)
+    w1 = min(T, raw_idx[-1] + pad_margin + 1)
+    win = np.ascontiguousarray(vol_tzyx[w0:w1], dtype=np.float32)
+    T_win = win.shape[0]
+    fast_k = min(3, T_win) if int(frame_stride) >= 2 else 1
+    win_fast = uniform_filter1d(win, size=fast_k, axis=0, mode="nearest") if fast_k > 1 else win
+    base_win = max(15, int(round(600.0 / max(float(dt_s), 0.5))))
+    if T_win > base_win + 4:
+        win_base = uniform_filter1d(win, size=base_win, axis=0, mode="nearest")
+    else:
+        win_base = win.mean(axis=0, keepdims=True)
+    diff = win_fast - win_base
+    med = np.median(diff, axis=0, keepdims=True)
+    mad = np.median(np.abs(diff - med), axis=0) * 1.4826
+    mad_fg = mad[tmask_raw] if np.any(tmask_raw) else mad.ravel()
+    mad_floor = max(1e-3, float(np.percentile(mad_fg, 35.0)))
+    z_win = diff / np.maximum(mad, mad_floor)[np.newaxis, ...]
+
+    rel_idx = [r - w0 for r in raw_idx]
+    z_sel = z_win[rel_idx]
+    sub = int(subframe_interp)
+    if sub <= 1 or len(z_sel) < 2:
+        return [z_sel[k].astype(np.float32) for k in range(len(z_sel))]
+
+    frames_out = []
+    for k in range(len(z_sel) - 1):
+        z0_arr, z1_arr = z_sel[k], z_sel[k + 1]
+        for s in range(sub):
+            a = float(s) / float(sub)
+            frames_out.append(((1.0 - a) * z0_arr + a * z1_arr).astype(np.float32))
+    frames_out.append(z_sel[-1].astype(np.float32))
+    return frames_out
+
+
+def _auto_select_wave_start(
+    vol_tzyx: np.ndarray,
+    span_raw: int,
+    tmask_raw: np.ndarray,
+    mode_l: str,
+) -> int:
+    """Pick the starting frame index with the highest spatial wave variance inside foreground tissue."""
+    T = vol_tzyx.shape[0]
+    if T <= span_raw + 1:
+        return 0
+    step_s = max(1, min(vol_tzyx.shape[2], vol_tzyx.shape[3]) // 32)
+    z_step = max(1, vol_tzyx.shape[1] // 12)
+    mask_s = tmask_raw[::z_step, ::step_s, ::step_s]
+    sub_v = vol_tzyx[:, ::z_step, ::step_s, ::step_s].astype(np.float32)
+    if not np.any(mask_s):
+        mask_s = np.ones(sub_v.shape[1:], dtype=bool)
+    vals = sub_v[:, mask_s]
+
+    if mode_l == "fm_wave_cutaway":
+        energy_t = np.mean((np.diff(vals, axis=0, prepend=vals[:1])) ** 2, axis=1)
+    else:
+        win_base = min(max(11, T // 6), 65)
+        det = vals - uniform_filter1d(vals, size=win_base, axis=0, mode="nearest")
+        energy_t = np.mean(det**2, axis=1)
+
+    csum = np.concatenate([[0.0], np.cumsum(energy_t, dtype=np.float64)])
+    max_start = max(0, T - span_raw)
+    win_sums = csum[span_raw : span_raw + max_start + 1] - csum[: max_start + 1]
+    return int(np.argmax(win_sums)) if len(win_sums) > 0 else 0
+
+
+def render_volumetric_wave_movie(
+    vol: Union[np.ndarray, torch.Tensor],
+    freq_zyx: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    z_score_zyx: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    structural_zyx: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    domain_labels_zyx: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    mode: str = "fm_wave_cutaway",
+    wave_channel: int = 1,
+    dt_s: float = 8.98,
+    min_freq_mhz: float = 33.0,
+    max_freq_mhz: float = 46.5,
+    voxel_um: Tuple[float, float, float] = (2.5, 0.8, 0.8),
+    start_frame: int = -1,
+    num_frames: int = 24,
+    frame_stride: int = 1,
+    subframe_interp: int = 2,
+    wave_cmap: str = "coolwarm_heated",
+    azimuth_deg: float = 35.0,
+    elevation_deg: float = 20.0,
+    rock_angle_deg: float = 20.0,
+    cutaway_deg: float = 90.0,
+    cutaway_azimuth_deg: Optional[float] = 35.0,
+    z_cut_frac: float = 0.25,
+    vmin_freq: Optional[float] = None,
+    vmax_freq: Optional[float] = None,
+    z_min: float = 4.5,
+    max_grid_size: int = 144,
+    bg_rgb: Tuple[float, float, float] = (0.04, 0.06, 0.09),
+    device: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> np.ndarray:
+    """
+    Render an interactive 3D cutaway wave-playback movie `(N_frames, S, S, 3)` `uint8`:
+    - `mode="fm_wave_cutaway"`: 90° cutaway 3D FM-barcoded spheroid (`turbo`) overlaid with a
+      translucent luminous pearl-cyan wave veil of live carrier oscillations (`wave_channel`).
+    - `mode="responder_wave_cutaway"`: Translucent smoked-glass 90° cutaway shell with live
+      3D responder waves (`wave_channel`) glowing inside in `wave_cmap` (`coolwarm_heated`, `coolwarm`, `afmhot`, `inferno`).
+    """
+    mode_l = str(mode).lower()
+    if mode_l not in ("fm_wave_cutaway", "responder_wave_cutaway"):
+        raise ValueError(f"Unknown 3D wave movie mode '{mode}'. Expected 'fm_wave_cutaway' or 'responder_wave_cutaway'.")
+
+    arr = vol.detach().cpu().numpy() if isinstance(vol, torch.Tensor) else np.asarray(vol)
+    if arr.ndim == 5:
+        ch = max(0, min(arr.shape[2] - 1, int(wave_channel)))
+        vol_tzyx = arr[:, :, ch]
+    elif arr.ndim == 4:
+        vol_tzyx = arr
+    else:
+        raise ValueError(f"Expected 5D (T, Z, C, Y, X) or 4D (T, Z, Y, X) timeseries, got {arr.shape}")
+
+    T, Z, H_raw, W_raw = vol_tzyx.shape
+    eff_device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+
+    if structural_zyx is not None:
+        struct_raw = _coerce_3d_array(structural_zyx).astype(np.float32, copy=False)
+    else:
+        step_t = max(1, T // 16)
+        struct_raw = vol_tzyx[::step_t].mean(axis=0).astype(np.float32)
+    p_lo_r, p_hi_r = np.percentile(struct_raw, [5.0, 99.0])
+    st_raw_norm = np.clip((struct_raw - p_lo_r) / max(float(p_hi_r - p_lo_r), 1e-6), 0.0, 1.0)
+    tmask_raw = st_raw_norm > 0.14
+    if not np.any(tmask_raw):
+        tmask_raw = np.ones((Z, H_raw, W_raw), dtype=bool)
+
+    span_raw = max(2, (int(num_frames) - 1) * max(1, int(frame_stride)) + 1)
+    if int(start_frame) < 0:
+        t0 = _auto_select_wave_start(vol_tzyx, span_raw=min(span_raw, T), tmask_raw=tmask_raw, mode_l=mode_l)
+    else:
+        t0 = max(0, min(max(0, T - 2), int(start_frame)))
+    t1 = min(T, t0 + span_raw)
+
+    wave_frames_raw = _extract_wave_frames_for_3d(
+        vol_tzyx=vol_tzyx,
+        mode_l=mode_l,
+        t0=t0,
+        t1=t1,
+        frame_stride=max(1, int(frame_stride)),
+        subframe_interp=max(1, int(subframe_interp)),
+        dt_s=float(dt_s),
+        min_freq_mhz=float(min_freq_mhz),
+        max_freq_mhz=float(max_freq_mhz),
+        tmask_raw=tmask_raw,
+        device=eff_device,
+    )
+
+    st_iso, _ = resample_isotropic_volume(struct_raw, voxel_um=voxel_um, max_grid_size=max_grid_size, is_mask=False)
+    D, H, W = st_iso.shape
+    st_np = st_iso.detach().cpu().numpy()
+    p_lo, p_hi = np.percentile(st_np, [5.0, 99.0])
+    st_norm = np.clip((st_np - p_lo) / max(float(p_hi - p_lo), 1e-6), 0.0, 1.0).astype(np.float32)
+    tmask_iso = st_norm > 0.14
+    if not np.any(tmask_iso):
+        tmask_iso = np.ones((D, H, W), dtype=bool)
+
+    cut_az = float(cutaway_azimuth_deg) if cutaway_azimuth_deg is not None else float(azimuth_deg)
+    kept_mask = apply_cutaway_wedge_mask(
+        tmask_iso,
+        azimuth_deg=cut_az,
+        wedge_deg=float(cutaway_deg),
+        z_cut_frac=float(z_cut_frac),
+    )
+
+    base_rgb_fm: Optional[np.ndarray] = None
+    base_alpha_fm: Optional[np.ndarray] = None
+    if mode_l == "fm_wave_cutaway":
+        sc_raw = _coerce_3d_array(freq_zyx if freq_zyx is not None else struct_raw)
+        sc_iso, _ = resample_isotropic_volume(sc_raw, voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False)
+        sc_np = sc_iso.detach().cpu().numpy()
+        if z_score_zyx is not None:
+            wt_iso, _ = resample_isotropic_volume(
+                _coerce_3d_array(z_score_zyx), voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False
+            )
+            wt_np = wt_iso.detach().cpu().numpy()
+        else:
+            wt_np = np.where(tmask_iso, float(z_min) + 1.0, 0.0).astype(np.float32)
+
+        lbl_np = None
+        if domain_labels_zyx is not None:
+            lbl_iso, _ = resample_isotropic_volume(
+                _coerce_3d_array(domain_labels_zyx), voxel_um=voxel_um, target_shape=(D, H, W), is_mask=True
+            )
+            lbl_np = lbl_iso.detach().cpu().numpy()
+
+        eff_sc = sc_np.copy()
+        if lbl_np is not None:
+            active_fm = (lbl_np > 0) & np.isfinite(sc_np) & (wt_np >= float(z_min))
+            for cid in [int(x) for x in np.unique(lbl_np) if int(x) > 0]:
+                cm = active_fm & (lbl_np == cid)
+                if np.any(cm):
+                    eff_sc[cm] = float(np.median(sc_np[cm]))
+            quiet_fm = (lbl_np > 0) & (~active_fm)
+        else:
+            active_fm = np.isfinite(sc_np) & np.isfinite(wt_np) & (wt_np >= float(z_min))
+            quiet_fm = np.zeros((D, H, W), dtype=bool)
+
+        if np.any(active_fm):
+            v0 = float(vmin_freq) if vmin_freq is not None else float(np.nanpercentile(eff_sc[active_fm], 5.0))
+            v1 = float(vmax_freq) if vmax_freq is not None else float(np.nanpercentile(eff_sc[active_fm], 95.0))
+        else:
+            v0, v1 = float(min_freq_mhz), float(max_freq_mhz)
+        if v1 <= v0:
+            v1 = v0 + 1.0
+        f_norm = np.clip((eff_sc - v0) / (v1 - v0), 0.0, 1.0)
+        rgb_fm = _sample_colormap_rgb(f_norm, "turbo")
+
+        base_rgb_fm = np.zeros((D, H, W, 3), dtype=np.float32)
+        base_alpha_fm = np.zeros((D, H, W), dtype=np.float32)
+        shell = tmask_iso & (~active_fm) & (~quiet_fm)
+        base_rgb_fm[shell] = np.array([0.24, 0.28, 0.35], dtype=np.float32)
+        base_alpha_fm[shell] = 0.18 * st_norm[shell]
+        if np.any(quiet_fm):
+            base_rgb_fm[quiet_fm] = np.array([0.30, 0.34, 0.42], dtype=np.float32)
+            base_alpha_fm[quiet_fm] = 0.55
+        base_rgb_fm[active_fm] = 0.80 * rgb_fm[active_fm]
+        base_alpha_fm[active_fm] = 0.90
+
+    pearl = np.array([0.92, 0.98, 1.00], dtype=np.float32)[np.newaxis, :]
+    n_out = len(wave_frames_raw)
+    out_frames: list[np.ndarray] = []
+
+    for k, w_raw in enumerate(wave_frames_raw):
+        wz_iso, _ = resample_isotropic_volume(w_raw, voxel_um=voxel_um, target_shape=(D, H, W), is_mask=False)
+        wz = wz_iso.detach().cpu().numpy()
+        az_k = float(azimuth_deg) + float(rock_angle_deg) * math.sin(2.0 * math.pi * float(k) / float(max(1, n_out)))
+
+        if mode_l == "fm_wave_cutaway":
+            assert base_rgb_fm is not None and base_alpha_fm is not None
+            rgb = base_rgb_fm.copy()
+            alpha = base_alpha_fm.copy()
+            w_crest = np.clip((wz - 0.15) / 1.75, 0.0, 1.0) ** 1.15
+            veil_mask = tmask_iso & (w_crest > 0.04)
+            if np.any(veil_mask):
+                wc = w_crest[veil_mask][:, np.newaxis]
+                rgb[veil_mask] = np.clip(rgb[veil_mask] * (1.0 - 0.58 * wc) + pearl * (0.78 * wc), 0.0, 1.0)
+                alpha[veil_mask] = np.maximum(
+                    alpha[veil_mask],
+                    (0.20 + 0.85 * w_crest[veil_mask]) * np.clip(st_norm[veil_mask] * 1.6, 0.35, 1.0),
+                )
+            alpha[~kept_mask] = 0.0
+            rgb_f = _raycast_rgba_volume_3d(
+                rgb_np=rgb,
+                alpha_np=alpha,
+                azimuth_deg=az_k,
+                elevation_deg=elevation_deg,
+                extinction=0.25,
+                shade_strength=0.34,
+                bg_rgb=bg_rgb,
+                damp_shade=False,
+                device=eff_device,
+            )
+        else:
+            rgb, alpha = _coolwarm_heated_rgba(wz, st_norm=st_norm, tmask=tmask_iso, cmap_name=wave_cmap)
+            alpha[~kept_mask] = 0.0
+            rgb_f = _raycast_rgba_volume_3d(
+                rgb_np=rgb,
+                alpha_np=alpha,
+                azimuth_deg=az_k,
+                elevation_deg=elevation_deg,
+                extinction=0.24,
+                shade_strength=0.26,
+                bg_rgb=bg_rgb,
+                damp_shade=True,
+                device=eff_device,
+            )
+
+        out_frames.append((np.clip(rgb_f, 0.0, 1.0) * 255.0).astype(np.uint8))
+        if progress_cb is not None:
+            progress_cb(k + 1, n_out)
+
+    return np.stack(out_frames, axis=0)
+
+
+def save_volumetric_wave_montage(
+    output_path: Union[str, Path],
+    fm_wave_movie: Optional[np.ndarray] = None,
+    responder_wave_movie: Optional[np.ndarray] = None,
+    title: str = "cellstream 3D Cutaway Wave Playback",
+    fm_label: str = "FM Barcode Cutaway + Translucent Carrier Wave Overlay",
+    responder_label: str = "Cutaway Sphere + Cool-Warm Heated Responder Wave",
+) -> Path:
+    """Save a 1- or 2-row × 4-column keyframe strip PNG summarizing 3D cutaway wave movies."""
+    rows = []
+    if fm_wave_movie is not None and len(fm_wave_movie) > 0:
+        rows.append((fm_wave_movie, fm_label))
+    if responder_wave_movie is not None and len(responder_wave_movie) > 0:
+        rows.append((responder_wave_movie, responder_label))
+    if not rows:
+        raise ValueError("Provide at least one non-empty wave movie array.")
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    n_rows = len(rows)
+    n_cols = 4
+    fig = Figure(figsize=(13.6, 3.8 * n_rows + 0.6), dpi=150, facecolor="#0b0f17")
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(n_rows, n_cols)
+    if n_rows == 1:
+        axes = axes[np.newaxis, :]
+
+    for r_i, (mov, label) in enumerate(rows):
+        picks = np.linspace(0, len(mov) - 1, num=n_cols).round().astype(int)
+        for c_i, f_idx in enumerate(picks):
+            ax = axes[r_i, c_i]
+            ax.imshow(mov[f_idx], origin="upper")
+            sub = label if c_i == 0 else f"Frame {int(f_idx) + 1}/{len(mov)}"
+            ax.set_title(sub, color="#eef2f7", fontsize=9.5, fontweight="bold", loc="left" if c_i == 0 else "center", pad=5)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.set_facecolor("#0b0f17")
+            for sp in ax.spines.values():
+                sp.set_edgecolor("#222b3a")
+
+    fig.suptitle(title, color="#ffffff", fontsize=12, fontweight="bold", y=0.98)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    fig.savefig(str(out_p), facecolor="#0b0f17", dpi=150)
+    return out_p
 
 
 def save_volumetric_showcase_card(
