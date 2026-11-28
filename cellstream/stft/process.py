@@ -20,7 +20,7 @@ import torch
 import pandas as pd
 import numpy as np
 
-from ..io import load_image, load_masks
+from ..io import load_image, load_masks, save_dataframe_safely
 from ..utils import downsample, normalize_dims
 from .utils import generate_stft_image_cellstreams, extract_stft_cellstreams
 
@@ -215,13 +215,10 @@ def process_stft_image_cellstreams(
     # --- Save DataFrame ---
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path)
-        elif ext in [".csv", ".txt"]:
-            df.to_csv(dataframe_output_path, index=False)
-        else:
+        target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+        if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
-            df.to_csv(f"{dataframe_output_path}.csv", index=False)
+        save_dataframe_safely(df, target_path)
             
     if crop_zarrs:
         return (df, crop_root)
@@ -325,10 +322,6 @@ def process_folder_stft_cellstreams(images_directory, masks_directory, dataframe
     df = pd.concat(data, ignore_index=True)
     if dataframe_output_path is not None:
         os.makedirs(os.path.dirname(os.path.abspath(dataframe_output_path)), exist_ok=True)
-        ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path, index=False)
-        else:
-            df.to_csv(dataframe_output_path, index=False)
+        save_dataframe_safely(df, dataframe_output_path)
 
     return df

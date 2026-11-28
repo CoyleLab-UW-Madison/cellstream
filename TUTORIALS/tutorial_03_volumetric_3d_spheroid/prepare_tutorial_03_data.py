@@ -45,7 +45,9 @@ def _resolve_archive_paths(archive_dir: Optional[Path] = None) -> Optional[tuple
     env_dir = os.environ.get("CELLSTREAM_SPIM_ARCHIVE", "").strip()
     if env_dir:
         candidates.append(Path(env_dir))
-    candidates.extend(sorted(Path("/mnt/researchdrive/General").glob("*/analysis_2026_11_20_july_cohorts")))
+    rd_general = Path("/mnt/researchdrive/General")
+    if rd_general.is_dir():
+        candidates.extend(sorted(rd_general.glob("*/analysis_2026_11_20_july_cohorts")))
     for base in candidates:
         zarr_p = base / "registered_pooled_zarrs" / "d10_s2_starved_EGF_reg3d_pool4_uint16.zarr"
         sh_p = base / "data" / "d10_s2_starved_EGF" / "d10_s2_starved_EGF_reg3d_shifts.csv"

@@ -72,8 +72,9 @@ class TestFFTCropIntegration:
         # Zarr store should exist
         assert os.path.exists(out_path)
 
-        # Should have cell_1 and cell_2 groups
-        cell_keys = list(crop_root.group_keys())
+        # Should have cells/cell_1 and cells/cell_2 groups (v0.2 workspace contract)
+        assert "cells" in list(crop_root.group_keys())
+        cell_keys = list(crop_root["cells"].group_keys())
         assert "cell_1" in cell_keys
         assert "cell_2" in cell_keys
 
@@ -91,7 +92,7 @@ class TestFFTCropIntegration:
         )
         _, crop_root = result[0], result[-1]
 
-        cell_group = crop_root["cell_1"]
+        cell_group = crop_root["cells"]["cell_1"]
         attr_keys = list(cell_group.attrs)
         extracted_keys = [k for k in attr_keys if k.startswith("extracted_")]
         assert len(extracted_keys) > 0, "Expected extracted_ attributes on cell_1"
@@ -176,7 +177,8 @@ class TestCWTCropIntegration:
         df, crop_root = result
         assert os.path.exists(out_path)
 
-        cell_keys = list(crop_root.group_keys())
+        assert "cells" in list(crop_root.group_keys())
+        cell_keys = list(crop_root["cells"].group_keys())
         assert "cell_1" in cell_keys
         assert "cell_2" in cell_keys
 
@@ -198,7 +200,7 @@ class TestCWTCropIntegration:
         )
         _, crop_root = result
 
-        cell_group = crop_root["cell_1"]
+        cell_group = crop_root["cells"]["cell_1"]
         attr_keys = list(cell_group.attrs)
         extracted_keys = [k for k in attr_keys if k.startswith("extracted_")]
         assert len(extracted_keys) > 0, "Expected extracted_ attributes on cell_1"

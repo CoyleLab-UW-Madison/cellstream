@@ -515,5 +515,5 @@ max_grid_size = 64
     # Check shipped spheroid_3d_lightsheet.toml loads cleanly
     from cellstream.runner import load_job_config
 
-    ex_cfg = load_job_config("/home/smcoyle/CODEBASE/cellstream/examples/workflows/spheroid_3d_lightsheet.toml")
+    ex_cfg = load_job_config(Path(__file__).resolve().parents[1] / "examples" / "workflows" / "spheroid_3d_lightsheet.toml")
     assert ex_cfg["jobs"][-1]["type"] == "volumetric_3d"

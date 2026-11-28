@@ -25,7 +25,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import load_image, load_masks, create_zarr_array
+from ..io import load_image, load_masks, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from .utils import generate_cwt_image_cellstreams, extract_cwt_cellstreams
 
@@ -296,13 +296,10 @@ def process_cwt_image_cellstreams(
     # --- Save DataFrame ---
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path)
-        elif ext in [".csv", ".txt"]:
-            df.to_csv(dataframe_output_path, index=False)
-        else:
+        target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+        if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
-            df.to_csv(f"{dataframe_output_path}.csv", index=False)
+        save_dataframe_safely(df, target_path)
 
     # --- Return ---
     if crop_zarrs:
@@ -424,13 +421,10 @@ def process_folder_cwt_cellstreams(images_directory, masks_directory, dataframe_
         
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path)
-        elif ext in [".csv", ".txt"]:
-            df.to_csv(dataframe_output_path, index=False)
-        else:
+        target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+        if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
-            df.to_csv(f"{dataframe_output_path}.csv", index=False)
+        save_dataframe_safely(df, target_path)
             
     return df
 
@@ -849,8 +843,8 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         if all_df_rows:
             df = pd.DataFrame(all_df_rows)
             out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
-            df.to_parquet(out_pq)
-            logger.info(f"Saved aggregated dataframe to {out_pq}")
+            saved_p = save_dataframe_safely(df, out_pq)
+            logger.info(f"Saved aggregated dataframe to {saved_p}")
     else:
         all_df_rows = []
         image_name = os.path.basename(zarr_path).replace("_crops.zarr", "")
@@ -867,7 +861,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         if all_df_rows:
             df = pd.DataFrame(all_df_rows)
             out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
-            df.to_parquet(out_pq)
-            logger.info(f"Saved aggregated dataframe to {out_pq}")
+            saved_p = save_dataframe_safely(df, out_pq)
+            logger.info(f"Saved aggregated dataframe to {saved_p}")
             
     return True

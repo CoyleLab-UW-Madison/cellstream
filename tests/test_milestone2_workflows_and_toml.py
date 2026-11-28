@@ -396,7 +396,7 @@ type = "navigator"
     assert init_toml.exists()
 
     # Verify shipped example TOMLs parse and pass dry-run validation
-    examples_dir = Path("/home/smcoyle/CODEBASE/cellstream/examples/workflows")
+    examples_dir = Path(__file__).resolve().parents[1] / "examples" / "workflows"
     for ex_toml in sorted(examples_dir.glob("*.toml")):
         from cellstream.runner import load_job_config
         cfg = load_job_config(ex_toml)

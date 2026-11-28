@@ -2,7 +2,7 @@
 cellstream.workflows.wave_navigator
 
 Turnkey streaming wave navigator & coupled compartment dynamics workflow
-(`tommy_nls_analysis` / `dennis_yeast_nuc_osc` / 5D Z-stack spectral 3D archetype):
+(mammalian NLS wave / yeast nuclear oscillation / 5D Z-stack spectral 3D archetypes):
 - Single-pass ring-buffered streaming via MovieStream.iter_temporal_windows
 - Nuclear vs. cytoplasmic compartment separation (area-split or annulus)
 - Otsu-cleaned frequency traces, coupled limit-cycle isochrons & 5-state FM Markov model

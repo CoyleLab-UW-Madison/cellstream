@@ -125,10 +125,18 @@ class TestResolveJobParams:
         with pytest.raises(ValueError, match="operates on Zarr stores"):
             resolve_job_params(job, defaults, previous_output=None)
 
-    def test_stft_zarr_mode_raises(self):
+    def test_stft_zarr_mode_resolves(self):
         defaults = {"input": "crops.zarr"}
         job = {"type": "stft"}
-        with pytest.raises(ValueError, match="STFT does not yet support Zarr store processing"):
+        jtype, mode, params = resolve_job_params(job, defaults, previous_output=None)
+        assert jtype == "stft"
+        assert mode == "zarr"
+        assert params["input"] == "crops.zarr"
+
+    def test_pixels_zarr_mode_raises(self):
+        defaults = {"input": "crops.zarr"}
+        job = {"type": "pixels"}
+        with pytest.raises(ValueError, match="Job type 'pixels' does not support 'zarr' mode"):
             resolve_job_params(job, defaults, previous_output=None)
 
 

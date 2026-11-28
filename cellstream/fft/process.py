@@ -48,7 +48,7 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-from ..io import load_image, load_masks, _sanitize_metadata, create_zarr_array
+from ..io import load_image, load_masks, _sanitize_metadata, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from ..analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
 from .utils import generate_fft_features, query_fft_features
@@ -298,13 +298,10 @@ def process_image_cellstreams(
     # --- Save DataFrame ---
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path)
-        elif ext in [".csv", ".txt"]:
-            df.to_csv(dataframe_output_path, index=False)
-        else:
+        target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+        if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
-            df.to_csv(f"{dataframe_output_path}.csv", index=False)
+        save_dataframe_safely(df, target_path)
 
     # --- Return ---
     out = [df]
@@ -442,13 +439,10 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
 
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
-        if ext == ".parquet":
-            df.to_parquet(dataframe_output_path)
-        elif ext in [".csv", ".txt"]:
-            df.to_csv(dataframe_output_path, index=False)
-        else:
+        target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+        if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
-            df.to_csv(f"{dataframe_output_path}.csv", index=False)
+        save_dataframe_safely(df, target_path)
             
     return df
 
@@ -908,15 +902,9 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
     if all_dfs:
         df = pd.DataFrame(all_dfs)
         df_path = zarr_path.replace('.zarr', '_fft_features.parquet')
-        try:
-            df.to_parquet(df_path)
-            if progress:
-                progress.console.print(f"[green]Saved summary to {df_path}[/green]")
-        except ImportError:
-            df_path = zarr_path.replace('.zarr', '_fft_features.csv')
-            df.to_csv(df_path, index=False)
-            if progress:
-                progress.console.print(f"[yellow]Saved summary to {df_path} (install pyarrow for parquet)[/yellow]")
+        saved_p = save_dataframe_safely(df, df_path)
+        if progress:
+            progress.console.print(f"[green]Saved summary to {saved_p}[/green]")
 
     if RICH_AVAILABLE:
         table = Table(title="FFT Processing Summary", show_header=True, header_style="bold magenta")

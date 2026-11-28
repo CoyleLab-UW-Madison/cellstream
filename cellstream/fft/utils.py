@@ -333,13 +333,22 @@ def query_fft_features(
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
 
-    if peak_method not in fft_features_to_process:
-        if "normalized_amplitude" in fft_features_to_process:
-            peak_method = "normalized_amplitude"
-            logger.warning(f"{peak_method} not in features; defaulting to normalized amplitude...")
-        elif "z_score" in fft_features_to_process:
-            peak_method = "z_score"
-            logger.warning(f"{peak_method} not in features; defaulting to z-score amplitude...")
+    if peak_method not in fft_features_to_process or peak_method not in fft_features:
+        requested = peak_method
+        fallback = next(
+            (k for k in ("normalized_amplitude", "z_score", "full_amplitude") if k in fft_features_to_process and k in fft_features),
+            None,
+        )
+        if fallback is None:
+            fallback = next(
+                (k for k in ("normalized_amplitude", "z_score", "full_amplitude") if k in fft_features),
+                None,
+            )
+        if fallback is None:
+            logger.warning(f"{requested} not in features and no amplitude map available to locate frequency peak.")
+            return {}
+        peak_method = fallback
+        logger.warning(f"{requested} not in features; defaulting to {peak_method}...")
 
     num_channels = fft_features[peak_method].shape[1]
     maxes, argmaxes = torch.max(fft_features[peak_method][cutoff_frequency_bin:], dim=0)

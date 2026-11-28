@@ -43,7 +43,7 @@ python -m cellstream.cli run pipeline.toml --dry-run
 python -m cellstream.cli run pipeline.toml
 ```
 
-Available presets: `glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d` (aliases: `spheroid_3d`, `lightsheet_3d`). See [composable_hybrid_pipeline.toml](file:///home/smcoyle/CODEBASE/cellstream/examples/workflows/composable_hybrid_pipeline.toml) for a multi-brick example mixing built-in stages with custom Python hooks.
+Available presets: `glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d` (aliases: `spheroid_3d`, `lightsheet_3d`). See [composable_hybrid_pipeline.toml](examples/workflows/composable_hybrid_pipeline.toml) for a multi-brick example mixing built-in stages with custom Python hooks.
 
 ### Shared Workspace Contract (`<output>/<stem>.zarr`)
 - **Common arrays/groups**: `raw_timeseries`, `processed`, `masks`, `masks_3d`, `nuclear_masks`, `cyto_masks`, `dmd_in_roi`, `dmd_out_roi`, `dmd_dark_control`, `freq_mhz`, `z_score`, `amp_phys`, `phase`, `structural`, `vocoder/*`, `coupled_cwt/*`, `wave_enhanced_4ch`, `window_masks_3d`, `window_freqs_3d`, `tracked_masks_4d`, `cells/*`, and root `attrs["acquisition"]`.
@@ -65,11 +65,15 @@ custom_threshold = 2.0
 ## 4. Environments, Testing & Optional MCP Server
 
 - **Local Conda Environments**:
-  - `cellstreamer`: `/home/smcoyle/miniconda3/envs/cellstreamer/bin/python` (Python 3.10, CUDA PyTorch, `zarr` v2, `pytest`, `napari`).
-  - `cs`: `/home/smcoyle/miniconda3/envs/cs/bin/python` (Python 3.13, `zarr` v3, `pyarrow`).
+  - `cellstreamer`: Python 3.10 environment with CUDA PyTorch, `zarr` v2, `pytest`, and `napari` (`conda activate cellstreamer`).
+  - `cs`: Python 3.13 environment with `zarr` v3 and `pyarrow` (`conda activate cs`).
 - **Running CLI & Tests**:
   Use `python -m cellstream.cli ...` and `MPLCONFIGDIR=/tmp/mpl_cache XDG_CONFIG_HOME=/tmp/xdg_config python -m pytest ...` (no standalone wrapper binaries needed).
 - **MCP Server**:
   `python -m cellstream.cli mcp` starts a zero-dependency stdio JSON-RPC 2.0 server (`cellstream/mcp_server.py`) exposing `inspect_dataset`, `list_workflows`, `list_pipeline_stages`, `generate_workflow_toml`, `validate_pipeline_toml`, `run_pipeline_toml`, and `render_3d_volume`.
 - **Interactive Video Tutorials (`TUTORIALS/`)**:
-  Self-contained GUI & script walkthroughs live under `TUTORIALS/` (`tutorial_01_fft_and_cwt_barcodes/` for FFT barcodes + CWT `freq`/`amp` overlay, and `tutorial_02_stimulus_coupled_cwt/` for agonist-induced co-oscillation, wavelet `beta` tuning, carrier-locked CWT, and Zarr export).
+  Self-contained GUI videos, `--gui` launchers, headless Python scripts, and declarative `.toml` pipelines live under `TUTORIALS/`:
+  - `tutorial_01_fft_and_cwt_barcodes/` (FFT frequency barcodes + CWT `freq`/`amp` overlay)
+  - `tutorial_02_stimulus_coupled_cwt/` (stimulus-coupled CWT, wavelet `beta` tuning & Zarr export)
+  - `tutorial_03_volumetric_3d_spheroid/` (Flamingo 5D SPIM loading, 3D `(dZ, dY, dX)` registration, FM barcodes & 90° cutaway raycast)
+  - `tutorial_04_long_timeseries_fm_tracking/` (22 h lazy streaming, Wave Navigator Scout, ROI STFT/FM ridge tracker & responsive CWT flashes)
