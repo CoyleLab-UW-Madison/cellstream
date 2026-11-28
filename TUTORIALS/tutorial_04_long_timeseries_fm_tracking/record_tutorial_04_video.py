@@ -457,13 +457,15 @@ class NapariCanvasProxy(QLabel):
         step = tuple(int(x) for x in self.vm.dims.current_step)
 
         vis_layers = [l for l in self.vm.layers if getattr(l, "visible", True)]
-        if not vis_layers:
+        vis_imgs = [l for l in vis_layers if isinstance(l, napari.layers.Image)]
+        vis_shapes = [l for l in vis_layers if isinstance(l, napari.layers.Shapes)]
+        if not vis_imgs:
             src_h, src_w = self.src_hw
             canvas_rgb = np.full((src_h, src_w, 3), 0.05, dtype=np.float32)
         else:
             # Base layer establishes canvas geometry (prefer highest-res visible non-heatmap layer or first visible)
             base_layer = max(
-                vis_layers,
+                vis_imgs,
                 key=lambda l: (l.data.shape[-2] * l.data.shape[-1] if getattr(l, "rgb", False) is False else l.data.shape[-3] * l.data.shape[-2]),
             )
             base_slc = self._slice_layer(base_layer)
@@ -471,7 +473,7 @@ class NapariCanvasProxy(QLabel):
             self.src_hw = (src_h, src_w)
             canvas_rgb = np.full((src_h, src_w, 3), 0.04, dtype=np.float32)
 
-            for idx_l, layer in enumerate(vis_layers):
+            for idx_l, layer in enumerate(vis_imgs):
                 slc = self._slice_layer(layer)
                 if slc is None or slc.ndim < 2:
                     continue
@@ -532,6 +534,8 @@ class NapariCanvasProxy(QLabel):
         r0, r1 = crow - half_h, crow + half_h
         c0, c1 = ccol - half_w, ccol + half_w
         self._crop_bounds = (r0, r1, c0, c1)
+        if isinstance(getattr(self.vm, "metadata", None), dict):
+            self.vm.metadata["_cellstream_crop_bounds"] = self._crop_bounds
 
         pil_img = PilImage.fromarray((np.clip(canvas_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
         pad = 24
@@ -557,6 +561,25 @@ class NapariCanvasProxy(QLabel):
         draw = ImageDraw.Draw(bg)
         draw.rectangle([ox - 1, oy - 1, ox + disp_w + 1, oy + disp_h + 1], outline=(56, 72, 98), width=2)
 
+        for sh_lyr in vis_shapes:
+            for poly in getattr(sh_lyr, "data", []):
+                pts = np.asarray(poly, dtype=np.float64)[..., -2:]
+                if pts.shape[0] < 2:
+                    continue
+                ry0, ry1 = float(np.nanmin(pts[:, 0])), float(np.nanmax(pts[:, 0]))
+                rx0, rx1 = float(np.nanmin(pts[:, 1])), float(np.nanmax(pts[:, 1]))
+                px0 = ox + int(round((rx0 - c0) / max(1e-6, c1 - c0) * disp_w))
+                px1 = ox + int(round((rx1 - c0) / max(1e-6, c1 - c0) * disp_w))
+                py0 = oy + int(round((ry0 - r0) / max(1e-6, r1 - r0) * disp_h))
+                py1 = oy + int(round((ry1 - r0) / max(1e-6, r1 - r0) * disp_h))
+                draw.rectangle([px0, py0, px1, py1], outline=(34, 211, 238), width=3)
+                tag = f"{sh_lyr.name} ({int(ry0)}..{int(ry1)}, {int(rx0)}..{int(rx1)})"
+                tw_s = draw.textlength(tag, font=self._f_hud)
+                draw.rounded_rectangle([px0, max(oy + 2, py0 - 24), px0 + int(tw_s) + 14, max(oy + 22, py0 - 2)], radius=4, fill=(11, 24, 38))
+                draw.text((px0 + 7, max(oy + 4, py0 - 22)), tag, font=self._f_hud, fill=(103, 232, 249))
+
+        vis_names = [l.name for l in vis_imgs]
+
         if self.crosshair_rc is not None:
             r_px, c_px = self.crosshair_rc
             if c0 <= c_px + 0.5 <= c1 and r0 <= r_px + 0.5 <= r1:
@@ -568,9 +591,9 @@ class NapariCanvasProxy(QLabel):
                 draw.line([cx, cy - 19, cx, cy - 6], fill=(0, 229, 255), width=2)
                 draw.line([cx, cy + 6, cx, cy + 19], fill=(0, 229, 255), width=2)
 
-        vis_names = [l.name for l in vis_layers]
-        lbl_str = f"Layers: {' + '.join(vis_names[:2])}" if len(vis_names) >= 2 else (f"Layer: {vis_names[0]}" if vis_names else "No active layer")
-        active = self.vm.layers.selection.active or (vis_layers[0] if vis_layers else None)
+        vis_names_hud = vis_names if "vis_names" in locals() else [l.name for l in vis_layers]
+        lbl_str = f"Layers: {' + '.join(vis_names_hud[:2])}" if len(vis_names_hud) >= 2 else (f"Layer: {vis_names_hud[0]}" if vis_names_hud else "No active layer")
+        active = self.vm.layers.selection.active or (vis_imgs[0] if vis_imgs else None)
         acq = ((getattr(active, "metadata", None) or {}).get("acquisition") or {}) if active is not None else {}
         dt_s = acq.get("dt_s")
         t_idx = int(step[0]) if len(step) > 0 else 0
@@ -1548,17 +1571,17 @@ def main():
     # =====================================================================
     rec.call_then_act(
         "STEP 1 / 6",
-        "Lazy Streaming of Multi-Hour Movies",
-        "Click {cyan:Stream Long Movie} to attach a {gold:9,901-frame (22 h, 2.28 GB)} timelapse lazily in {green:< 1 s} without blowing up RAM",
+        "Smart Lazy Streaming of Multi-Hour Movies",
+        "Click {cyan:Open Movie} ({gold:Auto -> Lazy Stream}, {gold:dt = 8.00 s}) to attach {gold:9,901 frames (22 h, 2.28 GB)} in {green:< 1 s} with bounded RAM",
         pill_color=(56, 189, 248),
-        highlight=sw.stream_long_button,
+        highlight=sw.open_movie_button,
         mid_keyframe="keyframe_t4_00_mid_typing.png",
     )
     rec.click_button(
-        sw.stream_long_button,
+        sw.open_movie_button,
         move_s=0.62,
         post_s=0.35,
-        trigger_fn=lambda: sw.load_lazy_stream(DATA_PATH),
+        trigger_fn=lambda: sw.open_smart_movie(DATA_PATH),
     )
     raw_layer = vm.layers[0]
     raw_lazy_data = raw_layer.data
@@ -1722,20 +1745,30 @@ def main():
     # =====================================================================
     rec.call_then_act(
         "STEP 4 / 6",
-        "Extract Stream ROI Around the Twin Sisters",
-        "Hide scout overlays and select {cyan:Extract Stream ROI} ({gold:y=36..180, x=44..188}) to materialize a fast {green:144×144} sub-movie across all {gold:9,901} frames",
+        "Draw Shapes Box & Grab Bounds into Extract ROI",
+        "Draw a cyan {cyan:Twin_Sisters_ROI} rectangle, select {cyan:Extract Stream ROI}, and click {green:Grab Bounds from Shapes / View} to populate coordinates",
         pill_color=(52, 211, 153),
         highlight=sw.long_tools_combo,
     )
     for lyr_h in (nav_amp_lyr, nav_freq_lyr, nav_hm_lyr):
         rec.click_layer_eye(layer_list, vm, lyr_h, False, move_s=0.34)
-    rec.click_layer_row(layer_list, vm, raw_layer, move_s=0.40)
+    roi_shapes = vm.add_shapes(
+        [np.array([[36.0, 44.0], [36.0, 188.0], [180.0, 188.0], [180.0, 44.0]], dtype=np.float32)],
+        shape_type="rectangle",
+        name="Twin_Sisters_ROI",
+    )
+    canvas_proxy.render_scene()
+    rec.hold(0.45)
 
     rec.select_combobox_item(sw.long_tools_combo, "Extract Stream ROI", move_s=0.52, post_s=0.20)
-    rec.type_into_spinbox(long_mod.extract_stream_roi_widget.y_start, 36, typed_str="36", move_s=0.38)
-    rec.type_into_spinbox(long_mod.extract_stream_roi_widget.y_end, 180, typed_str="180", move_s=0.38)
-    rec.type_into_spinbox(long_mod.extract_stream_roi_widget.x_start, 44, typed_str="44", move_s=0.38)
-    rec.type_into_spinbox(long_mod.extract_stream_roi_widget.x_end, 188, typed_str="188", move_s=0.38)
+    rec.click_layer_row(layer_list, vm, raw_layer, move_s=0.36)
+    rec.click_button(
+        long_mod.grab_roi_button.native,
+        move_s=0.52,
+        post_s=0.25,
+        trigger_fn=lambda: long_mod.grab_roi_bounds(viewer=vm, widget=long_mod.extract_stream_roi_widget),
+    )
+    rec.save_keyframe("keyframe_t4_04b_shapes_grab_roi.png")
     long_mod.extract_stream_roi_widget.t_start.value = 0
     long_mod.extract_stream_roi_widget.t_end.value = -1
     long_mod.extract_stream_roi_widget.t_stride.value = 1
@@ -1755,6 +1788,7 @@ def main():
     )
     roi_layer = [l for l in vm.layers if l.name.endswith("_TwinROI")][0]
     roi_layer.contrast_limits = (175.0, 295.0)
+    roi_shapes.visible = False
     rec.click_layer_eye(layer_list, vm, raw_layer, False, move_s=0.36)
     rec.click_layer_row(layer_list, vm, roi_layer, move_s=0.38)
 
@@ -1847,8 +1881,8 @@ def main():
     # =====================================================================
     rec.call_then_act(
         "STEP 5 / 6",
-        "Isolate Post-Mitotic Flashes & Tune Wavelet Beta = 12",
-        "Extract the post-mitotic flash epoch ({gold:frames 6400..9901}), and lower wavelet {cyan:beta -> 12} to track sharp {coral:50 <-> 22 mHz} flashes at full Nyquist",
+        "Post-Mitotic Flashes + mHz-Band CWT (beta = 12)",
+        "Extract {gold:frames 6400..9901}, enable {cyan:use_mhz_band (14–58 mHz)}, and set wavelet {coral:beta -> 12} to track sharp flashes at full Nyquist",
         pill_color=(251, 113, 133),
         highlight=cwt_group,
     )
@@ -1898,8 +1932,9 @@ def main():
     sw.propagate_wavelet_params_to_cwt_widget()
     rec.toggle_groupbox(cwt_group, True, move_s=0.50)
 
-    cwt_mod.generate_cwt_features_widget.min_scale.value = 7
-    cwt_mod.generate_cwt_features_widget.max_scale.value = 40
+    cwt_mod.generate_cwt_features_widget.use_mhz_band.value = True
+    cwt_mod.generate_cwt_features_widget.min_freq_mhz.value = 14.0
+    cwt_mod.generate_cwt_features_widget.max_freq_mhz.value = 58.0
     cwt_mod.generate_cwt_features_widget.temporal_stride.value = 1
     cwt_mod.generate_cwt_features_widget.detrend_window.value = 15
     cwt_mod.generate_cwt_features_widget.convert_to_mhz.value = True
@@ -1972,10 +2007,14 @@ def main():
     # =====================================================================
     # STEP 6: EXPORT STFT STORE VIA WRITE TO ZARR + .TOML CLI PIPELINE
     # =====================================================================
+    TOML_GUI_OUT = OUT_DIR / "tutorial_04_gui_export.toml"
+    if TOML_GUI_OUT.exists():
+        TOML_GUI_OUT.unlink()
+
     rec.call_then_act(
         "STEP 6 / 6",
-        "Export Multi-Hour Spectral Store & Automate via .toml",
-        "Select {coral:STFT_Result_1} in {cyan:Results History} and click {cyan:Write to Zarr} — then reproduce across cohorts via {green:tutorial_04_pipeline.toml}",
+        "Export Multi-Hour Store (.zarr) & Pipeline (.toml)",
+        "Select {coral:STFT_Result_1} in {cyan:Results History} and click {cyan:Write to Zarr} + {green:Export .toml} to automate batch runs via {green:cellstream CLI}",
         pill_color=(251, 191, 36),
         highlight=sw.results_panel,
     )
@@ -1992,6 +2031,9 @@ def main():
     orig_msg_info = QMessageBox.information
 
     def _patched_save_name(*args, **kwargs):
+        flt = str(args[3]) if len(args) > 3 else str(kwargs.get("filter", ""))
+        if ".toml" in flt.lower():
+            return (str(TOML_GUI_OUT), "TOML Pipeline (*.toml)")
         return (str(ZARR_OUT_PATH), "Zarr Store (*.zarr)")
 
     def _patched_msg_info(parent, title, text, *args, **kwargs):
@@ -2016,12 +2058,14 @@ def main():
     spectral_mod.QFileDialog.getSaveFileName = staticmethod(_patched_save_name)
     QMessageBox.information = staticmethod(_patched_msg_info)
     try:
-        rec.click_button(sw.write_zarr_button, move_s=0.50, post_s=0.24)
+        rec.click_button(sw.write_zarr_button, move_s=0.50, post_s=0.22)
+        rec.click_button(sw.export_toml_button, move_s=0.50, post_s=0.22)
     finally:
         spectral_mod.QFileDialog.getSaveFileName = orig_get_save
         QMessageBox.information = orig_msg_info
 
     assert ZARR_OUT_PATH.exists(), f"Expected exported Zarr at {ZARR_OUT_PATH}"
+    assert TOML_GUI_OUT.exists(), f"Expected exported .toml at {TOML_GUI_OUT}"
     rec.point_then_explain(
         "STEP 6 / 6",
         "Complete Multi-Hour FM Discovery -> Export Workflow",

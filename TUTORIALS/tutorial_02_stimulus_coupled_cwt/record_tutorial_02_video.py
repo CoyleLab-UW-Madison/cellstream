@@ -83,9 +83,12 @@ from napari._qt.qt_resources import get_stylesheet
 from napari._qt.widgets.qt_dims import QtDims
 from napari._qt.widgets.qt_viewer_buttons import QtLayerButtons
 
+import napari_cellstream._3d_tools_widgets as tools3d_mod
 import napari_cellstream._fft_widget as fft_mod
 import napari_cellstream._cwt_widget as cwt_mod
+import napari_cellstream._stft_widget as stft_mod
 import napari_cellstream._image_tools_widgets as tools_mod
+import napari_cellstream._long_movie_widgets as long_mod
 import napari_cellstream.spectral_analyzer as spectral_mod
 from napari_cellstream.spectral_analyzer import SpectralWidget
 
@@ -473,6 +476,8 @@ class NapariCanvasProxy(QLabel):
         canvas_rgb: Optional[np.ndarray] = None
         src_h, src_w = self.src_hw
         for layer in self.vm.layers:
+            if not isinstance(layer, napari.layers.Image):
+                continue
             if not getattr(layer, "visible", True):
                 continue
             slc = self._slice_layer(layer, step)
@@ -1490,7 +1495,10 @@ def main():
     napari.viewer.current_viewer = lambda: vm
     fft_mod.current_viewer = lambda: vm
     cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
     tools_mod.current_viewer = lambda: vm
+    tools3d_mod.current_viewer = lambda: vm
+    long_mod.current_viewer = lambda: vm
 
     main_win = QMainWindow()
     main_win.setWindowTitle("napari — cellstream stimulus CWT analyzer")
@@ -1554,11 +1562,11 @@ def main():
     rec.call_then_act(
         "STEP 1 / 6",
         "Load Agonist-Stimulus Dataset",
-        "Let's load {cyan:timeseries_for_cwt.tif} — a {gold:261-frame}, **3-channel** registered movie ({green:minD carrier}, {coral:PKC}, and {coral:PKA})",
+        "Let's open {cyan:timeseries_for_cwt.tif} via {cyan:Open Movie} ({gold:Auto} mode, {gold:dt = 3.00 s}) — a {gold:261-frame}, **3-channel** movie ({green:minD}, {coral:PKC}, {coral:PKA})",
         pill_color=(56, 189, 248),
-        highlight=sw.load_button,
+        highlight=sw.open_movie_button,
     )
-    rec.click_button(sw.load_button, move_s=0.65, post_s=0.35, trigger_fn=lambda: sw.load_image(DATA_PATH))
+    rec.click_button(sw.open_movie_button, move_s=0.65, post_s=0.35, trigger_fn=lambda: sw.open_smart_movie(DATA_PATH))
     img_layer = vm.layers[0]
     img_layer.colormap = "gray"
     vm.layers.selection.active = img_layer
@@ -1790,7 +1798,6 @@ def main():
     amp_layer.colormap = "gray"
     vm.dims.set_current_step(0, 20)
     vm.dims.set_current_step(1, 0)
-    vm.dims.set_current_step(2, 0)
     app.processEvents()
     rec.drag_contrast_limits(layer_controls, amp_layer, (0.08, 1.45), drag_upper=True, duration_s=1.05)
 
@@ -1833,11 +1840,11 @@ def main():
     )
     rec.hold(0.45)
 
-    # Clear 5D layers via QtLayerButtons delete button so independent 4D channels from Results History share time axis 0
+    # Clear multi-channel CWT layers via QtLayerButtons delete button so independent single-channel amps composite cleanly
     rec.call_then_act(
         "STEP 5 / 6",
         "Overlay Carrier & Responder Power",
-        "Now **clear** the 5D stack and **double-click** {green:channel 0} and {coral:channel 2} **amp** inside {cyan:Results History} to composite them in dual colors",
+        "Now **clear** the 4D CWT layers and **double-click** {green:channel 0} and {coral:channel 2} **amp** in {cyan:Results History} to composite them in dual colors",
         pill_color=(52, 211, 153),
         highlight=sw.results_panel,
     )
@@ -1922,22 +1929,29 @@ def main():
     log_step(rec, "END_STEP_5")
 
     # =====================================================================
-    # STEP 6: EXPORT RESULTS TO ZARR FOR DOWNSTREAM SINGLE-CELL PROCESSING
+    # STEP 6: EXPORT RESULTS TO ZARR & .TOML FOR DOWNSTREAM SINGLE-CELL RUNS
     # =====================================================================
+    TOML_GUI_OUT = OUT_DIR / "tutorial_02_gui_export.toml"
+    if TOML_GUI_OUT.exists():
+        TOML_GUI_OUT.unlink()
+
     rec.call_then_act(
         "STEP 6 / 6",
-        "Export CWT Store for Single-Cell Scripts",
-        "Select {coral:CWT_Result_1} in {cyan:Results History} and click {cyan:Write to Zarr} to export **amp**, **freq**, and **z_score** for downstream single-cell analysis",
+        "Export CWT Store (.zarr) & Pipeline (.toml)",
+        "Select {coral:CWT_Result_1} in {cyan:Results History} and click {cyan:Write to Zarr} + {green:Export .toml} for downstream single-cell & CLI runs",
         pill_color=(56, 189, 248),
         highlight=sw.results_panel,
     )
     rec.click_tree_item(sw.results_tree, cwt_root_item, sw=sw, double=False, move_s=0.52, post_s=0.25)
 
-    # Patch blocking Qt dialogs so save_result_to_zarr writes genuinely to ZARR_OUT_PATH and shows a non-blocking confirmation box
+    # Patch blocking Qt dialogs so save_result_to_zarr and export_result_to_toml write genuinely to disk
     orig_get_save = spectral_mod.QFileDialog.getSaveFileName
     orig_msg_info = QMessageBox.information
 
     def _patched_save_name(*args, **kwargs):
+        flt = str(args[3]) if len(args) > 3 else str(kwargs.get("filter", ""))
+        if ".toml" in flt.lower():
+            return (str(TOML_GUI_OUT), "TOML Pipeline (*.toml)")
         return (str(ZARR_OUT_PATH), "Zarr Store (*.zarr)")
 
     def _patched_msg_info(parent, title, text, *args, **kwargs):
@@ -1947,11 +1961,11 @@ def main():
         box.move(main_g + QPoint(1160, 620))
         box.show()
         app.processEvents()
-        rec.hold(0.95)
+        rec.hold(0.85)
         ok_btn = box.button(QMessageBox.Ok)
         if ok_btn is not None:
             ok_g = ok_btn.mapToGlobal(ok_btn.rect().center())
-            rec.move_cursor(float(ok_g.x() - main_g.x()), float(ok_g.y() - main_g.y()), duration_s=0.45)
+            rec.move_cursor(float(ok_g.x() - main_g.x()), float(ok_g.y() - main_g.y()), duration_s=0.42)
             rec.hold(0.14)
             rec.press_pulse(3)
         box.accept()
@@ -1962,17 +1976,19 @@ def main():
     spectral_mod.QFileDialog.getSaveFileName = staticmethod(_patched_save_name)
     QMessageBox.information = staticmethod(_patched_msg_info)
     try:
-        rec.click_button(sw.write_zarr_button, move_s=0.55, post_s=0.25)
+        rec.click_button(sw.write_zarr_button, move_s=0.52, post_s=0.22)
+        rec.click_button(sw.export_toml_button, move_s=0.50, post_s=0.22)
     finally:
         spectral_mod.QFileDialog.getSaveFileName = orig_get_save
         QMessageBox.information = orig_msg_info
 
     assert ZARR_OUT_PATH.exists(), f"Expected Zarr export at {ZARR_OUT_PATH}"
+    assert TOML_GUI_OUT.exists(), f"Expected exported .toml at {TOML_GUI_OUT}"
 
     rec.point_then_explain(
         "STEP 6 / 6",
         "Ready for Single-Cell Trajectory Extraction",
-        "Pair the exported {coral:.zarr} store with segmentation masks via {cyan:extract_cwt_cellstreams} to quantify single-cell **agonist coupling** across the field",
+        "Pair the exported {coral:.zarr} store with {cyan:extract_cwt_cellstreams} or run the exported {green:.toml} pipeline via {cyan:cellstream run} on full cohorts",
         pill_color=(56, 189, 248),
         move_fn=lambda: rec.move_to_widget(sw.results_panel, duration_s=0.55),
         highlight=sw.results_panel,

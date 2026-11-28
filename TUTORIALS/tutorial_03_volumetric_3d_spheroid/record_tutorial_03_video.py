@@ -86,7 +86,9 @@ from napari._qt.widgets.qt_viewer_buttons import QtLayerButtons, QtViewerButtons
 import napari_cellstream._3d_tools_widgets as tools3d_mod
 import napari_cellstream._fft_widget as fft_mod
 import napari_cellstream._cwt_widget as cwt_mod
+import napari_cellstream._stft_widget as stft_mod
 import napari_cellstream._image_tools_widgets as tools_mod
+import napari_cellstream._long_movie_widgets as long_mod
 import napari_cellstream.spectral_analyzer as spectral_mod
 from napari_cellstream.spectral_analyzer import SpectralWidget
 from cellstream.viz3d import render_volumetric_raycast
@@ -545,6 +547,8 @@ class NapariCanvasProxy(QLabel):
             z, crow, ccol = 1.0, 0.5 * src_h, 0.5 * src_w
         else:
             for layer in self.vm.layers:
+                if not isinstance(layer, napari.layers.Image):
+                    continue
                 if not getattr(layer, "visible", True):
                     continue
                 slc = self._slice_layer(layer, step)
@@ -1538,8 +1542,10 @@ def main():
     napari.viewer.current_viewer = lambda: vm
     fft_mod.current_viewer = lambda: vm
     cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
     tools_mod.current_viewer = lambda: vm
     tools3d_mod.current_viewer = lambda: vm
+    long_mod.current_viewer = lambda: vm
 
     main_win = QMainWindow()
     main_win.setWindowTitle("napari — cellstream 3D volumetric spheroid analyzer")
@@ -1609,15 +1615,15 @@ def main():
     rec.call_then_act(
         "STEP 1 / 6",
         "Smart 3D SPIM Streaming & Tissue Crop",
-        "Click {cyan:Load 3D / SPIM} to stream an {gold:802-frame, 34-Z} live spheroid ({green:d10_s2}) with automatic **tissue cropping** keeping RAM light",
+        "Click {cyan:Open Movie} ({gold:Auto -> 3D / SPIM}, {gold:dt = 8.98 s}) to stream an {gold:802-frame, 34-Z} live spheroid ({green:d10_s2}) with **tissue cropping**",
         pill_color=(56, 189, 248),
-        highlight=sw.load_3d_button,
+        highlight=sw.open_movie_button,
     )
     rec.click_button(
-        sw.load_3d_button,
+        sw.open_movie_button,
         move_s=0.65,
         post_s=0.35,
-        trigger_fn=lambda: sw.load_volumetric_stream(DATA_PATH, auto_crop_tissue=True, pool_xy=1),
+        trigger_fn=lambda: sw.open_smart_movie(DATA_PATH, auto_crop_tissue=True, pool_xy=1),
     )
     raw_layer = vm.layers[0]
     raw_layer.colormap = "gray"
@@ -2107,10 +2113,14 @@ def main():
         stop_at_end=True,
     )
 
+    TOML_GUI_OUT = OUT_DIR / "tutorial_03_gui_export.toml"
+    if TOML_GUI_OUT.exists():
+        TOML_GUI_OUT.unlink()
+
     rec.call_then_act(
         "STEP 6 / 6",
-        "Export 3D Store & Scale Up with .toml",
-        "Select {coral:Vocoder_3D_Result_1} and click {cyan:Write to Zarr} — everything shown here also scales reproducibly across cohorts via {green:tutorial_03_pipeline.toml}",
+        "Export 3D Store (.zarr) & Pipeline (.toml)",
+        "Select {coral:Vocoder_3D_Result_1} and click {cyan:Write to Zarr} + {green:Export .toml} — everything scales cleanly across cohorts via {green:tutorial_03_pipeline.toml}",
         pill_color=(56, 189, 248),
         highlight=sw.results_panel,
     )
@@ -2127,6 +2137,9 @@ def main():
     orig_msg_info = QMessageBox.information
 
     def _patched_save_name(*args, **kwargs):
+        flt = str(args[3]) if len(args) > 3 else str(kwargs.get("filter", ""))
+        if ".toml" in flt.lower():
+            return (str(TOML_GUI_OUT), "TOML Pipeline (*.toml)")
         return (str(ZARR_OUT_PATH), "Zarr Store (*.zarr)")
 
     def _patched_msg_info(parent, title, text, *args, **kwargs):
@@ -2151,12 +2164,14 @@ def main():
     spectral_mod.QFileDialog.getSaveFileName = staticmethod(_patched_save_name)
     QMessageBox.information = staticmethod(_patched_msg_info)
     try:
-        rec.click_button(sw.write_zarr_button, move_s=0.52, post_s=0.25)
+        rec.click_button(sw.write_zarr_button, move_s=0.52, post_s=0.22)
+        rec.click_button(sw.export_toml_button, move_s=0.50, post_s=0.22)
     finally:
         spectral_mod.QFileDialog.getSaveFileName = orig_get_save
         QMessageBox.information = orig_msg_info
 
     assert ZARR_OUT_PATH.exists(), f"Expected exported Zarr at {ZARR_OUT_PATH}"
+    assert TOML_GUI_OUT.exists(), f"Expected exported .toml at {TOML_GUI_OUT}"
     rec.point_then_explain(
         "STEP 6 / 6",
         "From Interactive 3D Prototyping to Cohort Runs",

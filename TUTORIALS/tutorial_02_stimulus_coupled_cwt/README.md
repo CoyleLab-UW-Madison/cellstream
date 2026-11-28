@@ -22,11 +22,11 @@ python downstream_single_cell_analysis.py --gui
 ```
 
 Key GUI steps covered in the video:
-1. Compare constitutive `Channel 0 (minD)` vs. agonist-activated `Channel 2 (PKA)` at `frame ~61`.
+1. Click **Open Movie** (`Auto` mode, auto-detected `dt: 3.00 s`) and compare constitutive `Channel 0 (minD)` vs. agonist-activated `Channel 2 (PKA)` at `frame ~61`.
 2. `Shift + Click` clean pixel `(131, 98)` to examine Time, FFT (`~70 mHz`), and CWT (`beta = 60`).
 3. Lower Morse wavelet `beta` (`60 → 6`) in **Spectrum Settings** for sharper onset timing.
-4. Run GPU **Generate CWT Features** (`carrier_channel = 0`, `scales 30–90`, `blocks = 64`).
-5. Clear 5D layers, double-click `0 → amp` (`cyan`) and `2 → amp` (`magenta`, `additive`) in **Results History**, and export via **Write to Zarr** (`./outputs/cwt_stimulus_result.zarr`).
+4. Run GPU **Generate CWT Features** (`carrier_channel = 0`, `scales 30–90`, `blocks = 64`), outputting clean 4D `(T, C, Y, X)` viewer overlays.
+5. Clear the 4D CWT layers, double-click `0 → amp` (`cyan`) and `2 → amp` (`magenta`, `additive`) in **Results History**, and export via **Write to Zarr** (`./outputs/cwt_stimulus_result.zarr`) and **Export .toml** (`./outputs/tutorial_02_gui_export.toml`).
 
 ### 2. Python Post-GUI / Standalone Single-Cell Analysis
 Reads `./outputs/cwt_stimulus_result.zarr` if present (or computes it cleanly if run standalone):

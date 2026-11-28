@@ -31,12 +31,12 @@ python run_tutorial_04.py --gui
 ```
 
 Key GUI steps covered in the video:
-1. Click **Stream Long Movie** (`LazyMovieStream`) to attach all `9,901` frames in `< 1 s` without loading the full array into memory, tune contrast `(175, 295)`, scrub past cleavage (`~13.8 h`), and play Twin-Sister waves.
+1. Click **Open Movie** (`Auto -> Lazy Stream`, auto-detected `dt: 8.00 s`) to attach all `9,901` frames in `< 1 s` without loading the full array into memory, tune contrast `(175, 295)`, scrub past cleavage (`~13.8 h`), and play Twin-Sister waves.
 2. `Shift + Click` clean interior pixel `(92, 99)` to inspect how slow `< 4 mHz` drift dominates the raw FFT, then toggle **High-Pass Detrend** (`Win = 15`) and switch Spectrogram to **STFT (mHz)** to reveal the `~40 mHz` plateau and post-mitotic `50 <-> 22 mHz` sawtooth ridges.
 3. Open **Long Movie → Wave Navigator Scout** (`window = 360 s`, `step = 180 s`, `0.5x`, GPU) to scan all `449` windows and pinpoint oscillating daughters.
-4. Run **Extract Stream ROI** (`y=36..180, x=44..188`), expand **Generate STFT features** (`n_fft = 256`, `hop = 4`, `detrend_window = 15`, GPU), and run **FM Ridge & Flash Tracker** to render `FM_Barcode_Movie_RGB`.
-5. Extract the post-mitotic flash epoch (`frames 6400..9901`, `128×128`), tune Morse wavelet `beta → 12` (`nv = 16`), run GPU **Generate CWT Features** (`scales 7..40`, `detrend = 15`, `convert_to_mhz = True`), and overlay `freq` (`turbo`, `opacity = 0.44`) over grayscale wave `amp`.
-6. Select `STFT_Result_1` in **Results History** and export via **Write to Zarr** (`./outputs/twin_sisters_22h_stft.zarr`).
+4. Draw a cyan `Twin_Sisters_ROI` rectangle, click **Grab Bounds from Shapes / View** inside **Extract Stream ROI** (`y=36..180, x=44..188`), expand **Generate STFT features** (`n_fft = 256`, `hop = 4`, `detrend_window = 15`, GPU, clean 4D output layers), and run **FM Ridge & Flash Tracker** to render `FM_Barcode_Movie_RGB`.
+5. Extract the post-mitotic flash epoch (`frames 6400..9901`, `128×128`), tune Morse wavelet `beta → 12` (`nv = 16`), run GPU **Generate CWT Features** with `use_mhz_band = True` (`14–58 mHz`, `detrend = 15`), and overlay `freq` (`turbo`, `opacity = 0.44`) over grayscale wave `amp`.
+6. Select `STFT_Result_1` in **Results History** and export via **Write to Zarr** (`./outputs/twin_sisters_22h_stft.zarr`) and **Export .toml** (`./outputs/tutorial_04_gui_export.toml`).
 
 ### 2. Python Post-GUI / Standalone Analysis
 

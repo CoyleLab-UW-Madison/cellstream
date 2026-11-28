@@ -10,3 +10,11 @@ Each directory below is self-contained and runnable three ways directly from its
 | **[04 — Long-Timeseries Streaming, Scout & FM Tracking](./tutorial_04_long_timeseries_fm_tracking/)** | `u2os_nls_minde_22h.ome.tif` (`9,901 × 240 × 240`, `22 h` `nls-MinDE`) — lazy streaming (`< 1 s`), HP-detrended pixel STFT (`mHz`), GPU Wave Navigator Scout, ROI STFT/FM Ridge Tracker & responsive `beta = 12` CWT flashes | [Video](./tutorial_04_long_timeseries_fm_tracking/tutorial_04_long_timeseries_fm_tracking.mp4) · `python run_tutorial_04.py --gui` | [run_tutorial_04.py](./tutorial_04_long_timeseries_fm_tracking/run_tutorial_04.py) | [tutorial_04_pipeline.toml](./tutorial_04_long_timeseries_fm_tracking/tutorial_04_pipeline.toml) + [tutorial_04_hooks.py](./tutorial_04_long_timeseries_fm_tracking/tutorial_04_hooks.py) |
 
 See [TUTORIAL_VIDEOS_GUIDELINES.md](file:///home/smcoyle/CODEBASE/napari-cellstream/TUTORIAL_VIDEOS_GUIDELINES.md) in `napari-cellstream` for the Call-and-Response recording standards used to produce these walkthroughs.
+
+## Finalized `napari-cellstream` Workflow Bridges
+All four tutorials showcase the streamlined GUI workflow bridges built on top of the interactive **Pixel Inspector**:
+- **Unified `Open Movie` (`Auto | In-Memory | Lazy Stream | 3D / SPIM`) + editable `dt (s)` chip**: routes standard 4D movies, bounded multi-hour streams, and 5D SPIM folders in one bar while allowing live frame-interval overrides.
+- **`Sync Band -> Transforms` + physical `mHz` CWT/FFT bounds**: pushes an inspected pixel's frequency window directly into FFT, CWT, and STFT parameters without manual scale/bin arithmetic.
+- **4D CWT / STFT viewer squeezing (`num_filter_banks == 1`)**: emits clean 4D `(T, C, Y, X)` overlays matching raw movie sliders while keeping canonical tensors intact for `Write to Zarr` and single-cell extraction.
+- **`Grab Bounds from Shapes / View`**: populates `Extract Stream ROI` coordinates in one click from a `napari` `Shapes` rectangle or current zoomed viewport.
+- **`Export .toml`**: exports any **Results History** entry into a reproducible `cellstream run` CLI `.toml` pipeline.

@@ -15,7 +15,7 @@ This folder contains everything needed to run the Tutorial 01 MinE/MinD frequenc
 ## Three Ways to Run
 
 ### 1. Interactive GUI (`napari-cellstream`)
-Watch [tutorial_01_fft_and_cwt_barcodes.mp4](./tutorial_01_fft_and_cwt_barcodes.mp4) or launch `napari` preloaded in grayscale contrast `(132, 860)` on `Channel 1 (MinD)`:
+Watch [tutorial_01_fft_and_cwt_barcodes.mp4](./tutorial_01_fft_and_cwt_barcodes.mp4) (`Open Movie` in `Auto` mode with live `dt: 1.00 s`, `Shift + Click` pixel inspection, `Sync Band -> Transforms`, False-Color Spectra, clean 4D CWT `freq`-over-`amp` overlay, and `Write to Zarr` / `Export .toml`) or launch `napari` preloaded in grayscale contrast `(132, 860)` on `Channel 1 (MinD)`:
 
 ```bash
 python run_tutorial_01.py --gui

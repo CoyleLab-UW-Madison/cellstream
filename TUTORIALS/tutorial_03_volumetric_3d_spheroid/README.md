@@ -32,7 +32,7 @@ python run_tutorial_03.py --gui
 ```
 
 Key GUI steps covered in the video:
-1. Click **Load 3D / SPIM** (bounded streaming, dark-offset estimation, smart tissue bbox crop `(802, 34, 2, 137, 139)`), switch to `Channel 1 (MinD carrier)` at contrast `(35, 420)`, play sequential frames (`7 fps`, `t_stride=1`) in 2D slices and toggle **3D Volume** orbit to watch `MinD` waves propagate across the 3D surface, then `Shift + Click` `(Z=7, 46, 88)` to inspect `Ch 0 (ERK-KTR)` and `Ch 1 (MinD)` (`~41.5 mHz`) in the Pixel Inspector.
+1. Click **Open Movie** (`Auto -> 3D / SPIM`, auto-detected `dt: 8.98 s` for bounded streaming, dark-offset estimation, and smart tissue bbox crop `(802, 34, 2, 137, 139)`), switch to `Channel 1 (MinD carrier)` at contrast `(35, 420)`, play sequential frames (`7 fps`, `t_stride=1`) in 2D slices and toggle **3D Volume** orbit to watch `MinD` waves propagate across the 3D surface, then `Shift + Click` `(Z=7, 46, 88)` to inspect `Ch 0 (ERK-KTR)` and `Ch 1 (MinD)` (`~41.5 mHz`) in the Pixel Inspector.
 2. Scrub the `Time` slider (`0 → 801 → 0`) at fixed `Z=7` to uncover severe multi-axis specimen drift (`~10 um` in `X`, `~4.7 um` in `Z`).
 3. Run **3D Tools -> 3D Z-Stack Registration (dZ, dY, dX)** (`reg_channel = 0`, `temporal_block_s = 30.0`, `upsample_factor = 6`, `align_channel_lag = True`), inspect the wave-stabilized `MinD` stack, and re-check the `120-min` single-voxel spectrum (`41.5 mHz` locked continuously).
 4. Run **3D Tools -> 3D Volumetric FM Barcode** targeting oscillatory `Ch 1 (MinD carrier)` (`33.0–46.5 mHz`, `z_thresh = 4.5`, `z_slab_size = 6` Z-slices/batch to cap GPU/host memory cleanly).
@@ -40,7 +40,7 @@ Key GUI steps covered in the video:
 6. Run **3D Tools -> 3D Raycast & Turntable** (`cutaway_turntable`, `90° wedge`, `turbo`) for the interactive 3D cutaway spin, then switch to **3D Tools -> 3D Cutaway Wave Playback** to play **both** live 3D wave overlays right inside `napari`:
    - `fm_wave_cutaway` (`Ch 1 = MinD`, polar sub-frame interpolation): luminous translucent `MinD` waves sweeping over the 90° FM-barcoded scaffold
    - `responder_wave_cutaway` (`Ch 0 = ERK-KTR`, `coolwarm_heated`, `stride=3`): multicellular `ERK-KTR` waves igniting from cool sapphire troughs into fiery crimson & gold crests inside the cutaway sphere
-7. Select `Vocoder_3D_Result_1` and click **Write to Zarr**.
+7. Select `Vocoder_3D_Result_1` and click **Write to Zarr** and **Export .toml** (`./outputs/tutorial_03_gui_export.toml`).
 
 ### 2. Python Standalone / Post-GUI 3D Analysis
 

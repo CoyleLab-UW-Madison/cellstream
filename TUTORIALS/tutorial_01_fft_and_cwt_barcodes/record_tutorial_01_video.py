@@ -72,9 +72,12 @@ from napari._qt.layer_controls.qt_layer_controls_container import QtLayerControl
 from napari._qt.qt_resources import get_stylesheet
 from napari._qt.widgets.qt_dims import QtDims
 
+import napari_cellstream._3d_tools_widgets as tools3d_mod
 import napari_cellstream._fft_widget as fft_mod
 import napari_cellstream._cwt_widget as cwt_mod
+import napari_cellstream._stft_widget as stft_mod
 import napari_cellstream._image_tools_widgets as tools_mod
+import napari_cellstream._long_movie_widgets as long_mod
 from napari_cellstream.spectral_analyzer import SpectralWidget
 
 DATA_PATH = str((TUTORIAL_DIR / "example_timeseries_mini_0.tif") if (TUTORIAL_DIR / "example_timeseries_mini_0.tif").exists() else (REPO_CS / "examples/images/example_timeseries_mini_0.tif"))
@@ -454,6 +457,8 @@ class NapariCanvasProxy(QLabel):
         canvas_rgb: Optional[np.ndarray] = None
         src_h, src_w = self.src_hw
         for layer in self.vm.layers:
+            if not isinstance(layer, napari.layers.Image):
+                continue
             if not getattr(layer, "visible", True):
                 continue
             slc = self._slice_layer(layer, step)
@@ -1453,7 +1458,10 @@ def main():
     napari.viewer.current_viewer = lambda: vm
     fft_mod.current_viewer = lambda: vm
     cwt_mod.current_viewer = lambda: vm
+    stft_mod.current_viewer = lambda: vm
     tools_mod.current_viewer = lambda: vm
+    tools3d_mod.current_viewer = lambda: vm
+    long_mod.current_viewer = lambda: vm
 
     main_win = QMainWindow()
     main_win.setWindowTitle("napari — cellstream spectral analyzer")
@@ -1518,11 +1526,11 @@ def main():
     rec.call_then_act(
         "STEP 1 / 5",
         "Load & Explore Raw Oscillations",
-        "Let's open {cyan:example_timeseries_mini_0.tif} via {cyan:Load Image} — a {gold:361-frame}, **2-channel** movie of {green:MinE / MinD} protein waves",
+        "Let's open {cyan:example_timeseries_mini_0.tif} via {cyan:Open Movie} ({gold:Auto} mode, {gold:dt = 1.00 s}) — a {gold:361-frame}, **2-channel** {green:MinE / MinD} movie",
         pill_color=(56, 189, 248),
-        highlight=sw.load_button,
+        highlight=sw.open_movie_button,
     )
-    rec.click_button(sw.load_button, move_s=0.65, post_s=0.40, trigger_fn=lambda: sw.load_image(DATA_PATH))
+    rec.click_button(sw.open_movie_button, move_s=0.65, post_s=0.40, trigger_fn=lambda: sw.open_smart_movie(DATA_PATH))
     img_layer = vm.layers[0]
     img_layer.colormap = "gray"
     vm.layers.selection.active = img_layer
@@ -1666,16 +1674,18 @@ def main():
     log_step(rec, "END_STEP_2")
 
     # =====================================================================
-    # STEP 3: MOTIVATED BY THE SPECTRUM — CONFIGURE & RUN FFT
+    # STEP 3: MOTIVATED BY THE SPECTRUM — SYNC BAND -> CONFIGURE & RUN FFT
     # =====================================================================
     rec.call_then_act(
         "STEP 3 / 5",
-        "Configure Whole-Field FFT",
-        "Since our oscillation band lives below {gold:100 mHz}, expand {cyan:Generate FFT features} and set {gold:max_bin = 40} ({gold:0–111 mHz})",
+        "Sync Pixel Band & Configure Whole-Field FFT",
+        "Click {cyan:Sync Band -> Transforms} to push that peak band straight into **FFT / CWT / STFT**, then expand {cyan:Generate FFT features} ({gold:max_bin = 40})",
         pill_color=(167, 139, 250),
-        highlight=fft_group,
+        highlight=sw.sync_band_button,
     )
-    rec.toggle_groupbox(fft_group, True, move_s=0.60)
+    rec.click_button(sw.sync_band_button, move_s=0.55, post_s=0.35, trigger_fn=sw.sync_band_to_widgets)
+    rec.highlight_widget = fft_group
+    rec.toggle_groupbox(fft_group, True, move_s=0.55)
     rec.type_into_spinbox(sw.fft_gui.max_bin, 40, typed_str="40", move_s=0.55)
     sw.fft_gui.use_gpu.value = True
     app.processEvents()
@@ -1878,7 +1888,6 @@ def main():
     rec.click_layer_row(layer_list, vm, amp_layer, move_s=0.42)
     amp_layer.colormap = "gray"
     vm.dims.set_current_step(1, 1)
-    vm.dims.set_current_step(2, 0)
     app.processEvents()
     rec.drag_contrast_limits(layer_controls, amp_layer, (0.03, 0.48), drag_upper=True, duration_s=1.05)
 
@@ -1946,13 +1955,13 @@ def main():
     app.processEvents()
     rec.hold(0.55)
 
-    # Mode B closing: point at Results History -> Write to Zarr, THEN explain
+    # Mode B closing: point at Results History -> Write to Zarr / Export .toml, THEN explain
     rec.point_then_explain(
         "STEP 5 / 5",
-        "Export Any Analysis to Zarr",
-        "Browse nested spectral arrays in {cyan:Results History} or click {cyan:Write to Zarr} anytime — **every cell resolved by frequency & power**",
+        "Export Store to Zarr or Runnable .toml",
+        "Browse nested arrays in {cyan:Results History} or click {cyan:Write to Zarr} / {green:Export .toml} anytime — **every cell resolved by frequency & power**",
         pill_color=(56, 189, 248),
-        move_fn=lambda: rec.move_to_widget(sw.write_zarr_button, duration_s=0.65),
+        move_fn=lambda: rec.move_to_widget(sw.export_toml_button, duration_s=0.65),
         highlight=sw.results_panel,
         settle_s=0.25,
         admire_s=2.4,
