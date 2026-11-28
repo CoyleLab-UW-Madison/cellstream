@@ -26,6 +26,7 @@ Main Components:
 import logging
 logger = logging.getLogger(__name__)
 import warnings
+import numpy as np
 from tqdm.auto import tqdm
 import torch
 
@@ -156,53 +157,75 @@ def generate_fft_features(
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
 
-    image = normalize_dims(image, 1)
-    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
-        image = image.float()
+    if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
+        downsample_by = None
 
-    if downsample_by is not None:
-        logger.info(f"Downsampling image by {downsample_by} ...")
-        image = downsample(image, downsample_by)
+    if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
+        image = image.extract_roi(
+            downsample_by=downsample_by,
+            keep_dtype=(downsample_by is None and not return_timeseries),
+        )
+        downsample_by = None
+
+    use_compact_batch = (downsample_by is None) and (not return_timeseries)
+    if use_compact_batch:
+        from ..utils import _normalize_compact_4d, compute_frame_norm_stats
+
+        src = _normalize_compact_4d(image, 1)
+    else:
+        src = normalize_dims(image, 1)
+        if not src.is_complex() and src.dtype not in (torch.float32, torch.float64):
+            src = src.float()
+        if downsample_by is not None:
+            logger.info(f"Downsampling image by {downsample_by} ...")
+            src = downsample(src, downsample_by)
 
     if batch_size == "auto":
             batch_size = _infer_batch_size(
-                image.shape,
+                src.shape,
                 device,
                 fft_features_to_process,
                 max_bin,
             )
             logger.info(f"Automatically determined batch size: {batch_size}")
 
-    T, C, X, Y = image.shape
+    T, C, X, Y = src.shape
     F = T // 2 + 1
 
     if max_bin is None:
         max_bin = F
-    if normalize_histogram:
-        image = norm_hist(image)
-
-    preprocessed_timeseries = image
-
-    mean_image = image.mean(axis=0)
-    centered_image = image - mean_image
 
     feature_map = {}
-    
+
     rich_progress = kwargs.pop('rich_progress', None)
     rich_sub_task = kwargs.pop('rich_sub_task', None)
     rich_cell_name = kwargs.pop('rich_cell_name', 'cell')
     disable_tqdm = rich_progress is not None
 
     if batch_size is not None:
-        centered_image = centered_image.reshape(T, C, X * Y)
-        
+        means_dev = None
+        stds_dev = None
+        if normalize_histogram:
+            if not use_compact_batch:
+                src = norm_hist(src)
+                preprocessed_timeseries = src
+                src_flat = src.reshape(T, C, X * Y)
+            else:
+                frame_means, frame_stds = compute_frame_norm_stats(src)
+                means_dev = frame_means.to(device)
+                stds_dev = frame_stds.to(device)
+                src_flat = src.reshape(T, C, X * Y)
+        else:
+            src_flat = src.reshape(T, C, X * Y)
+            preprocessed_timeseries = src if isinstance(src, torch.Tensor) else None
+
         if rich_progress:
             if rich_sub_task is not None:
                 task = rich_sub_task
                 rich_progress.update(task, description=f"[cyan]Computing FFT for {rich_cell_name}...", total=X * Y, completed=0)
             else:
                 task = rich_progress.add_task(f"[cyan]Computing FFT for {rich_cell_name}...", total=X * Y)
-            
+
         bar = tqdm(total=X * Y, desc="FFT Blocks", leave=False, disable=disable_tqdm)
 
         # Allocate
@@ -211,9 +234,16 @@ def generate_fft_features(
         for f in fft_features_to_process:
             buffers[f] = torch.empty((max_bin, C, X * Y))
 
+        is_src_tensor = isinstance(src_flat, torch.Tensor)
         for start in range(0, X * Y, batch_size):
             end = min(start + batch_size, X * Y)
-            batch = centered_image[:, :, start:end].to(device)
+            if is_src_tensor:
+                batch = src_flat[:, :, start:end].to(device=device, dtype=torch.float32)
+            else:
+                batch = torch.from_numpy(np.ascontiguousarray(src_flat[:, :, start:end], dtype=np.float32)).to(device)
+            if means_dev is not None and stds_dev is not None:
+                batch = (batch - means_dev) / (stds_dev + 1e-8)
+            batch = batch - batch.mean(dim=0, keepdim=True)
             fft_chunk = torch.fft.rfft(batch, axis=0)
             amp = fft_chunk.abs()
 
@@ -242,13 +272,18 @@ def generate_fft_features(
 
         for key in buffers:
             feature_map[key] = buffers[key].reshape(max_bin, C, X, Y)
-        
+
         bar.close()
         if rich_progress:
             if rich_sub_task is None:
                 rich_progress.remove_task(task)
 
     else:
+        image_f = src if isinstance(src, torch.Tensor) and src.is_floating_point() else normalize_dims(src, 1).float()
+        if normalize_histogram:
+            image_f = norm_hist(image_f)
+        preprocessed_timeseries = image_f
+        centered_image = image_f - image_f.mean(axis=0)
         if rich_progress:
             if rich_sub_task is not None:
                 task = rich_sub_task

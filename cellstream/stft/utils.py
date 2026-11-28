@@ -267,39 +267,66 @@ def generate_stft_image_cellstreams(
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
-    img = normalize_dims(img, 1)
-    if not img.is_complex() and img.dtype not in (torch.float32, torch.float64):
-        img = img.float()
+    if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
+        downsample_by = None
+
+    if getattr(img, "is_lazy", False) and hasattr(img, "extract_roi"):
+        img = img.extract_roi(
+            downsample_by=downsample_by,
+            keep_dtype=(downsample_by is None and not return_timeseries),
+        )
+        downsample_by = None
+
+    use_compact_stft = (downsample_by is None) and (not return_timeseries)
+    if use_compact_stft:
+        from cellstream.utils import _normalize_compact_4d, compute_frame_norm_stats
+
+        src = _normalize_compact_4d(img, 1)
+    else:
+        src = normalize_dims(img, 1)
+        if not src.is_complex() and src.dtype not in (torch.float32, torch.float64):
+            src = src.float()
+        if downsample_by is not None:
+            logger.info(f"Downsampling image by {downsample_by} ...")
+            src = downsample(src, downsample_by)
 
     if sampling is not None:
         pass
 
-    # image pre-processing
-    if downsample_by is not None:
-        logger.info(f"Downsampling image by {downsample_by} ...")
-        img = downsample(img, downsample_by)
+    if not use_compact_stft:
+        if normalize_histogram is not False:
+            logger.info("Performing histogram normalization on image ...")
+            src = norm_hist(src)
 
-    if normalize_histogram is not False:
-        logger.info("Performing histogram normalization on image ...")
-        img = norm_hist(img)
+        if detrend_window is not None and int(detrend_window) >= 3:
+            T_len, C_len, X_len, Y_len = src.shape
+            pad = min(int(detrend_window) // 2, max(0, T_len - 1))
+            if pad >= 1:
+                k_eff = 2 * pad + 1
+                flat = src.float().permute(1, 2, 3, 0).reshape(-1, 1, T_len)
+                padded = torch.nn.functional.pad(flat, (pad, pad), mode="reflect")
+                trend = torch.nn.functional.avg_pool1d(padded, kernel_size=k_eff, stride=1)
+                src = (flat - trend).reshape(C_len, X_len, Y_len, T_len).permute(3, 0, 1, 2).contiguous()
 
-    if detrend_window is not None and int(detrend_window) >= 3:
-        T_len, C_len, X_len, Y_len = img.shape
-        pad = min(int(detrend_window) // 2, max(0, T_len - 1))
-        if pad >= 1:
-            k_eff = 2 * pad + 1
-            flat = img.float().permute(1, 2, 3, 0).reshape(-1, 1, T_len)
-            padded = torch.nn.functional.pad(flat, (pad, pad), mode="reflect")
-            trend = torch.nn.functional.avg_pool1d(padded, kernel_size=k_eff, stride=1)
-            img = (flat - trend).reshape(C_len, X_len, Y_len, T_len).permute(3, 0, 1, 2).contiguous()
+        if mean_center is not False:
+            logger.info("Mean centering timeseries ...")
+            src = src - src.mean(axis=0)
 
-    if mean_center is not False:
-        logger.info("Mean centering timeseries ...")
-        img = img - img.mean(axis=0)
+        frame_means_blk, frame_stds_blk = None, None
+        preprocessed_timeseries = src
+    else:
+        if normalize_histogram is not False:
+            logger.info("Computing compact histogram normalization stats for STFT ...")
+            frame_means, frame_stds = compute_frame_norm_stats(src)
+            frame_means_blk = frame_means.permute(2, 1, 0)  # (1, C, T)
+            frame_stds_blk = frame_stds.permute(2, 1, 0)
+        else:
+            frame_means_blk, frame_stds_blk = None, None
+        preprocessed_timeseries = None
 
     if blocks == "auto":
             blocks = _infer_blocks(
-                img.shape,
+                src.shape,
                 use_gpu=use_gpu,
                 channel_outputs=channel_outputs,
                 n_fft=n_fft,
@@ -308,16 +335,14 @@ def generate_stft_image_cellstreams(
             )
             logger.info(f"Automatically determined block size: {blocks}")
 
-    preprocessed_timeseries = img
-    # reshape image for blocked processing
-    T, C, X, Y = img.shape
+    T, C, X, Y = src.shape
     if hop_len == 1:
         T_out = T
     else:
         win_len = torch_stft_kwargs.get("win_length", None)
         dummy_w = torch.hann_window(win_len if win_len is not None else n_fft)
         T_out = int(torch.stft(torch.zeros(T), n_fft=n_fft, hop_length=hop_len, win_length=win_len, window=dummy_w, center=True, pad_mode="reflect", return_complex=True).shape[-1])
-    img = img.reshape(T, C, X * Y).permute(2, 1, 0)  # shape is now (x*y,c,t)
+    src_flat = src.reshape(T, C, X * Y)
 
     # pre-allocate outputs
     logger.info("Pre-allocating output arrays...")
@@ -334,11 +359,29 @@ def generate_stft_image_cellstreams(
 
     logger.info("Generating STFT cellstreams")
     cursor = 0  # position in block to process
+    is_src_tensor = isinstance(src_flat, torch.Tensor)
 
     for b in tqdm(range(blocks), desc="STFT Blocks", leave=False, disable=(rich_progress is not None)):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
-        block = img[cursor:end]  # (this_block_size, C, T)
+        if is_src_tensor:
+            blk_tct = src_flat[:, :, cursor:end].float()
+        else:
+            blk_tct = torch.from_numpy(np.ascontiguousarray(src_flat[:, :, cursor:end], dtype=np.float32))
+        block = blk_tct.permute(2, 1, 0).contiguous()  # (this_block_size, C, T)
+        if use_compact_stft:
+            if frame_means_blk is not None and frame_stds_blk is not None:
+                block = (block - frame_means_blk) / (frame_stds_blk + 1e-8)
+            if detrend_window is not None and int(detrend_window) >= 3:
+                pad = min(int(detrend_window) // 2, max(0, T - 1))
+                if pad >= 1:
+                    k_eff = 2 * pad + 1
+                    flat_b = block.reshape(-1, 1, T)
+                    padded_b = torch.nn.functional.pad(flat_b, (pad, pad), mode="reflect")
+                    trend_b = torch.nn.functional.avg_pool1d(padded_b, kernel_size=k_eff, stride=1)
+                    block = (flat_b - trend_b).reshape(this_block_size, C, T)
+            if mean_center is not False:
+                block = block - block.mean(dim=-1, keepdim=True)
 
         block_result = query_stft_block(
             block,

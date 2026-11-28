@@ -339,20 +339,78 @@ def filter_masks_by_area(masks, min_area):
         return masks.to(dtype=orig_dtype)
     return masks
 
+def _normalize_compact_4d(image, channel_dim: int = 1):
+    """Return a 4D `(T, C, X, Y)` numpy array or Tensor without expanding compact uint16 to float32."""
+    if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
+        image = image.extract_roi(keep_dtype=True)
+    if isinstance(image, np.ndarray):
+        arr = image
+        if arr.dtype.byteorder not in ("=", "|"):
+            arr = arr.astype(arr.dtype.newbyteorder("="))
+        if arr.ndim == 4:
+            return arr
+        if arr.ndim == 3:
+            return np.expand_dims(arr, axis=channel_dim)
+        # 5D or unusual shapes fall back cleanly to normalize_dims
+        return normalize_dims(arr, channel_dim)
+    if not isinstance(image, torch.Tensor):
+        return _normalize_compact_4d(np.asarray(image), channel_dim=channel_dim)
+    return normalize_dims(image, channel_dim)
+
+
+def compute_frame_norm_stats(image, chunk_t: int = 32):
+    """Compute per-frame, per-channel spatial `(means, stds)` of shape `(T, C, 1)` without a full float32 copy."""
+    T, C, X, Y = image.shape
+    means = torch.empty((T, C, 1), dtype=torch.float32)
+    stds = torch.empty((T, C, 1), dtype=torch.float32)
+    step = max(1, int(chunk_t))
+    is_t = isinstance(image, torch.Tensor)
+    dev = image.device if is_t else torch.device("cpu")
+    for s in range(0, T, step):
+        e = min(s + step, T)
+        if is_t:
+            blk = _promote_unsupported_uint(image[s:e], float_for_dsp=True)
+        else:
+            blk = torch.from_numpy(np.ascontiguousarray(image[s:e], dtype=np.float32))
+        flat = blk.reshape(e - s, C, X * Y)
+        means[s:e] = flat.mean(dim=2, keepdim=True).cpu()
+        stds[s:e] = flat.std(dim=2, keepdim=True).cpu()
+    if is_t and dev.type != "cpu":
+        means = means.to(dev)
+        stds = stds.to(dev)
+    return means, stds
+
+
 def normalize_histogram(image):
     """
     Normalize image intensity per-frame to zero mean and unit variance.
     """
-    image = _coerce_tensor(image, float_for_dsp=True)
-    image = normalize_dims(image, 1)
-    if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
-        image = image.float()
-    T, C, X, Y = image.shape
-    image_flat = image.reshape(T, C, X * Y)
-    means = image_flat.mean(axis=2, keepdim=True)
-    stds = image_flat.std(axis=2, keepdim=True)
-    normed = (image_flat - means) / (stds + 1e-8)
-    return normed.reshape(T, C, X, Y)
+    src = _normalize_compact_4d(image, 1)
+    T, C, X, Y = src.shape
+    total = int(T * C * X * Y)
+    if total <= 4_000_000 and isinstance(src, torch.Tensor):
+        src_f = _promote_unsupported_uint(src, float_for_dsp=True)
+        image_flat = src_f.reshape(T, C, X * Y)
+        means = image_flat.mean(axis=2, keepdim=True)
+        stds = image_flat.std(axis=2, keepdim=True)
+        normed = (image_flat - means) / (stds + 1e-8)
+        return normed.reshape(T, C, X, Y)
+
+    is_t = isinstance(src, torch.Tensor)
+    dev = src.device if is_t else torch.device("cpu")
+    out = torch.empty((T, C, X, Y), dtype=torch.float32, device=dev)
+    step = max(1, min(32, T))
+    for s in range(0, T, step):
+        e = min(s + step, T)
+        if is_t:
+            blk = _promote_unsupported_uint(src[s:e], float_for_dsp=True)
+        else:
+            blk = torch.from_numpy(np.ascontiguousarray(src[s:e], dtype=np.float32))
+        flat = blk.reshape(e - s, C, X * Y)
+        means = flat.mean(dim=2, keepdim=True)
+        stds = flat.std(dim=2, keepdim=True)
+        out[s:e] = ((flat - means) / (stds + 1e-8)).reshape(e - s, C, X, Y)
+    return out
 
 def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     """

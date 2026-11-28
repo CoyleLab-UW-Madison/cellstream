@@ -227,6 +227,75 @@ def test_uint16_lazy_and_torch_transforms_and_napari_patch(tmp_path):
         assert convolve_along_timeseries(inp, [1.0, -1.0]).dtype == torch.float32
         assert color_by_axis(inp[:4, 0], axis=0).dtype == torch.float32
 
+    # Verify LazyMovieStream(keep_dtype=True) preserves compact uint16 + numerical equivalence across FFT/CWT/STFT
+    lazy_compact = LazyMovieStream(tif_path)
+    try:
+        arr_compact = lazy_compact.extract_roi(keep_dtype=True)
+        assert isinstance(arr_compact, np.ndarray) and arr_compact.dtype == np.uint16
+        assert arr_compact.shape == (40, 1, 24, 24)
+        assert np.array_equal(arr_compact[:, 0], gt[:, :24, :24])
+    finally:
+        lazy_compact.close()
+
+    arr_u16_full = gt[:, None, :, :].astype(np.uint16)
+    f32_full = torch.from_numpy(arr_u16_full.astype(np.float32))
+    dev_cpu = torch.device("cpu")
+
+    fft_compact = generate_fft_features(arr_u16_full, normalize_histogram=True, max_bin=10, batch_size=64, device=dev_cpu)
+    fft_ref = generate_fft_features(f32_full, normalize_histogram=True, max_bin=10, batch_size=None, device=dev_cpu)
+    for key in ("full_amplitude", "normalized_amplitude", "z_score"):
+        assert torch.allclose(fft_compact[key], fft_ref[key], atol=1e-4, rtol=1e-4), key
+
+    cwt_compact = generate_cwt_image_cellstreams(
+        arr_u16_full,
+        min_scale=2,
+        max_scale=12,
+        temporal_stride=2,
+        detrend_window=7,
+        mean_center=True,
+        normalize_histogram=True,
+        blocks=4,
+        use_gpu=False,
+        downsample_by=1.0,
+    )
+    cwt_ref = generate_cwt_image_cellstreams(
+        f32_full,
+        min_scale=2,
+        max_scale=12,
+        temporal_stride=2,
+        detrend_window=7,
+        mean_center=True,
+        normalize_histogram=True,
+        blocks=4,
+        use_gpu=False,
+        return_timeseries=True,
+    )
+    assert torch.allclose(cwt_compact[0]["amp"], cwt_ref[0]["amp"], atol=1e-4, rtol=1e-4)
+
+    stft_compact = generate_stft_image_cellstreams(
+        arr_u16_full,
+        n_fft=16,
+        hop_length=4,
+        detrend_window=7,
+        mean_center=True,
+        normalize_histogram=True,
+        blocks=4,
+        use_gpu=False,
+        downsample_by=1.0,
+    )
+    stft_ref = generate_stft_image_cellstreams(
+        f32_full,
+        n_fft=16,
+        hop_length=4,
+        detrend_window=7,
+        mean_center=True,
+        normalize_histogram=True,
+        blocks=4,
+        use_gpu=False,
+        return_timeseries=True,
+    )
+    assert torch.allclose(stft_compact[0]["amp"], stft_ref[0]["amp"], atol=1e-4, rtol=1e-4)
+
     # Simulate napari >= 0.5 where napari.view_image was removed
     class _FakeViewer:
         def add_image(self, data, **kw):

@@ -991,9 +991,10 @@ class LazyMovieStream:
         x0: int = 0,
         x1: Optional[int] = None,
         downsample_by: Optional[float] = None,
+        keep_dtype: bool = False,
         progress_cb=None,
-    ) -> torch.Tensor:
-        """Materialize a spatio-temporal ROI slice into a float32 tensor without loading the whole movie."""
+    ) -> Union[torch.Tensor, np.ndarray]:
+        """Materialize a spatio-temporal ROI slice into memory without doubling allocation."""
         ts0 = max(0, int(t_start))
         ts1 = self._T if t_end is None else min(self._T, int(t_end))
         stride = max(1, int(t_stride))
@@ -1006,27 +1007,48 @@ class LazyMovieStream:
                 f"Invalid ROI bounds: t=[{ts0},{ts1}), y=[{ry0},{ry1}), x=[{rx0},{rx1})."
             )
 
+        ds_scale = 1.0
+        if downsample_by is not None:
+            ds_val = float(downsample_by)
+            ds_scale = ds_val if 0.0 < ds_val < 0.999 else (1.0 / ds_val if ds_val > 1.001 else 1.0)
+        want_compact_np = bool(keep_dtype) and ds_scale >= 0.999
+
         t_indices = list(range(ts0, ts1, stride))
-        batch_size = 256
-        chunks: List[torch.Tensor] = []
+        z_eff = self._Z if self._keep_z else 1
+        frame_bytes = max(1, z_eff * self._C * (ry1 - ry0) * (rx1 - rx0) * max(1, int(self.dtype.itemsize)))
+        batch_size = max(8, min(256, int((256 * 1024 * 1024) // frame_bytes)))
         total = len(t_indices)
+
+        out_buf: Union[np.ndarray, torch.Tensor, None] = None
+        written = 0
         with self._lock:
             for pos in range(0, total, batch_size):
                 sub_t = t_indices[pos : pos + batch_size]
                 raw = self.stream.read_raw_chunk_np(sub_t, channels=self.channels)
                 raw_roi = raw[:, :, :, ry0:ry1, rx0:rx1]
                 red = self._reduce_z_batch(raw_roi)
-                ten = torch.from_numpy(np.ascontiguousarray(red.astype(np.float32, copy=False)))
-                if downsample_by is not None:
-                    ds_val = float(downsample_by)
-                    ds_scale = ds_val if 0.0 < ds_val < 0.999 else (1.0 / ds_val if ds_val > 1.001 else 1.0)
+                if want_compact_np:
+                    arr_sub = np.ascontiguousarray(red, dtype=self.dtype)
+                    if out_buf is None:
+                        out_buf = np.empty((total,) + arr_sub.shape[1:], dtype=self.dtype)
+                    n_sub = int(arr_sub.shape[0])
+                    out_buf[written : written + n_sub] = arr_sub
+                    written += n_sub
+                else:
+                    ten = torch.from_numpy(np.ascontiguousarray(red.astype(np.float32, copy=False)))
                     if ds_scale < 0.999:
                         from .utils import downsample as _ds
                         ten = _ds(ten, ds_scale)
-                chunks.append(ten)
+                    if out_buf is None:
+                        out_buf = torch.empty((total,) + tuple(ten.shape[1:]), dtype=torch.float32)
+                    n_sub = int(ten.shape[0])
+                    out_buf[written : written + n_sub] = ten
+                    written += n_sub
                 if progress_cb is not None:
                     progress_cb(min(total, pos + len(sub_t)), total)
-        return torch.cat(chunks, dim=0)
+        if out_buf is None:
+            return np.empty((0,), dtype=self.dtype) if want_compact_np else torch.empty((0,), dtype=torch.float32)
+        return out_buf
 
 
 def open_stream(path: Union[str, Path]) -> MovieStream:
