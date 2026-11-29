@@ -84,9 +84,28 @@ def test_wave_safe_registration_and_mask_warping():
     assert abs(float(ys_end.mean()) - 14.0) < 0.6
     assert abs(float(xs_end.mean()) - 14.0) < 0.6
 
-    # Also test WAVE_SAFE entrypoint on legacy wrapper
-    reg2 = register_and_transform_image_timeseries(t_stack, registration_mode="WAVE_SAFE")
-    assert reg2.shape == t_stack.shape
+    # Also test WAVE_SAFE entrypoint on legacy wrapper (full-res & downsampled compact uint16 + temporal block)
+    stack_u16 = np.clip(stack, 0, 65535).astype(np.uint16)
+    reg2, sh2 = register_and_transform_image_timeseries(
+        stack_u16,
+        registration_mode="WAVE_SAFE",
+        downsample_factor=1.0,
+        dt_s=2.0,
+        temporal_block_s=10.0,
+        return_tmats=True,
+    )
+    assert reg2.shape == t_stack.shape and reg2.dtype == torch.float32
+    assert abs(float(np.median(sh2[18:, 0])) - true_dy) < 0.35
+    assert abs(float(np.median(sh2[18:, 1])) - true_dx) < 0.35
+
+    reg_ds, sh_ds = register_and_transform_image_timeseries(
+        stack_u16,
+        registration_mode="WAVE_SAFE",
+        downsample_factor=0.5,
+        return_tmats=True,
+    )
+    assert reg_ds.shape == t_stack.shape
+    assert abs(float(np.median(sh_ds[15:, 0])) - true_dy) < 0.55
 
 
 def test_workflow1_glp1r_coupling_via_toml(tmp_path):

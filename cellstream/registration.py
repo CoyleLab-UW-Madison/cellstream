@@ -138,8 +138,15 @@ def _upsampled_dft_phase_corr(
     return shifts_out
 
 
+def _slice_to_float_tensor(arr_slice, dev: torch.device) -> torch.Tensor:
+    """Convert a `(B, H, W)` or `(B, C, H, W)` numpy/tensor slice to float32 on `dev`."""
+    if isinstance(arr_slice, torch.Tensor):
+        return arr_slice.to(device=dev, dtype=torch.float32)
+    return torch.from_numpy(np.ascontiguousarray(arr_slice, dtype=np.float32)).to(dev)
+
+
 def compute_wave_safe_shifts(
-    img: torch.Tensor,
+    img: Union[torch.Tensor, np.ndarray],
     reg_channel: int = 0,
     dt_s: float = 1.0,
     temporal_block_s: Optional[float] = None,
@@ -148,23 +155,28 @@ def compute_wave_safe_shifts(
     upsample_factor: int = 10,
     max_shift_px: Optional[float] = None,
     two_pass: bool = True,
+    device: Optional[Union[str, torch.device]] = None,
+    chunk_frames: int = 32,
 ) -> torch.Tensor:
     """
     Compute wave-safe subpixel translation shifts `(T, 2)` as `(dy, dx)` in pixels
     using optional temporal-block medians (averaging out traveling waves), column-median
     sCMOS FPN suppression, Difference-of-Gaussians bandpass filtering, and 2-pass bounded
-    phase cross-correlation. Runs cleanly on CPU or CUDA without external dependencies.
+    phase cross-correlation in bounded chunks on CPU or CUDA.
     """
-    if img.dim() == 3:
-        frames = img.float()
-    elif img.dim() == 4:
-        frames = img[:, int(reg_channel), :, :].float()
+    is_tensor = isinstance(img, torch.Tensor)
+    if img.ndim == 3:
+        frames_view = img
+    elif img.ndim == 4:
+        frames_view = img[:, int(reg_channel), :, :]
     else:
-        raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, C, Y, X) tensor, got {img.dim()}D.")
+        raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, C, Y, X) array, got {img.ndim}D.")
 
-    T, H, W = frames.shape
+    T, H, W = int(frames_view.shape[0]), int(frames_view.shape[1]), int(frames_view.shape[2])
+    out_dev = img.device if is_tensor else torch.device("cpu")
+    comp_dev = torch.device(device) if device is not None else out_dev
     if T <= 1:
-        return torch.zeros((T, 2), dtype=torch.float32, device=img.device)
+        return torch.zeros((T, 2), dtype=torch.float32, device=out_dev)
 
     use_blocks = False
     block_frames = 1
@@ -174,86 +186,128 @@ def compute_wave_safe_shifts(
             use_blocks = True
 
     if use_blocks:
-        blocks = []
+        spans = []
         centers = []
         for s in range(0, T, block_frames):
             e = min(s + block_frames, T)
-            if e - s < max(1, block_frames // 2) and blocks:
-                blocks[-1] = torch.cat([blocks[-1], frames[s:e]], dim=0)
+            if e - s < max(1, block_frames // 2) and spans:
+                prev_s, _ = spans[-1]
+                spans[-1] = (prev_s, e)
                 centers[-1] = 0.5 * (centers[-1] + (s + e - 1) * 0.5)
             else:
-                blocks.append(frames[s:e])
+                spans.append((s, e))
                 centers.append(0.5 * (s + e - 1))
-        work_raw = torch.stack([b.median(dim=0).values for b in blocks], dim=0)
+        work_raw = torch.empty((len(spans), H, W), dtype=torch.float32, device="cpu")
+        for bi, (s, e) in enumerate(spans):
+            blk_t = _slice_to_float_tensor(frames_view[s:e], torch.device("cpu"))
+            work_raw[bi] = blk_t.median(dim=0).values
     else:
-        work_raw = frames
+        work_raw = frames_view
 
-    # Pass 1: align relative to initial frame/block (waves smoothed when blocked)
-    prep = _preprocess_for_registration(work_raw, dog_sigma=dog_sigma, suppress_col_fpn=suppress_col_fpn)
-    shifts_work = _upsampled_dft_phase_corr(
-        prep,
-        prep[0],
-        upsample_factor=upsample_factor,
-        max_shift_px=max_shift_px,
-    )
-    shifts_work = shifts_work - shifts_work[0:1]
+    N_work = int(work_raw.shape[0])
+    step = max(1, int(chunk_frames))
 
-    if two_pass and work_raw.shape[0] >= 3:
-        aligned_p1, _ = apply_shifts_to_image(
-            work_raw.unsqueeze(1),
-            shifts_work,
-            mode="bilinear",
-            padding_mode="reflection",
+    # Pass 1: chunked DoG phase correlation against initial frame/block on comp_dev
+    prep_0 = _preprocess_for_registration(
+        _slice_to_float_tensor(work_raw[0:1], comp_dev),
+        dog_sigma=dog_sigma,
+        suppress_col_fpn=suppress_col_fpn,
+    )[0]
+    shifts_work = torch.empty((N_work, 2), dtype=torch.float32, device="cpu")
+    for s in range(0, N_work, step):
+        e = min(s + step, N_work)
+        prep_c = _preprocess_for_registration(
+            _slice_to_float_tensor(work_raw[s:e], comp_dev),
+            dog_sigma=dog_sigma,
+            suppress_col_fpn=suppress_col_fpn,
         )
-        ref_clean = aligned_p1[:, 0].median(dim=0).values
-        prep_ref = _preprocess_for_registration(
-            ref_clean.unsqueeze(0), dog_sigma=dog_sigma, suppress_col_fpn=suppress_col_fpn
-        )[0]
-        shifts_p2 = _upsampled_dft_phase_corr(
-            prep,
-            prep_ref,
+        shifts_work[s:e] = _upsampled_dft_phase_corr(
+            prep_c,
+            prep_0,
             upsample_factor=upsample_factor,
             max_shift_px=max_shift_px,
+        ).cpu()
+    shifts_work = shifts_work - shifts_work[0:1]
+
+    if two_pass and N_work >= 3:
+        if N_work <= 64:
+            samp_idx = list(range(N_work))
+        else:
+            samp_idx = [int(i) for i in np.unique(np.linspace(0, N_work - 1, 64, dtype=int))]
+        samp_raw = torch.stack(
+            [_slice_to_float_tensor(work_raw[i : i + 1], comp_dev)[0] for i in samp_idx],
+            dim=0,
         )
+        aligned_p1, _ = apply_shifts_to_image(
+            samp_raw.unsqueeze(1),
+            shifts_work[samp_idx].to(comp_dev),
+            mode="bilinear",
+            padding_mode="reflection",
+            chunk_frames=step,
+            device=comp_dev,
+        )
+        ref_clean = aligned_p1[:, 0].median(dim=0).values
+        del samp_raw, aligned_p1
+        prep_ref = _preprocess_for_registration(
+            ref_clean.unsqueeze(0),
+            dog_sigma=dog_sigma,
+            suppress_col_fpn=suppress_col_fpn,
+        )[0]
+        shifts_p2 = torch.empty((N_work, 2), dtype=torch.float32, device="cpu")
+        for s in range(0, N_work, step):
+            e = min(s + step, N_work)
+            prep_c = _preprocess_for_registration(
+                _slice_to_float_tensor(work_raw[s:e], comp_dev),
+                dog_sigma=dog_sigma,
+                suppress_col_fpn=suppress_col_fpn,
+            )
+            shifts_p2[s:e] = _upsampled_dft_phase_corr(
+                prep_c,
+                prep_ref,
+                upsample_factor=upsample_factor,
+                max_shift_px=max_shift_px,
+            ).cpu()
         # Preserve pass-1 reference origin without single-frame jitter
         origin_offset = (shifts_p2 - shifts_work).median(dim=0, keepdim=True).values
         shifts_work = shifts_p2 - origin_offset
 
     if not use_blocks:
-        return shifts_work
+        return shifts_work.to(out_dev)
 
     # Interpolate block shifts back to full T frames
-    t_grid = torch.arange(T, dtype=torch.float32, device=img.device)
+    t_grid = np.arange(T, dtype=np.float64)
     c_np = np.asarray(centers, dtype=np.float64)
-    s_np = shifts_work.detach().cpu().numpy()
-    dy_interp = np.interp(t_grid.cpu().numpy(), c_np, s_np[:, 0])
-    dx_interp = np.interp(t_grid.cpu().numpy(), c_np, s_np[:, 1])
-    return torch.from_numpy(np.stack([dy_interp, dx_interp], axis=-1).astype(np.float32)).to(img.device)
+    s_np = shifts_work.numpy()
+    dy_interp = np.interp(t_grid, c_np, s_np[:, 0])
+    dx_interp = np.interp(t_grid, c_np, s_np[:, 1])
+    return torch.from_numpy(np.stack([dy_interp, dx_interp], axis=-1).astype(np.float32)).to(out_dev)
 
 
 def apply_shifts_to_image(
-    img: torch.Tensor,
+    img: Union[torch.Tensor, np.ndarray],
     shifts_yx: torch.Tensor,
     mode: str = "bicubic",
     padding_mode: str = "reflection",
     chunk_frames: int = 128,
+    device: Optional[Union[str, torch.device]] = None,
 ) -> Tuple[torch.Tensor, Tuple[int, int, int, int]]:
     """
-    Apply `(T, 2)` `(dy, dx)` registration shifts to `(T, C, H, W)` or `(T, H, W)` tensor
-    in bounded temporal chunks using `torch.nn.functional.grid_sample`.
+    Apply `(T, 2)` `(dy, dx)` registration shifts to `(T, C, H, W)` or `(T, H, W)` tensor/array
+    in bounded temporal chunks into a single pre-allocated output tensor using `grid_sample`.
     Returns `(warped_tensor, valid_box_y0_y1_x0_x1)`.
     """
-    squeeze_c = False
-    if img.dim() == 3:
-        work = img.unsqueeze(1)
-        squeeze_c = True
-    elif img.dim() == 4:
-        work = img
-    else:
-        raise ValueError(f"Expected 3D or 4D image tensor, got {img.dim()}D.")
+    is_tensor = isinstance(img, torch.Tensor)
+    squeeze_c = img.ndim == 3
+    if img.ndim not in (3, 4):
+        raise ValueError(f"Expected 3D or 4D image array/tensor, got {img.ndim}D.")
 
-    T, C, H, W = work.shape
-    shifts = torch.as_tensor(shifts_yx, dtype=torch.float32, device=work.device)
+    T = int(img.shape[0])
+    C = 1 if squeeze_c else int(img.shape[1])
+    H, W = int(img.shape[-2]), int(img.shape[-1])
+    out_dev = img.device if is_tensor else torch.device("cpu")
+    comp_dev = torch.device(device) if device is not None else out_dev
+
+    shifts = torch.as_tensor(shifts_yx, dtype=torch.float32, device=comp_dev)
     if shifts.shape != (T, 2):
         raise ValueError(f"Expected shifts shape ({T}, 2), got {tuple(shifts.shape)}")
 
@@ -269,27 +323,33 @@ def apply_shifts_to_image(
         max(1, W - max_pos_x),
     )
 
-    if float(shifts.abs().max().item()) < 1e-4:
-        return (work.squeeze(1) if squeeze_c else work.clone()), (0, H, 0, W)
+    orig_dtype = img.dtype if is_tensor else torch.float32
+    interp_mode = mode if (not is_tensor or orig_dtype.is_floating_point) else "nearest"
 
-    out_chunks = []
+    if float(shifts.abs().max().item()) < 1e-4:
+        out_t = img.clone() if is_tensor else _slice_to_float_tensor(img, out_dev)
+        return out_t, (0, H, 0, W)
+
+    out = torch.empty((T, C, H, W), dtype=orig_dtype, device=out_dev)
     step = max(1, int(chunk_frames))
+    if H * W > 512 * 512:
+        step = min(step, 32)
     denom_x = max(1.0, float(W - 1))
     denom_y = max(1.0, float(H - 1))
-    interp_mode = mode if work.is_floating_point() else "nearest"
-    orig_dtype = work.dtype
 
     for s in range(0, T, step):
         e = min(s + step, T)
         n_c = e - s
-        theta = torch.zeros((n_c, 2, 3), dtype=torch.float32, device=work.device)
+        theta = torch.zeros((n_c, 2, 3), dtype=torch.float32, device=comp_dev)
         theta[:, 0, 0] = 1.0
         theta[:, 1, 1] = 1.0
         theta[:, 0, 2] = 2.0 * shifts[s:e, 1] / denom_x
         theta[:, 1, 2] = 2.0 * shifts[s:e, 0] / denom_y
         grid = F.affine_grid(theta, (n_c, C, H, W), align_corners=True)
+        src_blk = img[s:e] if not squeeze_c else img[s:e][:, None]
+        blk_f = _slice_to_float_tensor(src_blk, comp_dev)
         warped = F.grid_sample(
-            work[s:e].float(),
+            blk_f,
             grid,
             mode=interp_mode,
             padding_mode=padding_mode,
@@ -297,11 +357,10 @@ def apply_shifts_to_image(
         )
         if not orig_dtype.is_floating_point:
             warped = warped.round().to(dtype=orig_dtype)
-        else:
+        elif warped.dtype != orig_dtype:
             warped = warped.to(dtype=orig_dtype)
-        out_chunks.append(warped)
+        out[s:e] = warped.to(out_dev)
 
-    out = torch.cat(out_chunks, dim=0)
     return (out.squeeze(1) if squeeze_c else out), valid_box
 
 
@@ -351,7 +410,7 @@ def warp_label_masks(
 
 
 def register_wave_safe(
-    img: torch.Tensor,
+    img: Union[torch.Tensor, np.ndarray],
     masks: Optional[Union[torch.Tensor, np.ndarray]] = None,
     reg_channel: int = 0,
     dt_s: float = 1.0,
@@ -364,6 +423,8 @@ def register_wave_safe(
     mode: str = "bicubic",
     padding_mode: str = "reflection",
     return_shifts: bool = False,
+    device: Optional[Union[str, torch.device]] = None,
+    chunk_frames: int = 32,
 ):
     """
     Register `(T, C, H, W)` image stack (and optional 2D/3D label masks) using wave-safe
@@ -379,13 +440,21 @@ def register_wave_safe(
         upsample_factor=upsample_factor,
         max_shift_px=max_shift_px,
         two_pass=True,
+        device=device,
+        chunk_frames=chunk_frames,
     )
     max_drift = float(shifts.abs().max().item()) if shifts.numel() > 0 else 0.0
     if max_drift < float(drift_threshold_px):
-        reg_img = img
+        reg_img = img if isinstance(img, torch.Tensor) else _slice_to_float_tensor(img, torch.device("cpu"))
         reg_masks = torch.as_tensor(masks) if (masks is not None and not isinstance(masks, torch.Tensor)) else masks
     else:
-        reg_img, _ = apply_shifts_to_image(img, shifts, mode=mode, padding_mode=padding_mode)
+        reg_img, _ = apply_shifts_to_image(
+            img,
+            shifts,
+            mode=mode,
+            padding_mode=padding_mode,
+            device=device,
+        )
         if masks is None:
             reg_masks = None
         else:
@@ -399,6 +468,65 @@ def register_wave_safe(
         return reg_img, reg_masks
     if return_shifts:
         return reg_img, shifts
+    return reg_img
+
+
+def _run_wave_safe_timeseries(
+    src,
+    reg_channel: int = 0,
+    downsample_factor: Optional[float] = None,
+    padding_mode: str = "reflection",
+    return_tmats: bool = False,
+    **wave_safe_kwargs,
+):
+    ws_kw = dict(wave_safe_kwargs)
+    dev = ws_kw.pop("device", None)
+    chunk_frames = int(ws_kw.pop("chunk_frames", 32))
+    ds = float(downsample_factor) if (downsample_factor is not None and 0.0 < float(downsample_factor) < 0.999) else 1.0
+
+    if ds < 0.999:
+        comp_dev = torch.device(dev) if dev is not None else (src.device if isinstance(src, torch.Tensor) else torch.device("cpu"))
+        out_dev = src.device if isinstance(src, torch.Tensor) else torch.device("cpu")
+        reg_view = src if src.ndim == 3 else src[:, int(reg_channel)]
+        T = int(reg_view.shape[0])
+        small_chunks = []
+        for s in range(0, T, chunk_frames):
+            e = min(s + chunk_frames, T)
+            blk = _slice_to_float_tensor(reg_view[s:e], comp_dev)
+            small_chunks.append(downsample(blk, ds).cpu())
+        reg_small = torch.cat(small_chunks, dim=0)
+        s0, s1 = ws_kw.pop("dog_sigma", (2.0, 18.0))
+        scaled_sigma = (max(0.8, float(s0) * ds), max(2.0, float(s1) * ds))
+        max_sh = ws_kw.pop("max_shift_px", None)
+        scaled_max_sh = float(max_sh) * ds if max_sh is not None else None
+        shifts = compute_wave_safe_shifts(
+            reg_small,
+            reg_channel=0,
+            dog_sigma=scaled_sigma,
+            max_shift_px=scaled_max_sh,
+            device=comp_dev,
+            chunk_frames=chunk_frames,
+            **ws_kw,
+        ).to(out_dev) / ds
+        reg_img, _ = apply_shifts_to_image(
+            src,
+            shifts,
+            padding_mode=padding_mode,
+            device=dev,
+        )
+    else:
+        reg_img, shifts = register_wave_safe(
+            src,
+            reg_channel=reg_channel,
+            padding_mode=padding_mode,
+            return_shifts=True,
+            device=dev,
+            chunk_frames=chunk_frames,
+            **ws_kw,
+        )
+
+    if return_tmats:
+        return reg_img, shifts.detach().cpu().numpy()
     return reg_img
 
 
@@ -418,38 +546,35 @@ def register_and_transform_image_timeseries(
     as well as StackReg modes, falling back cleanly to wave-safe registration when
     `pystackreg` is unavailable.
     """
-    from .utils import normalize_dims
+    from .utils import _normalize_compact_4d, normalize_dims
+
+    if str(registration_mode).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR"):
+        src = _normalize_compact_4d(img, 1)
+        return _run_wave_safe_timeseries(
+            src,
+            reg_channel=reg_channel,
+            downsample_factor=downsample_factor,
+            padding_mode=padding_mode,
+            return_tmats=return_tmats,
+            **wave_safe_kwargs,
+        )
 
     img = normalize_dims(img, 1)
     if not img.is_floating_point():
         img = img.float()
 
-    if str(registration_mode).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR"):
-        reg_img, shifts = register_wave_safe(
-            img,
-            reg_channel=reg_channel,
-            padding_mode=padding_mode,
-            return_shifts=True,
-            **wave_safe_kwargs,
-        )
-        if return_tmats:
-            return reg_img, shifts.detach().cpu().numpy()
-        return reg_img
-
     try:
         from pystackreg import StackReg
     except ImportError:
         logger.warning("pystackreg not installed; falling back to wave-safe phase registration.")
-        reg_img, shifts = register_wave_safe(
+        return _run_wave_safe_timeseries(
             img,
             reg_channel=reg_channel,
+            downsample_factor=downsample_factor,
             padding_mode=padding_mode,
-            return_shifts=True,
+            return_tmats=return_tmats,
             **wave_safe_kwargs,
         )
-        if return_tmats:
-            return reg_img, shifts.detach().cpu().numpy()
-        return reg_img
 
     N, C, H, W = img.shape
 
