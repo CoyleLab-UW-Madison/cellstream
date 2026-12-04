@@ -2,7 +2,7 @@
 """
 Created on Tue May 19 23:53:58 2026
 
-@author: scoyl
+@author: coylelab
 """
 
 import matplotlib.pyplot as plt

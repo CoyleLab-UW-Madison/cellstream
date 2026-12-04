@@ -39,11 +39,6 @@ def query_stft_block(
     BATCH_SIZE, C, T = data.shape
     target_device = get_compute_device(use_gpu=True) if use_gpu else data.device
 
-    split_channels = {}
-    split_channels_full_power_sums = {}
-    split_channels_full_means = {}
-    split_channels_full_std = {}
-
     raw_window = torch_stft_kwargs.pop("window", None)
     win_len = win_length if win_length is not None else n_fft
 
@@ -54,8 +49,47 @@ def query_stft_block(
 
     window = _make_window(target_device)
 
+    channels_to_compute = []
+    if carrier_channel is not None:
+        channels_to_compute.append(carrier_channel)
+    for ch in channel_outputs.keys():
+        if ch not in channels_to_compute:
+            channels_to_compute.append(ch)
+
+    def _extract_carrier(twx_sub):
+        amp = twx_sub.abs()
+        k_banks = max(1, min(int(num_filter_banks), amp.shape[1]))
+        if bank_method == "max_pool":
+            max_pooler = torch.nn.AdaptiveMaxPool1d(num_filter_banks, return_indices=True)
+            amp = amp.permute(0, 2, 1)
+            amp, freq = max_pooler(amp)
+            amp = amp.permute(0, 2, 1)
+            freq = freq.permute(0, 2, 1)
+        elif bank_method == "sort":
+            if k_banks == 1:
+                amp, freq = torch.max(amp, dim=1, keepdim=True)
+            else:
+                amp, freq = torch.topk(amp, k=k_banks, dim=1, largest=True, sorted=True)
+        else:
+            raise ValueError(f"Unsupported bank_method '{bank_method}'. Expected 'max_pool' or 'sort'.")
+        phase = torch.gather(twx_sub, 1, freq).angle()
+        return amp, freq, phase
+
+    freqs_lookup_tensor = None
+    if sampling is not None:
+        fs = float(sampling["fs"])
+        num_bins = (n_fft // 2) + 1
+        freqs_lookup = np.linspace(0, fs / 2.0, num_bins, dtype=np.float32)
+        if str(freq_unit).lower() == "mhz":
+            freqs_lookup = freqs_lookup * 1000.0
+        freqs_lookup_tensor = torch.from_numpy(freqs_lookup)
+
+    results = {c: {} for c in range(C)}
+    global_carrier_amp, global_carrier_freq, global_carrier_phase = None, None, None
     T_out = None
-    for channel in channel_outputs:
+
+    for channel in channels_to_compute:
+        returns = channel_outputs.get(channel, ())
         input_data = data[:, channel, :].to(device=target_device, dtype=torch.float32)
         try:
             Twx = torch.stft(
@@ -94,106 +128,91 @@ def query_stft_block(
         if T_out is None:
             T_out = int(Twx.shape[-1])
 
-        # Always compute full power sums for normalized outputs
-        split_channels_full_power_sums[channel] = Twx.abs().sum(
-            axis=1, keepdims=True
+        need_psum = bool(
+            normalize_amplitudes
+            or ("normalized_amp" in returns)
+            or ("normalized_amplitude" in returns)
         )
-        if "z_score" in channel_outputs[channel]:
-            split_channels_full_means[channel] = Twx.abs().mean(axis=1, keepdims=True)
-            split_channels_full_std[channel] = Twx.abs().std(axis=1, keepdims=True)
+        need_z = bool("z_score" in returns)
+        psum, fmean, fstd = None, None, None
+        if need_psum or need_z:
+            full_abs = Twx.abs()
+            if need_psum:
+                psum = full_abs.sum(dim=1, keepdim=True)
+            if need_z:
+                fstd, fmean = torch.std_mean(full_abs, dim=1, keepdim=True)
+            del full_abs
+
         Twx_sub = Twx[:, min_bin:max_bin, :].clone()
-        split_channels[channel] = Twx_sub
+        del Twx
 
-    if T_out is None:
-        T_out = T if hop_len == 1 else (1 + T // hop_len)
+        if carrier_channel is not None and channel == carrier_channel:
+            global_carrier_amp, global_carrier_freq, global_carrier_phase = _extract_carrier(Twx_sub)
 
-    
-    # Helper to extract carrier from a given channel
-    def _extract_carrier(ch):
-        amp = split_channels[ch].abs()
-        phase = split_channels[ch].angle()
-        if bank_method == "max_pool":
-            max_pooler = torch.nn.AdaptiveMaxPool1d(num_filter_banks, return_indices=True)
-            amp = amp.permute(0, 2, 1)
-            amp, freq = max_pooler(amp)
-            amp = amp.permute(0, 2, 1)
-            freq = freq.permute(0, 2, 1)
-            phase = torch.gather(phase, 1, freq)
-        elif bank_method == "sort":
-            amp, freq = torch.sort(amp, axis=1, descending=True)
-            phase = torch.gather(phase, 1, freq)
-        return amp, freq, phase
-
-    global_carrier_amp, global_carrier_freq, global_carrier_phase = None, None, None
-    if carrier_channel is not None:
-        global_carrier_amp, global_carrier_freq, global_carrier_phase = _extract_carrier(carrier_channel)
-
-    results = {c: {} for c in range(C)}
-
-
-    freqs_lookup = None
-    if sampling is not None:
-        fs = float(sampling["fs"])
-        num_bins = (n_fft // 2) + 1
-        freqs_lookup = np.linspace(0, fs / 2.0, num_bins)
-        if str(freq_unit).lower() == "mhz":
-            freqs_lookup = freqs_lookup * 1000.0
-        freqs_lookup = torch.from_numpy(freqs_lookup.astype("float32")).broadcast_to(BATCH_SIZE, T_out, -1)
-        freqs_lookup = freqs_lookup.permute(0, 2, 1)
-
-    for channel, returns in channel_outputs.items():
-        if carrier_channel is None:
-            ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = _extract_carrier(channel)
-        else:
-            ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = global_carrier_amp, global_carrier_freq, global_carrier_phase
-
-        if sampling is not None:
-            fl = freqs_lookup.to(ch_carrier_freq.device)
-            ch_carrier_freq_converted = torch.gather(fl, 1, ch_carrier_freq + min_bin)
-
-        P = split_channels[channel].abs()
-        # Always compute normalized power if requested or if legacy flag is True
-        if normalize_amplitudes or "normalized_amp" in returns or "normalized_amplitude" in returns:
-            P_norm = P / split_channels_full_power_sums[channel]
-            
-        if normalize_amplitudes:
-            P = P_norm
-        
-        if ("phase" in returns) or ("phase_difference" in returns):
-            PH = split_channels[channel].angle()
-            ch_ph = torch.gather(PH, 1, ch_carrier_freq)
-            
-        if "phase" in returns:
-            results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
-            
-        if "phase_difference" in returns:
+        if channel in channel_outputs:
             if carrier_channel is None:
-                # If no carrier is specified, phase difference against itself is 0
-                results[channel]["phase_difference"] = torch.zeros_like(ch_ph[:, :num_filter_banks, :]).cpu()
+                ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = _extract_carrier(Twx_sub)
             else:
-                results[channel]["phase_difference"] = (((ch_ph - ch_carrier_phase) % (2 * torch.pi)).abs())[:, :num_filter_banks, :].cpu()
-                
-        if "amp" in returns:
-            ch_p = torch.gather(P, 1, ch_carrier_freq)
-            results[channel]["amp"] = ch_p[:, :num_filter_banks, :].cpu()
-            
-        if "normalized_amp" in returns or "normalized_amplitude" in returns:
-            ch_p_norm = torch.gather(P_norm, 1, ch_carrier_freq)
-            if "normalized_amp" in returns:
-                results[channel]["normalized_amp"] = ch_p_norm[:, :num_filter_banks, :].cpu()
-            if "normalized_amplitude" in returns:
-                results[channel]["normalized_amplitude"] = ch_p_norm[:, :num_filter_banks, :].cpu()
-            
-        if "z_score" in returns:
-            ch_p = torch.gather(P, 1, ch_carrier_freq)
-            z = (ch_p - split_channels_full_means[channel]) / split_channels_full_std[channel]
-            results[channel]["z_score"] = z[:, :num_filter_banks, :].cpu()
-            
-        if "freq" in returns:
+                ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = (
+                    global_carrier_amp,
+                    global_carrier_freq,
+                    global_carrier_phase,
+                )
+
             if sampling is not None:
-                results[channel]["freq"] = ch_carrier_freq_converted[:, :num_filter_banks, :].cpu()
-            else:
-                results[channel]["freq"] = (ch_carrier_freq[:, :num_filter_banks, :].cpu() + min_bin)
+                fl = freqs_lookup_tensor.to(ch_carrier_freq.device)
+                ch_carrier_freq_converted = fl[ch_carrier_freq + min_bin]
+
+            twx_sel = torch.gather(Twx_sub, 1, ch_carrier_freq)
+            need_amp = (
+                normalize_amplitudes
+                or ("amp" in returns)
+                or ("normalized_amp" in returns)
+                or ("normalized_amplitude" in returns)
+                or ("z_score" in returns)
+            )
+            if need_amp:
+                ch_p_raw = twx_sel.abs()
+                if need_psum:
+                    ch_p_norm = ch_p_raw / psum
+                ch_p = ch_p_norm if normalize_amplitudes else ch_p_raw
+
+            if ("phase" in returns) or ("phase_difference" in returns):
+                ch_ph = twx_sel.angle()
+
+            if "phase" in returns:
+                results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
+
+            if "phase_difference" in returns:
+                if carrier_channel is None:
+                    results[channel]["phase_difference"] = torch.zeros_like(
+                        ch_ph[:, :num_filter_banks, :]
+                    ).cpu()
+                else:
+                    results[channel]["phase_difference"] = (
+                        ((ch_ph - ch_carrier_phase) % (2 * torch.pi)).abs()
+                    )[:, :num_filter_banks, :].cpu()
+
+            if "amp" in returns:
+                results[channel]["amp"] = ch_p[:, :num_filter_banks, :].cpu()
+
+            if "normalized_amp" in returns or "normalized_amplitude" in returns:
+                if "normalized_amp" in returns:
+                    results[channel]["normalized_amp"] = ch_p_norm[:, :num_filter_banks, :].cpu()
+                if "normalized_amplitude" in returns:
+                    results[channel]["normalized_amplitude"] = ch_p_norm[:, :num_filter_banks, :].cpu()
+
+            if "z_score" in returns:
+                z = (ch_p - fmean) / fstd
+                results[channel]["z_score"] = z[:, :num_filter_banks, :].cpu()
+
+            if "freq" in returns:
+                if sampling is not None:
+                    results[channel]["freq"] = ch_carrier_freq_converted[:, :num_filter_banks, :].cpu()
+                else:
+                    results[channel]["freq"] = ch_carrier_freq[:, :num_filter_banks, :].cpu() + min_bin
+
+        del Twx_sub, psum, fmean, fstd
 
     return results
 
@@ -213,8 +232,11 @@ def _infer_blocks(
 
     if use_gpu and torch.cuda.is_available():
         torch.cuda.empty_cache()
-        total_mem = torch.cuda.get_device_properties(0).total_memory
-        available_mem = total_mem - torch.cuda.memory_allocated(0)
+        if hasattr(torch.cuda, "mem_get_info"):
+            available_mem, _ = torch.cuda.mem_get_info(0)
+        else:
+            total_mem = torch.cuda.get_device_properties(0).total_memory
+            available_mem = total_mem - torch.cuda.memory_allocated(0)
         mem_to_use = available_mem * buffer_fraction
     else:
         if use_gpu and is_mps_available():

@@ -2,7 +2,7 @@
 """
 Created on Mon Jun  1 21:54:44 2026
 
-@author: scoyl
+@author: coylelab
 """
 
 import cellstream

@@ -1,7 +1,7 @@
 """
 Created on Wed Jul 23 12:41:33 2025
 
-@author: smcoyle
+@author: coylelab
 """
 
 import matplotlib.pyplot as plt

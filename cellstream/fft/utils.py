@@ -62,8 +62,11 @@ def _infer_batch_size(
         dev_idx = 0
         if isinstance(device, torch.device) and device.index is not None:
             dev_idx = device.index
-        total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
-        available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
+        if hasattr(torch.cuda, "mem_get_info"):
+            available_mem, _ = torch.cuda.mem_get_info(dev_idx)
+        else:
+            total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
+            available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
         mem_to_use = available_mem * buffer_fraction
     else:
         if is_cuda and not torch.cuda.is_available():
@@ -156,6 +159,22 @@ def generate_fft_features(
 
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+
+    if device is not None:
+        from ..utils import get_compute_device, is_mps_available
+
+        dev_str = str(device).strip().lower()
+        if dev_str.startswith("cuda") and not torch.cuda.is_available():
+            fallback_dev = get_compute_device(use_gpu=True)
+            warnings.warn(
+                f"Requested device '{device}' is not available; falling back to '{fallback_dev}'."
+            )
+            device = str(fallback_dev)
+        elif dev_str.startswith("mps") and not is_mps_available():
+            warnings.warn(
+                f"Requested device '{device}' is not available; falling back to 'cpu'."
+            )
+            device = "cpu"
 
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
@@ -320,7 +339,7 @@ def generate_fft_features(
         "normalize_histogram": normalize_histogram,
         "max_bin": max_bin,
         "batch_size": batch_size,
-        "device": device,
+        "device": str(device) if device is not None else None,
         "fft_features_to_process": fft_features_to_process,
         "downsample_by": downsample_by,
         "return_timeseries": return_timeseries,

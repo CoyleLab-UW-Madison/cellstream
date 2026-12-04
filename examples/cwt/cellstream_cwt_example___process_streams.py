@@ -62,14 +62,15 @@ print("\nFirst few rows of extracted single-cell CWT trajectories:")
 print(df.head())
 
 # Display the zarr output information
+cells_group = crop_root["cells"] if "cells" in crop_root else crop_root
+cell_groups = list(cells_group.group_keys())
 print(f"\nGenerated Zarr store at: {crop_root.store.path}")
-print(f"Number of cells extracted into Zarr store: {len(list(crop_root.group_keys()))}")
+print(f"Number of cells extracted into Zarr store: {len(cell_groups)}")
 
 # Inspect the attributes attached to a specific cell
-cell_groups = list(crop_root.group_keys())
 if cell_groups:
     first_cell = cell_groups[0]
     print(f"\nAttributes attached to {first_cell} (includes extracted summary stats):")
-    for key, value in crop_root[first_cell].attrs.items():
+    for key, value in cells_group[first_cell].attrs.items():
         if str(key).startswith("extracted_"):
             print(f"  {key}: {value}")
