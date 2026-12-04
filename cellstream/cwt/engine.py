@@ -769,8 +769,9 @@ class CellStreamCWT(nn.Module):
         spec_buf = (
             torch.zeros((max_chunk, n_scales, n_fft), dtype=complex_dtype, device=x_2d.device)
             if psih_full is None
-            else None
+            else torch.empty((max_chunk, n_scales, n_fft), dtype=complex_dtype, device=x_2d.device)
         )
+        wx_buf = torch.empty((max_chunk, n_scales, n_fft), dtype=complex_dtype, device=x_2d.device)
 
         for start in range(0, n_traces, self.batch_chunk):
             end = min(start + self.batch_chunk, n_traces)
@@ -780,18 +781,17 @@ class CellStreamCWT(nn.Module):
                 chunk = chunk - chunk.mean(dim=-1, keepdim=True)
 
             xp, _, pad_left, _ = _pad_traces_2d(chunk, self.padtype)
+            cur_spec = spec_buf[:b_len]
+            wx_full = wx_buf[:b_len]
 
             if psih_full is None:
                 xh = torch.fft.rfft(xp, n=n_fft, dim=-1)
-                cur_spec = spec_buf[:b_len]
-                cur_spec[:, :, xh.shape[-1] :] = 0
-                cur_spec[:, :, : xh.shape[-1]] = xh.unsqueeze(1) * psih_pos.unsqueeze(0)
-                wx_full = torch.fft.ifft(cur_spec, n=n_fft, dim=-1)
+                torch.mul(xh.unsqueeze(1), psih_pos.unsqueeze(0), out=cur_spec[:, :, : xh.shape[-1]])
+                torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
             else:
                 xh = torch.fft.fft(xp, n=n_fft, dim=-1)
-                wx_full = torch.fft.ifft(
-                    xh.unsqueeze(1) * psih_full.unsqueeze(0), n=n_fft, dim=-1
-                )
+                torch.mul(xh.unsqueeze(1), psih_full.unsqueeze(0), out=cur_spec)
+                torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
 
             wx = wx_full if rpadded else wx_full[..., pad_left : pad_left + n_samples]
 
@@ -1008,8 +1008,10 @@ def cwt_subband_and_stats(
     spec_buf = (
         torch.zeros((max_chunk, n_total_scales, n_fft), dtype=complex_dtype, device=x_work.device)
         if psih_full is None
-        else None
+        else torch.empty((max_chunk, n_total_scales, n_fft), dtype=complex_dtype, device=x_work.device)
     )
+    wx_buf = torch.empty((max_chunk, n_total_scales, n_fft), dtype=complex_dtype, device=x_work.device)
+    mag_buf = torch.empty((max_chunk, n_total_scales, n_samples), dtype=real_dtype, device=x_work.device)
 
     for start in range(0, n_traces, chunk_sz):
         end = min(start + chunk_sz, n_traces)
@@ -1019,24 +1021,30 @@ def cwt_subband_and_stats(
             chunk = chunk - chunk.mean(dim=-1, keepdim=True)
 
         xp, _, pad_left, _ = _pad_traces_2d(chunk, padtype)
+        cur_spec = spec_buf[:b_len]
+        wx_full = wx_buf[:b_len]
+
         if psih_full is None:
             xh = torch.fft.rfft(xp, n=n_fft, dim=-1)
-            cur_spec = spec_buf[:b_len]
-            cur_spec[:, :, xh.shape[-1] :] = 0
-            cur_spec[:, :, : xh.shape[-1]] = xh.unsqueeze(1) * psih_pos.unsqueeze(0)
-            wx_full = torch.fft.ifft(cur_spec, n=n_fft, dim=-1)
+            torch.mul(xh.unsqueeze(1), psih_pos.unsqueeze(0), out=cur_spec[:, :, : xh.shape[-1]])
+            torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
         else:
             xh = torch.fft.fft(xp, n=n_fft, dim=-1)
-            wx_full = torch.fft.ifft(xh.unsqueeze(1) * psih_full.unsqueeze(0), n=n_fft, dim=-1)
+            torch.mul(xh.unsqueeze(1), psih_full.unsqueeze(0), out=cur_spec)
+            torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
 
         wx = wx_full[..., pad_left : pad_left + n_samples]
         twx_sub[start:end] = wx[:, s0:s1, :]
 
-        mag = wx.abs()
-        if power_sums is not None:
-            power_sums[start:end] = mag.sum(dim=1, keepdim=True)
+        mag = mag_buf[:b_len]
+        torch.abs(wx, out=mag)
         if full_means is not None and full_stds is not None:
-            full_means[start:end] = mag.mean(dim=1, keepdim=True)
-            full_stds[start:end] = mag.std(dim=1, keepdim=True)
+            std_c, mean_c = torch.std_mean(mag, dim=1, keepdim=True)
+            full_means[start:end] = mean_c
+            full_stds[start:end] = std_c
+            if power_sums is not None:
+                torch.mul(mean_c, float(n_total_scales), out=power_sums[start:end])
+        elif power_sums is not None:
+            torch.sum(mag, dim=1, keepdim=True, out=power_sums[start:end])
 
     return twx_sub, all_scales, power_sums, full_means, full_stds
