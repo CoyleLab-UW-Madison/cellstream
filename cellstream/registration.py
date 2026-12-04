@@ -974,13 +974,25 @@ def apply_shifts_to_volume_3d(
         grid = F.affine_grid(theta, (n_c, C, Z, H, W), align_corners=True)
         # Convert (n_c, Z, C, H, W) -> (n_c, C, Z, H, W)
         sub_nczhw = work[s:e].permute(0, 2, 1, 3, 4).float()
-        warped_nczhw = F.grid_sample(
-            sub_nczhw,
-            grid,
-            mode=interp_mode,
-            padding_mode=pad_mode,
-            align_corners=True,
-        )
+        try:
+            warped_nczhw = F.grid_sample(
+                sub_nczhw,
+                grid,
+                mode=interp_mode,
+                padding_mode=pad_mode,
+                align_corners=True,
+            )
+        except (NotImplementedError, RuntimeError):
+            if sub_nczhw.device.type == "mps":
+                warped_nczhw = F.grid_sample(
+                    sub_nczhw.cpu(),
+                    grid.cpu(),
+                    mode=interp_mode,
+                    padding_mode=pad_mode,
+                    align_corners=True,
+                ).to(work.device)
+            else:
+                raise
         warped_tzchw = warped_nczhw.permute(0, 2, 1, 3, 4)
         if not orig_dtype.is_floating_point:
             warped_tzchw = warped_tzchw.round().to(dtype=orig_dtype)

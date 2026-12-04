@@ -733,7 +733,8 @@ class CellStreamCWT(nn.Module):
 
         lead_shape = x.shape[:-1]
         n_samples = int(x.shape[-1])
-        real_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        use_f64 = (x.dtype == torch.float64) and (x.device.type != "mps")
+        real_dtype = torch.float64 if use_f64 else torch.float32
         complex_dtype = torch.complex128 if real_dtype == torch.float64 else torch.complex64
 
         x_2d = x.to(dtype=real_dtype).reshape(-1, n_samples)
@@ -840,12 +841,21 @@ def cwt(
         return_tensor = bool(astensor) and (is_input_tensor or device is not None)
 
     if is_input_tensor:
-        x_t = x if device is None else x.to(device=device)
+        if device is not None:
+            target_dev = torch.device(device)
+            if target_dev.type == "mps" and x.dtype == torch.float64:
+                x_t = x.to(dtype=torch.float32).to(device=target_dev)
+            else:
+                x_t = x.to(device=target_dev)
+        else:
+            x_t = x
     else:
         arr = np.asarray(x)
         if np.any(~np.isfinite(arr)):
             arr = np.where(np.isfinite(arr), arr, 0.0)
         target_dev = torch.device(device) if device is not None else torch.device("cpu")
+        if target_dev.type == "mps" and arr.dtype == np.float64:
+            arr = arr.astype(np.float32, copy=False)
         x_t = torch.as_tensor(arr, device=target_dev)
 
     if x_t.ndim < 1 or x_t.shape[-1] < 2:

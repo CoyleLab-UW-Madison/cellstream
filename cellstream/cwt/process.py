@@ -435,8 +435,10 @@ def process_cell(
     parent_mask: torch.Tensor = None,
     **kwargs
 ):
+    from ..utils import empty_device_cache, get_compute_device
+
     if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
 
     raw_keys = [k for k, v in cell_group.items() if hasattr(v, 'shape') and len(v.shape) >= 3 and k not in ['phase', 'mask', 'thumbnail']]
     
@@ -492,7 +494,7 @@ def process_cell(
         if raw_arr.ndim == 3:
             raw_arr = raw_arr.unsqueeze(1)
             
-        features = generate_cwt_image_cellstreams(raw_arr, use_gpu=(device=='cuda'), **kwargs)
+        features = generate_cwt_image_cellstreams(raw_arr, use_gpu=(str(device) != 'cpu'), **kwargs)
         
         target_group = cwt_group.require_group(rk)
         
@@ -565,8 +567,7 @@ def process_cell(
             
         processed_any = True
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_device_cache(device)
         
     return processed_any, df_rows
 
@@ -599,7 +600,9 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                     channel_outputs[i] = ["amp", "phase", "z_score", "phase_difference"]
             kwargs["channel_outputs"] = channel_outputs
             
-        use_gpu = kwargs.get("use_gpu", kwargs.get("device", 'cuda' if torch.cuda.is_available() else 'cpu') == 'cuda')
+        from ..utils import get_compute_device
+        default_dev = str(get_compute_device(use_gpu=True))
+        use_gpu = kwargs.get("use_gpu", kwargs.get("device", default_dev) != 'cpu')
         acq_meta = dict(store.attrs["acquisition"]) if "acquisition" in store.attrs and isinstance(store.attrs["acquisition"], dict) else None
         sampling = kwargs.get("sampling", None)
         if sampling is None and acq_meta and acq_meta.get("fs_hz"):

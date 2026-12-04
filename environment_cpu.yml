@@ -5,10 +5,9 @@ channels:
   - defaults
 dependencies:
   - python=3.10
-  # PyTorch CPU build & core scientific computing
+  # PyTorch CPU / Apple Silicon (MPS) build & core scientific computing
   - pytorch
   - torchvision
-  - cpuonly
   - numpy
   - pandas
   - pyarrow

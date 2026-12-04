@@ -455,8 +455,9 @@ def process_cell(
     **kwargs
 ):
     import torch
+    from ..utils import empty_device_cache, get_compute_device
     if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
 
     raw_keys = [k for k, v in cell_group.items() if hasattr(v, 'shape') and len(v.shape) >= 3 and k not in ['phase', 'mask', 'thumbnail']]
     
@@ -604,8 +605,7 @@ def process_cell(
             
         processed_any = True
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_device_cache(device)
         
     return processed_any, df_rows
 
@@ -630,7 +630,8 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         if image_tensor.dim() == 3:
             image_tensor = image_tensor.unsqueeze(1)
             
-        device = kwargs.get("device", 'cuda' if torch.cuda.is_available() else 'cpu')
+        from ..utils import get_compute_device
+        device = kwargs.get("device", str(get_compute_device(use_gpu=True)))
         acq_meta = dict(store.attrs["acquisition"]) if "acquisition" in store.attrs and isinstance(store.attrs["acquisition"], dict) else None
         sampling = kwargs.get("sampling", None)
         if sampling is None and acq_meta and acq_meta.get("fs_hz"):

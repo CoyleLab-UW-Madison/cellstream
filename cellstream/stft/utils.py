@@ -6,7 +6,14 @@ from tqdm.auto import tqdm
 import logging
 logger = logging.getLogger(__name__)
 
-from cellstream.utils import downsample, normalize_histogram as norm_hist, normalize_dims
+from cellstream.utils import (
+    downsample,
+    empty_device_cache,
+    get_compute_device,
+    is_mps_available,
+    normalize_dims,
+    normalize_histogram as norm_hist,
+)
 
 def query_stft_block(
     data,
@@ -30,35 +37,57 @@ def query_stft_block(
 
     hop_len = max(1, int(hop_length))
     BATCH_SIZE, C, T = data.shape
-    target_device = torch.device("cuda") if (use_gpu and torch.cuda.is_available()) else data.device
+    target_device = get_compute_device(use_gpu=True) if use_gpu else data.device
 
     split_channels = {}
     split_channels_full_power_sums = {}
     split_channels_full_means = {}
     split_channels_full_std = {}
 
-    window = torch_stft_kwargs.pop("window", None)
-    if window is None:
-        win_len = win_length if win_length is not None else n_fft
-        window = torch.hann_window(win_len, dtype=torch.float32, device=target_device)
-    else:
-        window = window.to(device=target_device, dtype=torch.float32)
+    raw_window = torch_stft_kwargs.pop("window", None)
+    win_len = win_length if win_length is not None else n_fft
+
+    def _make_window(dev: torch.device) -> torch.Tensor:
+        if raw_window is None:
+            return torch.hann_window(win_len, dtype=torch.float32, device=dev)
+        return raw_window.to(device=dev, dtype=torch.float32)
+
+    window = _make_window(target_device)
 
     T_out = None
     for channel in channel_outputs:
         input_data = data[:, channel, :].to(device=target_device, dtype=torch.float32)
-
-        Twx = torch.stft(
-            input_data,
-            n_fft=n_fft,
-            hop_length=hop_len,
-            win_length=win_length,
-            window=window,
-            center=True,
-            pad_mode="reflect",
-            return_complex=True,
-            **torch_stft_kwargs,
-        )
+        try:
+            Twx = torch.stft(
+                input_data,
+                n_fft=n_fft,
+                hop_length=hop_len,
+                win_length=win_length,
+                window=window,
+                center=True,
+                pad_mode="reflect",
+                return_complex=True,
+                **torch_stft_kwargs,
+            )
+        except (NotImplementedError, RuntimeError):
+            if target_device.type == "mps":
+                warnings.warn("MPS lacked an STFT kernel on this PyTorch build; falling back to CPU.")
+                target_device = torch.device("cpu")
+                window = _make_window(target_device)
+                input_data = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+                Twx = torch.stft(
+                    input_data,
+                    n_fft=n_fft,
+                    hop_length=hop_len,
+                    win_length=win_length,
+                    window=window,
+                    center=True,
+                    pad_mode="reflect",
+                    return_complex=True,
+                    **torch_stft_kwargs,
+                )
+            else:
+                raise
 
         if hop_len == 1:
             Twx = Twx[..., :T]
@@ -182,23 +211,18 @@ def _infer_blocks(
     hop_len = max(1, int(hop_length))
     T_eff = T if hop_len == 1 else max(1, (T // hop_len) + 1)
 
-    if use_gpu:
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                total_mem = torch.cuda.get_device_properties(0).total_memory
-                available_mem = total_mem - torch.cuda.memory_allocated(0)
-                mem_to_use = available_mem * buffer_fraction
-            else:
-                warnings.warn(
-                    "GPU not available, falling back to default block size of 10."
-                )
-                return 10
-        except ImportError:
-            warnings.warn("PyTorch not found, falling back to default block size of 10.")
-            return 10
+    if use_gpu and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        total_mem = torch.cuda.get_device_properties(0).total_memory
+        available_mem = total_mem - torch.cuda.memory_allocated(0)
+        mem_to_use = available_mem * buffer_fraction
     else:
+        if use_gpu and is_mps_available():
+            empty_device_cache("mps")
+        elif use_gpu:
+            warnings.warn(
+                "GPU not available, falling back to CPU/system-memory block sizing."
+            )
         try:
             import psutil
             available_mem = psutil.virtual_memory().available

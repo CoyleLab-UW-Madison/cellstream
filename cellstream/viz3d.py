@@ -283,9 +283,10 @@ def _raycast_rgba_volume_3d(
     device: Optional[str] = None,
 ) -> np.ndarray:
     """GPU/CPU-accelerated Beer-Lambert front-to-back raycast of an isotropic `(D, H, W, 3)` RGB + `(D, H, W)` alpha grid."""
+    from .utils import get_compute_device
+
     D, H, W = alpha_np.shape
-    dev_str = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
-    dev = torch.device(dev_str)
+    dev = get_compute_device(use_gpu=True, preferred=device)
 
     R = _camera_rotation_matrix(azimuth_deg=azimuth_deg, elevation_deg=elevation_deg).to(dev)
     vol_np = np.concatenate([np.moveaxis(rgb_np, -1, 0), alpha_np[np.newaxis, ...]], axis=0)
@@ -299,7 +300,14 @@ def _raycast_rgba_volume_3d(
 
     with torch.no_grad():
         grid = F.affine_grid(theta, (1, 4, S, S, S), align_corners=True)
-        rot_rgba = F.grid_sample(vol_rgba, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0]
+        try:
+            rot_rgba = F.grid_sample(vol_rgba, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0]
+        except (NotImplementedError, RuntimeError):
+            if dev.type == "mps":
+                dev = torch.device("cpu")
+                rot_rgba = F.grid_sample(vol_rgba.cpu(), grid.cpu(), mode="bilinear", padding_mode="zeros", align_corners=True)[0]
+            else:
+                raise
         rgb_rot = rot_rgba[:3]
         alpha_rot = rot_rgba[3].clamp(min=0.0)
 
@@ -739,8 +747,10 @@ def render_volumetric_wave_movie(
     else:
         raise ValueError(f"Expected 5D (T, Z, C, Y, X) or 4D (T, Z, Y, X) timeseries, got {arr.shape}")
 
+    from .utils import get_compute_device
+
     T, Z, H_raw, W_raw = vol_tzyx.shape
-    eff_device = device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+    eff_device = str(get_compute_device(use_gpu=True, preferred=device))
 
     if structural_zyx is not None:
         struct_raw = _coerce_3d_array(structural_zyx).astype(np.float32, copy=False)

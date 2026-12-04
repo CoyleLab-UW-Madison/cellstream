@@ -44,14 +44,14 @@ def profile_image_pixels(
     else:
         run_metadata['img'] = "Unknown Image Format"
 
-    from ..utils import normalize_dims
+    from ..utils import get_compute_device, normalize_dims
 
     img = normalize_dims(img, 1)
     if not img.is_floating_point():
         img = img.float()
         
     if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
         
     results = generate_fft_features(
         img,
@@ -163,8 +163,9 @@ def batch_profile_pixels(
     """
     Profiles pixels for a batch of images and aggregates them into a single DataFrame.
     """
+    from ..utils import empty_device_cache, get_compute_device
     if device is None and use_gpu is not None:
-        device = 'cuda' if (use_gpu and torch.cuda.is_available()) else 'cpu'
+        device = str(get_compute_device(use_gpu=bool(use_gpu)))
 
     run_metadata = locals().copy()
     all_data_frames = []
@@ -217,8 +218,7 @@ def batch_profile_pixels(
             logger.error(f"Error processing {fp_path.name}: {e}")
             
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_device_cache(device)
 
     if all_data_frames:
         if show_progress:

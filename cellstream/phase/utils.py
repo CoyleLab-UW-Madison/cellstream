@@ -153,8 +153,9 @@ def generate_phase_features(
     """
     from .analytic import phase_velocity, compute_ftle, generate_streamlines, generate_phase_colored_streamlines
 
+    from ..utils import empty_device_cache, get_compute_device
     if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
 
     if phase_features_to_process is None:
         phase_features_to_process = ['velocity', 'speed', 'ftle_forward', 'ftle_backward', 'winding_number']
@@ -253,7 +254,6 @@ def generate_phase_features(
     }
 
     # Free GPU memory if we used it
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_device_cache(device)
     
     return features

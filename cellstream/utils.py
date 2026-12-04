@@ -488,6 +488,138 @@ def hann_image_series(img,norm_histogram=False):
     hann_series=hann.view(T, 1, 1, 1)
     hann_img=img*hann_series
     return hann_img
+def is_mps_available() -> bool:
+    """Return True when Apple Silicon Metal Performance Shaders (`mps`) is available."""
+    try:
+        return bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+    except Exception:
+        return False
+
+
+def get_compute_device(use_gpu: bool = True, preferred=None) -> torch.device:
+    """
+    Resolve the active PyTorch compute device (`cuda` -> `mps` -> `cpu`).
+
+    If `preferred` is an explicit device string/object (other than `'auto'`), validates
+    availability and falls back cleanly rather than raising on machines without CUDA/MPS.
+    """
+    if preferred is not None and str(preferred).strip().lower() not in ("", "auto"):
+        req = torch.device(preferred)
+        if req.type == "cuda":
+            if torch.cuda.is_available():
+                return req
+            return torch.device("mps") if (use_gpu and is_mps_available()) else torch.device("cpu")
+        if req.type == "mps":
+            return req if is_mps_available() else torch.device("cpu")
+        return req
+
+    if not use_gpu:
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if is_mps_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def empty_device_cache(device=None) -> None:
+    """Release cached allocator blocks on CUDA and/or Apple MPS safely."""
+    dev_type = None if device is None else torch.device(device).type
+    if dev_type in (None, "cuda") and torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    if dev_type in (None, "mps") and is_mps_available():
+        try:
+            if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+
+
+def query_hardware_telemetry(use_gpu: bool = True) -> dict:
+    """
+    Query live accelerator availability (`CUDA` / `MPS` / `CPU`) and memory usage
+    (`VRAM`, `MPS` unified allocation, and system `RAM`).
+    """
+    cuda_ok = bool(torch.cuda.is_available())
+    mps_ok = is_mps_available()
+    has_gpu = bool(cuda_ok or mps_ok)
+
+    if use_gpu and cuda_ok:
+        active_backend = "cuda"
+    elif use_gpu and mps_ok:
+        active_backend = "mps"
+    else:
+        active_backend = "cpu"
+
+    cuda_name = None
+    vram_used = None
+    vram_total = None
+    if cuda_ok:
+        try:
+            cuda_name = str(torch.cuda.get_device_name(0))
+        except Exception:
+            cuda_name = "CUDA GPU"
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            vram_total = int(total_b)
+            vram_used = max(0, int(total_b) - int(free_b))
+        except Exception:
+            try:
+                props = torch.cuda.get_device_properties(0)
+                vram_total = int(props.total_memory)
+                vram_used = int(torch.cuda.memory_reserved(0))
+            except Exception:
+                pass
+
+    mps_name = None
+    mps_alloc = None
+    if mps_ok:
+        mps_name = "Apple Silicon GPU"
+        try:
+            if hasattr(torch, "mps"):
+                if hasattr(torch.mps, "driver_allocated_memory"):
+                    mps_alloc = int(torch.mps.driver_allocated_memory())
+                elif hasattr(torch.mps, "current_allocated_memory"):
+                    mps_alloc = int(torch.mps.current_allocated_memory())
+        except Exception:
+            mps_alloc = None
+
+    ram_used = 0
+    ram_total = 0
+    ram_avail = 0
+    ram_pct = 0.0
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        ram_total = int(vm.total)
+        ram_avail = int(vm.available)
+        ram_used = max(0, ram_total - ram_avail)
+        ram_pct = float(vm.percent)
+    except Exception:
+        pass
+
+    return {
+        "cuda_available": cuda_ok,
+        "cuda_device_name": cuda_name,
+        "mps_available": mps_ok,
+        "mps_device_name": mps_name,
+        "has_gpu": has_gpu,
+        "active_backend": active_backend,
+        "vram_used_bytes": vram_used,
+        "vram_total_bytes": vram_total,
+        "mps_allocated_bytes": mps_alloc,
+        "ram_used_bytes": ram_used,
+        "ram_total_bytes": ram_total,
+        "ram_avail_bytes": ram_avail,
+        "ram_percent": ram_pct,
+        "torch_version": str(torch.__version__),
+    }
+
+
 def get_auto_batch_size(
     tensor_shape,
     dtype=torch.float32,
@@ -516,6 +648,7 @@ def get_auto_batch_size(
         total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
         available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
     else:
+        empty_device_cache(device)
         available_mem = psutil.virtual_memory().available
         
     mem_to_use = available_mem * buffer_fraction

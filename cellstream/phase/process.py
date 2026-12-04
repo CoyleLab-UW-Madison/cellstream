@@ -83,8 +83,9 @@ def process_cell(
         **kwargs: Forwarded to ``generate_phase_features``
                   (ftle_integration_time, smooth_sigma, defect_window_size).
     """
+    from ..utils import empty_device_cache, get_compute_device
     if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = str(get_compute_device(use_gpu=True))
 
     if root_group is None:
         root_group = cell_group
@@ -278,8 +279,7 @@ def process_cell(
                         
             root_group.attrs.update({'phase_stats': attrs_update})
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_device_cache(device)
         
     return True, df_rows
 
