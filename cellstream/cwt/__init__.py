@@ -4,6 +4,17 @@ cellstream.cwt
 Continuous Wavelet Transform (CWT) processing and feature extraction.
 """
 
+from .engine import (
+    CellStreamCWT,
+    cwt,
+    cwt_scalebounds,
+    cwt_subband_and_stats,
+    freq_to_scale,
+    p2up,
+    parse_wavelet_spec,
+    process_scales,
+    scale_to_freq,
+)
 from .utils import (
     query_cwt_block,
     generate_cwt_image_cellstreams,
@@ -17,6 +28,15 @@ from .process import (
 )
 
 __all__ = [
+    "CellStreamCWT",
+    "cwt",
+    "cwt_scalebounds",
+    "cwt_subband_and_stats",
+    "freq_to_scale",
+    "p2up",
+    "parse_wavelet_spec",
+    "process_scales",
+    "scale_to_freq",
     "query_cwt_block",
     "generate_cwt_image_cellstreams",
     "extract_cwt_cellstreams",

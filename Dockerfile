@@ -23,7 +23,6 @@ RUN pip install \
     pandas \
     pyarrow \
     scipy \
-    cupy-cuda11x \
     matplotlib \
     tifffile \
     nd2 \
@@ -32,11 +31,10 @@ RUN pip install \
     rich \
     psutil \
     tomli \
-    ssqueezepy \
     pystackreg
 
 # Clone and install the cellstream repository
-ARG CELLSTREAM_BRANCH=cellstream2
+ARG CELLSTREAM_BRANCH=cellstream2-torch-cwt
 RUN git clone --branch ${CELLSTREAM_BRANCH} https://github.com/CoyleLab-UW-Madison/cellstream.git && \
     cd cellstream && \
     pip install -e .

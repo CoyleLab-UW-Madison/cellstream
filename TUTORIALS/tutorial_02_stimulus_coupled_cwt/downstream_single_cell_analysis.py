@@ -80,7 +80,6 @@ def ensure_cwt_zarr(zarr_path: Path) -> None:
 
     print(f"[Tutorial 02] {zarr_path} not found; running CWT (beta=6, carrier_channel=0)...")
     use_gpu = torch.cuda.is_available()
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
     img = load_image(str(IMG_PATH)).float()
     cwt_res = generate_cwt_image_cellstreams(
         img,

@@ -2,7 +2,7 @@
 
 Fast, PyTorch-accelerated digital signal processing, spectral restoration, and declarative workflows for single-cell and tissue microscopy.
 
-`cellstream` provides GPU/CPU-accelerated tools for extracting frequency-domain and time-frequency features from live-cell and 3D volumetric fluorescence microscopy data. Originally developed for [programmable reaction-diffusion systems](https://www.cell.com/cell/fulltext/S0092-8674(23)01339-9?uuid=uuid%3Ab0fd3eba-81d4-4a72-86ea-1f65d8adf288) and [genetically-encoded oscillator circuits](https://www.biorxiv.org/content/10.1101/2025.02.28.640587v1) (GEOs), its modular DSP core now scales seamlessly from 2D monolayer movies to multi-gigabyte 5D lightsheet time-series. Continuous wavelet transforms (CWT) build on the excellent [ssqueezepy](https://github.com/OverLordGoldDragon/ssqueezepy) package, and GPU acceleration is supported on CUDA and Apple Silicon (MPS) while remaining fully runnable on CPU.
+`cellstream` provides GPU/CPU-accelerated tools for extracting frequency-domain and time-frequency features from live-cell and 3D volumetric fluorescence microscopy data. Originally developed for [programmable reaction-diffusion systems](https://www.cell.com/cell/fulltext/S0092-8674(23)01339-9?uuid=uuid%3Ab0fd3eba-81d4-4a72-86ea-1f65d8adf288) and [genetically-encoded oscillator circuits](https://www.biorxiv.org/content/10.1101/2025.02.28.640587v1) (GEOs), its modular pure-PyTorch DSP core (FFT, CWT, STFT, Hilbert, temporal filtering, and wave-safe registration) scales seamlessly from 2D monolayer movies to multi-gigabyte 5D lightsheet time-series across CUDA, Apple Silicon (MPS), and CPU.
 
 ---
 

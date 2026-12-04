@@ -134,13 +134,6 @@ class TestFFTCropIntegration:
 
 class TestCWTCropIntegration:
 
-    @pytest.fixture(autouse=True)
-    def _skip_if_no_ssqueezepy(self):
-        try:
-            import ssqueezepy
-        except ImportError:
-            pytest.skip("ssqueezepy not installed")
-
     def test_default_no_crop(self, small_image, small_masks):
         """crop_zarrs=False (default) returns DataFrame only."""
         from cellstream.cwt.process import process_cwt_image_cellstreams

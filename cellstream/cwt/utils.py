@@ -23,7 +23,6 @@ Functions:
 
 import logging
 logger = logging.getLogger(__name__)
-import os
 import warnings
 import numpy as np
 from tqdm.auto import tqdm
@@ -31,6 +30,17 @@ import torch
 
 from ..utils import downsample, normalize_dims, normalize_histogram as norm_hist
 from ..analysis import extract_single_cell_data
+from .engine import cwt_subband_and_stats, p2up, process_scales, scale_to_freq
+
+
+def _select_cwt_device(use_gpu: bool, fallback_device: torch.device) -> torch.device:
+    if not use_gpu:
+        return fallback_device
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return fallback_device
 
 
 def query_cwt_block(
@@ -46,34 +56,35 @@ def query_cwt_block(
     sampling=None,
     freqs_lookup=None,
     freq_unit="hz",
-    **ssqueezepy_cwt_kwargs,
+    **cwt_kwargs,
 ):
     """
-    Process a block of data using CWT with selective outputs
+    Process a block of data using the pure-PyTorch CWT engine with selective outputs.
     Args:
         data: Input tensor of shape (N, C, T) where N=number of pixels, T=timepoints
-        outputs: Tuple of requested outputs ('amp', 'freq', 'phase')
         bank_method: describes how filterbanks will be constructed from the carrier signal
                 'max_pool' -> applies adaptive max pooling to collapse the scales down to num_filter_banks
                 'sort' -> take the top num_filter_banks amplitude peaks
         freq_unit: ``"hz"`` (default) or ``"mhz"``.
-        **kwargs: Forwarded to ssqueezepy.cwt
+        **cwt_kwargs: Wavelet/scale options (`wavelet`, `scales`, `nv`, `l1_norm`, `padtype`, `batch_chunk`).
     Returns:
         Dictionary of requested outputs
     """
-
-    # Force environment variable BEFORE import
-    gpu_active = bool(use_gpu and torch.cuda.is_available())
-    os.environ["SSQ_GPU"] = "1" if gpu_active else "0"
-    ssqueezepy_cwt_kwargs.pop("show_progress", None)
-    from ssqueezepy import cwt
+    cwt_kwargs.pop("show_progress", None)
 
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
     # Prepare shapes
     BATCH_SIZE, C, T = data.shape
-    target_device = torch.device("cuda") if gpu_active else data.device
+    target_device = _select_cwt_device(bool(use_gpu), data.device)
+
+    wavelet = cwt_kwargs.get("wavelet", "gmw")
+    scales_spec = cwt_kwargs.get("scales", "log-piecewise")
+    nv_val = cwt_kwargs.get("nv", 32)
+    l1_norm = cwt_kwargs.get("l1_norm", True)
+    padtype = cwt_kwargs.get("padtype", "reflect")
+    batch_chunk = cwt_kwargs.get("batch_chunk", 512)
 
     # prepare channel-specific containers
     split_channels = {}
@@ -81,25 +92,63 @@ def query_cwt_block(
     split_channels_full_means = {}
     split_channels_full_std = {}
 
-    for channel in channel_outputs:
-        # Compute CWT with forwarded parameters on target device
-        ch_in = data[:, channel, :].to(device=target_device, dtype=torch.float32)
-        Twx, scales = cwt(ch_in, **ssqueezepy_cwt_kwargs)
-        if isinstance(Twx, np.ndarray):
-            Twx = torch.tensor(Twx)
-        # Always compute full power sums for normalized outputs
-        split_channels_full_power_sums[channel] = Twx.abs().sum(
-            axis=1, keepdims=True
+    channels_to_compute = list(channel_outputs.keys())
+    if carrier_channel is not None and carrier_channel not in channel_outputs:
+        channels_to_compute.append(carrier_channel)
+
+    scales = None
+    for channel in channels_to_compute:
+        returns_ch = channel_outputs.get(channel, ())
+        need_power_sum = bool(
+            normalize_amplitudes
+            or ("normalized_amp" in returns_ch)
+            or ("normalized_amplitude" in returns_ch)
         )
-        if "z_score" in channel_outputs[channel]:
-            split_channels_full_means[channel] = Twx.abs().mean(axis=1, keepdims=True)
-            split_channels_full_std[channel] = Twx.abs().std(axis=1, keepdims=True)
-        Twx_sub = Twx[:, min_scale:max_scale, :].clone()
+        need_mean_std = bool("z_score" in returns_ch)
+
+        ch_in = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+        try:
+            Twx_sub, scales, psum, fmean, fstd = cwt_subband_and_stats(
+                ch_in,
+                min_scale=min_scale,
+                max_scale=max_scale,
+                need_power_sum=need_power_sum,
+                need_mean_std=need_mean_std,
+                wavelet=wavelet,
+                scales=scales_spec,
+                nv=nv_val,
+                l1_norm=l1_norm,
+                padtype=padtype,
+                batch_chunk=batch_chunk,
+            )
+        except (NotImplementedError, RuntimeError):
+            if target_device.type == "mps":
+                warnings.warn("MPS backend lacked a CWT FFT kernel; falling back to CPU.")
+                target_device = torch.device("cpu")
+                ch_in = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+                Twx_sub, scales, psum, fmean, fstd = cwt_subband_and_stats(
+                    ch_in,
+                    min_scale=min_scale,
+                    max_scale=max_scale,
+                    need_power_sum=need_power_sum,
+                    need_mean_std=need_mean_std,
+                    wavelet=wavelet,
+                    scales=scales_spec,
+                    nv=nv_val,
+                    l1_norm=l1_norm,
+                    padtype=padtype,
+                    batch_chunk=batch_chunk,
+                )
+            else:
+                raise
+
         split_channels[channel] = Twx_sub
+        if psum is not None:
+            split_channels_full_power_sums[channel] = psum
+        if fmean is not None and fstd is not None:
+            split_channels_full_means[channel] = fmean
+            split_channels_full_std[channel] = fstd
 
-    # Find max_scale channels along scale dimension
-
-    
     # Helper to extract carrier from a given channel
     def _extract_carrier(ch):
         amp = split_channels[ch].abs()
@@ -122,25 +171,23 @@ def query_cwt_block(
 
     results = {c: {} for c in range(C)}
 
-
     freqs_lookup_tensor = None
     if sampling is not None:
         if freqs_lookup is None:
-            wavelet = ssqueezepy_cwt_kwargs.get("wavelet", "gmw")
-            from ssqueezepy.experimental import scale_to_freq
-            from ssqueezepy import cwt
             fs = sampling["fs"]
             N = sampling["N"]
-            blank_series = np.ones(T)
-            _, scales = cwt(blank_series, **ssqueezepy_cwt_kwargs)
-            freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs).astype("float32")
+            if scales is None:
+                scales = process_scales(scales_spec, N=T, wavelet=wavelet, nv=nv_val)
+            freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs, padtype=padtype).astype("float32")
             if str(freq_unit).lower() == "mhz":
                 freqs_lookup = freqs_lookup * 1000.0
-        
+
         if isinstance(freqs_lookup, np.ndarray):
             freqs_lookup_tensor = torch.from_numpy(freqs_lookup)
         else:
             freqs_lookup_tensor = freqs_lookup
+
+    scale_offset = max(0, int(min_scale))
 
     for channel, returns in channel_outputs.items():
         if carrier_channel is None:
@@ -150,7 +197,7 @@ def query_cwt_block(
 
         if sampling is not None:
             fl = freqs_lookup_tensor.to(ch_carrier_freq.device)
-            ch_carrier_freq_converted = fl[ch_carrier_freq + min_scale]
+            ch_carrier_freq_converted = fl[ch_carrier_freq + scale_offset]
 
         P = split_channels[channel].abs()
         # Always compute normalized power if requested or if legacy flag is True
@@ -194,7 +241,7 @@ def query_cwt_block(
             if sampling is not None:
                 results[channel]["freq"] = ch_carrier_freq_converted[:, :num_filter_banks, :].cpu()
             else:
-                results[channel]["freq"] = (ch_carrier_freq[:, :num_filter_banks, :].cpu() + min_scale)
+                results[channel]["freq"] = (ch_carrier_freq[:, :num_filter_banks, :].cpu() + scale_offset)
 
     return results
 
@@ -203,7 +250,9 @@ def _infer_blocks(
     use_gpu,
     channel_outputs,
     buffer_fraction=0.5,
-    **ssqueezepy_cwt_kwargs,
+    min_scale=None,
+    max_scale=None,
+    **cwt_kwargs,
 ):
     """
     Infers the number of blocks to use for processing based on available memory.
@@ -211,23 +260,11 @@ def _infer_blocks(
     T, C, X, Y = img_shape
     total_pixels = X * Y
 
-    if use_gpu:
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                total_mem = torch.cuda.get_device_properties(0).total_memory
-                available_mem = total_mem - torch.cuda.memory_allocated(0)
-                mem_to_use = available_mem * buffer_fraction
-            else:
-                warnings.warn(
-                    "GPU not available, falling back to default block size of 10."
-                )
-                return 10
-        except ImportError:
-            warnings.warn("PyTorch not found, falling back to default block size of 10.")
-            return 10
+    if use_gpu and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        total_mem = torch.cuda.get_device_properties(0).total_memory
+        available_mem = total_mem - torch.cuda.memory_allocated(0)
+        mem_to_use = available_mem * buffer_fraction
     else:
         try:
             import psutil
@@ -241,52 +278,33 @@ def _infer_blocks(
             )
             return 10
 
+    cwt_kwargs.pop("show_progress", None)
+    wavelet = cwt_kwargs.get("wavelet", "gmw")
+    scales_spec = cwt_kwargs.get("scales", "log-piecewise")
+    nv_val = cwt_kwargs.get("nv", 32)
+    scales = process_scales(scales_spec, N=T, wavelet=wavelet, nv=nv_val)
+    num_scales = len(scales)
+    if min_scale is not None and max_scale is not None:
+        sub_scales = max(1, min(int(max_scale), num_scales) - max(0, int(min_scale)))
+    else:
+        sub_scales = num_scales
 
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
-    try:
-        from ssqueezepy import cwt
-        import torch
+    padded_T = p2up(T)[0]
+    batch_chunk = int(cwt_kwargs.get("batch_chunk", 512))
+    # Fixed sub-chunk FFT workspace inside `cwt_subband_and_stats`
+    chunk_workspace_bytes = batch_chunk * num_scales * padded_T * 8 * 2
+    usable_mem = max(mem_to_use - chunk_workspace_bytes, 64 * 1024 * 1024)
 
-        dummy_input = torch.zeros(T)
-        if use_gpu:
-            if torch.cuda.is_available():
-                dummy_input = dummy_input.to("cuda")
-            else:  # handles case where torch is installed but cuda not available
-                warnings.warn(
-                    "GPU not available, falling back to default block size of 10."
-                )
-                return 10
-        ssqueezepy_cwt_kwargs.pop("show_progress", None)
-        _, scales = cwt(dummy_input, **ssqueezepy_cwt_kwargs)
-        num_scales = len(scales)
-        
-        # ssqueezepy typically pads the sequence length to the next power of 2 internally for FFTs
-        padded_T = 2 ** int(np.ceil(np.log2(T)))
+    num_channels_to_process = max(1, len(channel_outputs))
+    # Per-pixel retained memory across channels (`Twx_sub` complex64 + abs/phase temporaries)
+    total_mem_per_pixel = (sub_scales * T * 8 * num_channels_to_process) + (sub_scales * T * 8)
 
-        # Memory for one pixel's CWT result inside ssqueezepy (complex64 -> 8 bytes)
-        mem_per_pixel_cwt = num_scales * padded_T * 8  
-        
-        num_channels_to_process = len(channel_outputs)
+    max_pixels_in_block = usable_mem / (total_mem_per_pixel + 1e-9)
+    if use_gpu and T > 1500:
+        max_pixels_in_block = min(max_pixels_in_block, 128 if T > 4000 else 512)
 
-        # CWT peak memory usage per pixel (approximate):
-        # 1. We compute CWT for one channel at a time: `mem_per_pixel_cwt * 2` (to account for PyTorch intermediate FFT arrays)
-        # 2. We keep a subset of scales (`Twx_sub`) for ALL channels in `split_channels`: roughly `num_scales * T * 8 * num_channels_to_process`
-        total_mem_per_pixel = (mem_per_pixel_cwt * 2) + (num_scales * T * 8 * num_channels_to_process)
-
-        # Max pixels we can process in a single block
-        max_pixels_in_block = mem_to_use / (total_mem_per_pixel + 1e-9)
-        if use_gpu and T > 1500:
-            max_pixels_in_block = min(max_pixels_in_block, 128 if T > 4000 else 512)
-
-        # How many blocks we need (minimum 1)
-        num_blocks = total_pixels / (max_pixels_in_block + 1e-9)
-        num_blocks = max(1, num_blocks)
-
-        return int(np.ceil(num_blocks))
-
-    except ImportError:
-        warnings.warn("ssqueezepy not found, falling back to default block size of 10.")
-        return 10
+    num_blocks = max(1.0, total_pixels / (max_pixels_in_block + 1e-9))
+    return int(np.ceil(num_blocks))
 
 def generate_cwt_image_cellstreams(
     img,
@@ -308,33 +326,31 @@ def generate_cwt_image_cellstreams(
     temporal_stride=1,
     detrend_window=None,
     freq_unit="hz",
-    **ssqueezepy_cwt_kwargs,
+    **cwt_kwargs,
 ):
     """
-    Process image in blocks with selective outputs and kwargs forwarding
+    Process image in blocks with selective outputs and kwargs forwarding.
     Args:
-        img: Input array (T, X, Y)
-        outputs:
+        img: Input array (T, X, Y) or (T, C, X, Y)
         return_timeseries: If True, adds the preprocessed timeseries to the results dictionary.
-        **kwargs: Forwarded to ssqueezepy.cwt
+        **cwt_kwargs: Wavelet/scale options (`wavelet`, `scales`, `nv`, `l1_norm`, `padtype`, `batch_chunk`).
     Returns:
-        Dictionary of requested outputs as numpy arrays
+        Dictionary of requested outputs as tensors
     """
-    # gpu environment setup for squeezepy
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
-    ssqueezepy_cwt_kwargs.pop("show_progress", None)
+    cwt_kwargs.pop("show_progress", None)
 
-    w_val = ssqueezepy_cwt_kwargs.get("wavelet", None)
+    w_val = cwt_kwargs.get("wavelet", None)
     if isinstance(w_val, str) and w_val.strip().startswith("("):
         import ast
         try:
-            ssqueezepy_cwt_kwargs["wavelet"] = ast.literal_eval(w_val.strip())
+            cwt_kwargs["wavelet"] = ast.literal_eval(w_val.strip())
         except Exception:
             pass
 
-    rich_progress = ssqueezepy_cwt_kwargs.pop("rich_progress", None)
-    rich_cell_name = ssqueezepy_cwt_kwargs.pop("rich_cell_name", "cell")
-    progress_cb = ssqueezepy_cwt_kwargs.pop("progress_cb", None)
+    rich_progress = cwt_kwargs.pop("rich_progress", None)
+    rich_sub_task = cwt_kwargs.pop("rich_sub_task", None)
+    rich_cell_name = cwt_kwargs.pop("rich_cell_name", "cell")
+    progress_cb = cwt_kwargs.pop("progress_cb", None)
     disable_tqdm = rich_progress is not None
     t_stride = max(1, int(temporal_stride))
 
@@ -410,7 +426,9 @@ def generate_cwt_image_cellstreams(
                 src.shape,
                 use_gpu=use_gpu,
                 channel_outputs=channel_outputs,
-                **ssqueezepy_cwt_kwargs,
+                min_scale=min_scale,
+                max_scale=max_scale,
+                **cwt_kwargs,
             )
             logger.info(f"Automatically determined block size: {blocks}")
 
@@ -434,22 +452,18 @@ def generate_cwt_image_cellstreams(
     freqs_lookup = None
     if sampling is not None:
         logger.info("Pre-computing CWT scale-to-frequency lookup table...")
-        wavelet = ssqueezepy_cwt_kwargs.get("wavelet", "gmw")
-        from ssqueezepy import cwt
-        from ssqueezepy.experimental import scale_to_freq
+        wavelet = cwt_kwargs.get("wavelet", "gmw")
+        scales_spec = cwt_kwargs.get("scales", "log-piecewise")
+        nv_val = cwt_kwargs.get("nv", 32)
+        padtype_val = cwt_kwargs.get("padtype", "reflect")
         fs = sampling["fs"]
         N = sampling["N"]
-        blank_series = np.ones(T)
-        _, scales = cwt(blank_series, **ssqueezepy_cwt_kwargs)
-        freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs).astype("float32")
+        scales = process_scales(scales_spec, N=T, wavelet=wavelet, nv=nv_val)
+        freqs_lookup = scale_to_freq(scales, wavelet=wavelet, N=N, fs=fs, padtype=padtype_val).astype("float32")
         if str(freq_unit).lower() == "mhz":
             freqs_lookup = freqs_lookup * 1000.0
 
     logger.info("Generating CWT cellstreams")
-    rich_progress = ssqueezepy_cwt_kwargs.pop("rich_progress", None)
-    rich_sub_task = ssqueezepy_cwt_kwargs.pop("rich_sub_task", None)
-    disable_tqdm = rich_progress is not None
-    rich_cell_name = ssqueezepy_cwt_kwargs.pop("rich_cell_name", "cell")
     
     if rich_progress:
         if rich_sub_task is not None:
@@ -496,7 +510,7 @@ def generate_cwt_image_cellstreams(
             sampling=sampling,
             freqs_lookup=freqs_lookup,
             freq_unit=freq_unit,
-            **ssqueezepy_cwt_kwargs,
+            **cwt_kwargs,
         )
         # Fill in preallocated tensors
         for c in channel_outputs:
@@ -548,7 +562,7 @@ def generate_cwt_image_cellstreams(
         "temporal_stride": t_stride,
         "freq_unit": freq_unit,
     }
-    for k, v in ssqueezepy_cwt_kwargs.items():
+    for k, v in cwt_kwargs.items():
         attrs[k] = v
 
     result["_attrs"] = attrs

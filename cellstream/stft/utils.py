@@ -257,8 +257,6 @@ def generate_stft_image_cellstreams(
     Returns:
         Dictionary of requested outputs as tensors
     """
-    # gpu environment setup for squeezepy
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
     progress_cb = torch_stft_kwargs.pop("progress_cb", None)
     rich_progress = torch_stft_kwargs.pop("rich_progress", None)
     rich_sub_task = torch_stft_kwargs.pop("rich_sub_task", None)

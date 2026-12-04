@@ -236,7 +236,6 @@ def run_headless_pipeline():
     """Execute the Tutorial 01 FFT + False-Color + CWT + single-cell pipeline from this folder."""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     use_gpu = torch.cuda.is_available()
-    os.environ["SSQ_GPU"] = "1" if use_gpu else "0"
     device = torch.device("cuda" if use_gpu else "cpu")
 
     print(f"[Tutorial 01] Loading {DATA_PATH.name} and {MASK_PATH.name}...")

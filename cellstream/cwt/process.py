@@ -53,26 +53,26 @@ def process_cwt_image_cellstreams(
     crop_kwargs=None,
     dataframe_output_path=None,
     min_area=None,
-    **ssqueezepy_cwt_kwargs,
+    **cwt_kwargs,
 ):
     """
     Full CWT-based processing pipeline for a single image stack and mask set.
     Generates a tidy pandas DataFrame containing extracted single-cell trajectories.
     """
     # Support 'min_mask_size' alias for 'min_area'
-    if "min_mask_size" in ssqueezepy_cwt_kwargs:
-        val = ssqueezepy_cwt_kwargs.pop("min_mask_size")
+    if "min_mask_size" in cwt_kwargs:
+        val = cwt_kwargs.pop("min_mask_size")
         if min_area is None:
             min_area = val
 
-    save_full_field = ssqueezepy_cwt_kwargs.pop("save_full_field", False)
-    save_raw_timeseries = ssqueezepy_cwt_kwargs.pop("save_raw_timeseries", False)
-    save_processed_timeseries = ssqueezepy_cwt_kwargs.pop("save_processed_timeseries", False)
-    rich_progress = ssqueezepy_cwt_kwargs.get("rich_progress", None)
-    z_policy = ssqueezepy_cwt_kwargs.pop("z_policy", "max")
-    acquisition_metadata = ssqueezepy_cwt_kwargs.pop("acquisition_metadata", None)
-    min_freq_mhz = ssqueezepy_cwt_kwargs.pop("min_freq_mhz", None)
-    max_freq_mhz = ssqueezepy_cwt_kwargs.pop("max_freq_mhz", None)
+    save_full_field = cwt_kwargs.pop("save_full_field", False)
+    save_raw_timeseries = cwt_kwargs.pop("save_raw_timeseries", False)
+    save_processed_timeseries = cwt_kwargs.pop("save_processed_timeseries", False)
+    rich_progress = cwt_kwargs.get("rich_progress", None)
+    z_policy = cwt_kwargs.pop("z_policy", "max")
+    acquisition_metadata = cwt_kwargs.pop("acquisition_metadata", None)
+    min_freq_mhz = cwt_kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = cwt_kwargs.pop("max_freq_mhz", None)
             
     image = normalize_dims(image, 1, z_policy=z_policy)
     
@@ -98,12 +98,12 @@ def process_cwt_image_cellstreams(
             max_freq_mhz=max_freq_mhz,
             fs_hz=sampling["fs"],
             n_frames=sampling.get("N", T),
-            wavelet=ssqueezepy_cwt_kwargs.get("wavelet", "gmw"),
-            nv=ssqueezepy_cwt_kwargs.get("nv", 32),
+            wavelet=cwt_kwargs.get("wavelet", "gmw"),
+            nv=cwt_kwargs.get("nv", 32),
         )
         
     if save_processed_timeseries:
-        ssqueezepy_cwt_kwargs["return_timeseries"] = True
+        cwt_kwargs["return_timeseries"] = True
 
     cwt_features = generate_cwt_image_cellstreams(
         image,
@@ -120,7 +120,7 @@ def process_cwt_image_cellstreams(
         channel_names=channel_names,
         channel_outputs=channel_outputs,
         sampling=sampling,
-        **ssqueezepy_cwt_kwargs,
+        **cwt_kwargs,
     )
     if acquisition_metadata is not None and isinstance(cwt_features.get("_attrs"), dict):
         cwt_features["_attrs"]["acquisition"] = acquisition_metadata
@@ -258,7 +258,7 @@ def process_cwt_image_cellstreams(
             if len(fast_cell_summary) > 0:
                 keys = list(crop_root["cells"].group_keys())
                 
-                rich_progress = ssqueezepy_cwt_kwargs.get("rich_progress")
+                rich_progress = cwt_kwargs.get("rich_progress")
                 attach_task = None
                 if ckw.get("show_progress", False):
                     if rich_progress is not None:

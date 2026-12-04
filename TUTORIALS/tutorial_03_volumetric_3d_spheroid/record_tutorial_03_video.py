@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 import warnings
 
-os.environ["SSQ_GPU"] = "1"
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("XDG_CONFIG_HOME", "/tmp/xdg_config")

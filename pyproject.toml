@@ -25,7 +25,6 @@ dependencies = [
     "nd2",
     "tqdm",
     "rich",
-    "ssqueezepy",
     "zarr",
     "pyarrow",
     "scipy",

@@ -1549,15 +1549,14 @@ def freq_mhz_to_cwt_scales(
 ) -> Tuple[int, int]:
     """
     Convert physical frequency bounds in mHz (`[min_freq_mhz, max_freq_mhz]`) into
-    `ssqueezepy.cwt` scale index bounds `(min_scale, max_scale)` for slicing `Twx[:, min_scale:max_scale, :]`.
+    CWT scale index bounds `(min_scale, max_scale)` for slicing `Twx[:, min_scale:max_scale, :]`.
     """
     if fs_hz is None or fs_hz <= 0 or n_frames is None or n_frames < 2:
         raise ValueError("Valid `fs_hz > 0` and `n_frames >= 2` are required to convert mHz to CWT scales.")
 
-    from ssqueezepy import cwt
-    from ssqueezepy.experimental import scale_to_freq
+    from .cwt.engine import process_scales, scale_to_freq
 
-    _, scales = cwt(np.ones(int(n_frames), dtype=np.float32), wavelet=wavelet, nv=int(nv))
+    scales = process_scales("log-piecewise", N=int(n_frames), wavelet=wavelet, nv=int(nv))
     freqs_hz = scale_to_freq(scales, wavelet=wavelet, N=int(n_frames), fs=float(fs_hz))
     freqs_mhz = np.asarray(freqs_hz, dtype=np.float64) * 1000.0
 
