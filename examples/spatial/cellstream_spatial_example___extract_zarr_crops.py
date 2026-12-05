@@ -1,45 +1,39 @@
 """
-Zarr Pipeline Step 1: Extract Crops
------------------------------------
-This script demonstrates how to decouple the raw data extraction from the 
-feature generation process. It loops over a folder of full-frame TIFFs and 
-their corresponding masks, and chops them up into independent per-cell Zarr 
-stores on disk.
+Zarr Pipeline Step 1: Extract Per-Cell Spatial Zarr Crops
 
-This is highly recommended for users with limited RAM or for datasets that 
-will be processed by multiple modules (FFT, CWT, Phase) to avoid re-cropping.
+Decouples raw image cropping from downstream spectral/phase transforms by
+slicing every segmented cell in `examples/images/` and `examples/masks/` into
+compact per-cell Zarr groups under `examples/zarr_crops/`.
 """
 
-import os
+from pathlib import Path
 from cellstream.spatial import process_folder_to_crop_zarrs
 
+HERE = Path(__file__).resolve().parent
+
+
 def main():
-    # Directories containing your raw TIFFs and masks
-    images_dir = "../images"
-    masks_dir = "../masks"
-    
-    # Where the Zarr stores will be saved
-    output_dir = "../zarr_crops"
-    
-    # We will name the extracted raw array "timeseries"
-    channel_name = "timeseries"
-    
-    if not os.path.exists(images_dir) or not os.path.exists(masks_dir):
-        print(f"Please ensure {images_dir}/ and {masks_dir}/ exist with your test images.")
+    images_dir = HERE.parent / "images"
+    masks_dir = HERE.parent / "masks"
+    output_dir = HERE.parent / "zarr_crops"
+
+    if not images_dir.is_dir() or not masks_dir.is_dir():
+        print(f"Expected input directories `{images_dir}` and `{masks_dir}` were not found.")
         return
 
     print("Starting Zarr crop extraction...")
     process_folder_to_crop_zarrs(
-        images_dir=images_dir,
-        masks_dir=masks_dir,
-        output_dir=output_dir,
-        channel_name=channel_name,
-        padding_fraction=0.1,  # Add 10% padding around bounding boxes
-        show_progress=True, 
-        min_mask_size=350      # Skip degenerate tiny masks
+        images_dir=str(images_dir),
+        masks_dir=str(masks_dir),
+        output_dir=str(output_dir),
+        channel_name="timeseries",
+        padding_fraction=0.1,  # 10% context margin around each cell's bounding box
+        show_progress=True,
+        min_mask_size=350,     # Exclude small debris masks (< 350 px)
     )
-    
-    print("\nExtraction complete! You can now run the FFT, CWT, or Phase scripts.")
+
+    print("\nExtraction complete! You can now run the FFT, CWT, or Phase crop scripts.")
+
 
 if __name__ == "__main__":
     main()

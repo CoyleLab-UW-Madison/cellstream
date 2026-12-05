@@ -1,11 +1,11 @@
 """
 cellstream.workflows.coupling
 
-Turnkey carrier-coupled CWT responder workflow (GLP1R / PKA / ERK archetype):
-- Wave-safe registration + 3D label mask warping
-- Auto-detected or epoch-defined perturbation split CWT
-- Hardware filter-turret phase compensation + signed cos(dphi) lock-in
-- Additive NONOSC noise-floor subtraction + control-calibrated responder tiers
+Carrier-coupled CWT responder workflow for multi-channel signaling experiments:
+- Wave-safe registration and label-mask warping
+- Auto-detected or epoch-defined pre/post perturbation split CWT
+- Hardware filter-turret phase compensation and signed `cos(dphi)` lock-in
+- Background noise-floor subtraction and control-calibrated responder tiers
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd

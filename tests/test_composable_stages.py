@@ -1,5 +1,5 @@
 """
-tests/test_milestone4_composable_stages.py
+tests/test_composable_stages.py
 
 Integration tests verifying composable Zarr-backed `.toml` pipeline stages,
 arbitrary `type = "custom"` Python hooks, seamless bridging to `cellstream.phase`

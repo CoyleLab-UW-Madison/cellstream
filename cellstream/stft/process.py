@@ -1,7 +1,8 @@
 """
 cellstream.stft.process
 
-High-level Continuous Wavelet Transform (STFT) processing pipelines.
+High-level Short-Time Fourier Transform (STFT) processing pipelines for
+tracking slow frequency drift and oscillatory amplitude across long recordings.
 """
 
 import logging
@@ -10,13 +11,10 @@ import os
 try:
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn
     from rich.console import Console
-    from rich.tree import Tree
-    from rich.table import Table
     console = Console()
     RICH_AVAILABLE = True
 except ImportError:
     RICH_AVAILABLE = False
-import torch
 import pandas as pd
 import numpy as np
 

@@ -7,7 +7,7 @@ Z-stack dimensionality handling, focus-weighting, and post-spectral 3D wave proj
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -101,6 +101,12 @@ def reduce_z_stack(
         raise ValueError(f"Expected 5D (T, Z, C, Y, X) tensor, got {tensor_5d.dim()}D.")
 
     policy = str(z_policy).lower()
+    if policy == "spectral_3d":
+        raise ValueError(
+            "z_policy='spectral_3d' is a post-spectral Z-projection policy (pass z_policy='keep' "
+            "during pixel loading, then project spectral maps with project_spectral_across_z or "
+            "generate_vocoder_features(..., z_policy='spectral_3d'))."
+        )
     if policy not in VALID_Z_POLICIES:
         raise ValueError(f"Unknown z_policy '{z_policy}'. Valid options: {VALID_Z_POLICIES}")
 

@@ -1,7 +1,7 @@
 """
 cellstream.workflows.volumetric_3d
 
-Turnkey 5D `(T, Z, C, Y, X)` volumetric light-sheet / confocal restoration,
+5D `(T, Z, C, Y, X)` volumetric light-sheet and confocal restoration pipeline:
 wave-safe 3D rigid registration `(dZ, dY, dX)`, lag-compensated wave extraction,
 anisotropic 3D iso-frequency domain segmentation, 4D `(z, y, x, f*)` tracking,
 empirical-null coupled burst calling, and offscreen 3D visualization.
@@ -25,7 +25,6 @@ from ..io import (
     write_to_zarr,
     write_unified_zarr,
 )
-from ..metadata import AcquisitionMetadata
 from ..registration import (
     apply_shifts_to_volume_3d,
     build_shifts_3d_dataframe,

@@ -1,12 +1,27 @@
-import torch
-import numpy as np
-import warnings
-import os
-from tqdm.auto import tqdm
-import logging
-logger = logging.getLogger(__name__)
+"""
+cellstream.stft.utils
 
-from cellstream.utils import (
+Block-streamed Short-Time Fourier Transform (STFT) feature extraction and
+carrier-locked multi-channel querying for non-stationary microscopy movies.
+
+Biological Concept: Sliding-Window Spectral Tracking
+----------------------------------------------------
+For multi-hour recordings where cellular oscillation frequencies drift across
+cell-cycle phases or pharmacological treatments, `generate_stft_image_cellstreams`
+slides a Hann window of length `n_fft` (frequency resolution `df = fs / n_fft`)
+in steps of `hop_length` frames across each pixel's trace, optionally subtracting
+a rolling baseline of `detrend_window` frames first to remove slow photobleaching
+or nuclear accumulation drift.
+"""
+
+import logging
+import warnings
+
+import numpy as np
+import torch
+from tqdm.auto import tqdm
+
+from ..utils import (
     downsample,
     empty_device_cache,
     get_compute_device,
@@ -14,6 +29,9 @@ from cellstream.utils import (
     normalize_dims,
     normalize_histogram as norm_hist,
 )
+
+logger = logging.getLogger(__name__)
+
 
 def query_stft_block(
     data,
@@ -32,6 +50,11 @@ def query_stft_block(
     freq_unit="hz",
     **torch_stft_kwargs,
 ):
+    """
+    Compute windowed STFT spectra on a `(N, C, T)` pixel block and extract
+    carrier-locked amplitude, normalized amplitude, z-score, phase, phase
+    difference (`[0, 2*pi)`), and dominant frequency across `num_filter_banks`.
+    """
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
 
@@ -293,19 +316,19 @@ def generate_stft_image_cellstreams(
     """
     Process image in blocks with selective outputs and kwargs forwarding
     Args:
-        img: Input array (T, X, Y) or (T, C, X, Y)
-        hop_length: STFT stride along time axis (1 keeps full temporal resolution).
+        img: Input array or tensor of shape `(T, Y, X)` or `(T, C, Y, X)`.
+        hop_length: STFT stride along time axis (`1` keeps full temporal resolution).
         detrend_window: Optional rolling-mean filter width (in frames) subtracted
             prior to STFT to remove slow baseline drift.
         freq_unit: ``"hz"`` (default) or ``"mhz"``.
         return_timeseries: If True, adds the preprocessed timeseries to the results dictionary.
-        **kwargs: Forwarded to torch.stft
+        **torch_stft_kwargs: Forwarded to `torch.stft`.
     Returns:
-        Dictionary of requested outputs as tensors
+        Dictionary of requested channel outputs as tensors, plus `"_attrs"` provenance metadata.
     """
     progress_cb = torch_stft_kwargs.pop("progress_cb", None)
     rich_progress = torch_stft_kwargs.pop("rich_progress", None)
-    rich_sub_task = torch_stft_kwargs.pop("rich_sub_task", None)
+    torch_stft_kwargs.pop("rich_sub_task", None)
     hop_len = max(1, int(hop_length))
 
     if channel_outputs is None:
@@ -323,7 +346,7 @@ def generate_stft_image_cellstreams(
 
     use_compact_stft = (downsample_by is None) and (not return_timeseries)
     if use_compact_stft:
-        from cellstream.utils import _normalize_compact_4d, compute_frame_norm_stats
+        from ..utils import _normalize_compact_4d, compute_frame_norm_stats
 
         src = _normalize_compact_4d(img, 1)
     else:
@@ -333,9 +356,6 @@ def generate_stft_image_cellstreams(
         if downsample_by is not None:
             logger.info(f"Downsampling image by {downsample_by} ...")
             src = downsample(src, downsample_by)
-
-    if sampling is not None:
-        pass
 
     if not use_compact_stft:
         if normalize_histogram is not False:
@@ -500,25 +520,28 @@ def generate_stft_image_cellstreams(
 
 
 def extract_stft_cellstreams(features, track_masks, nan_for_missing=False, time_chunk_size=64):
-    """extract single-cell trajectories using label_image tracks"""
-    from cellstream.utils import scatter_mean_std
+    """
+    Aggregate per-pixel STFT feature movies `(T_out, B, Y, X)` into single-cell
+    trajectories `(num_masks, B, T_out)` using 2D static or 3D tracked label masks
+    (label `0` corresponds to background).
+    """
+    from ..utils import scatter_mean_std
 
-    # reshape features
     if features.dim() == 3:
-        logger.info("3 channel image detected; unsqueezing C dimension...")
+        logger.info("Single-channel 3D (T, Y, X) tensor detected; adding singleton bank/channel axis...")
         features = features.unsqueeze(1)
-    T, C, X, Y = features.shape
+    T, C, Y, X = features.shape
     features_flat = features.reshape(T, C, -1)
 
     if not isinstance(track_masks, torch.Tensor):
         track_masks = torch.as_tensor(track_masks)
 
     if track_masks.dim() == 2:
-        masks_view = track_masks.reshape(1, 1, X * Y)
+        masks_view = track_masks.reshape(1, 1, Y * X)
     elif track_masks.dim() == 3:
-        masks_view = track_masks.reshape(T, 1, X * Y)
+        masks_view = track_masks.reshape(T, 1, Y * X)
     elif track_masks.dim() == 4:
-        masks_view = track_masks.reshape(T, -1, X * Y)
+        masks_view = track_masks.reshape(T, -1, Y * X)
     else:
         raise ValueError(f"Expected 2D, 3D, or 4D track_masks, got {track_masks.dim()}D.")
 

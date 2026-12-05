@@ -612,27 +612,6 @@ def compute_piecewise_coupled_cwt(
     }
 
 
-def _max_true_run(mask_1d: np.ndarray) -> Tuple[int, Optional[int]]:
-    """Return `(longest_true_run_len, first_start_index_of_longest_or_qualifying)`."""
-    if len(mask_1d) == 0:
-        return 0, None
-    best = 0
-    cur = 0
-    best_start = None
-    cur_start = 0
-    for i, val in enumerate(mask_1d):
-        if val:
-            if cur == 0:
-                cur_start = i
-            cur += 1
-            if cur > best:
-                best = cur
-                best_start = cur_start
-        else:
-            cur = 0
-    return best, best_start
-
-
 def _first_run_ge(mask_1d: np.ndarray, min_run: int) -> Optional[int]:
     cur = 0
     start = 0
@@ -985,8 +964,10 @@ def verify_coupled_bursts_with_null(
     n_null_shifts: int = 8,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """
-    Detect statistically significant in-phase coupled bursts in responder traces against
-    a carrier channel, calibrated against circular time-shift null surrogates for empirical FDR control.
+    Detect statistically significant in-phase coupled bursts in responder traces
+    against a carrier oscillation channel, calibrated against anti-phase channel
+    projections and synthetic band-limited Gaussian noise surrogates for empirical
+    false-discovery-rate (`fdr_alpha`) control.
     """
     tr = torch.as_tensor(np.asarray(traces) if not isinstance(traces, torch.Tensor) else traces).float()
     if tr.dim() != 3:
@@ -1014,7 +995,7 @@ def verify_coupled_bursts_with_null(
     car_tn = tr_aligned[:, car_idx, :].T    # (T, N)
 
     u_r, _, sig_r = _analytic_bandpass_and_noise(resp_tn, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
-    u_c, _, sig_c = _analytic_bandpass_and_noise(car_tn, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
+    u_c, _, _ = _analytic_bandpass_and_noise(car_tn, dt_s=dt_s, min_freq_mhz=min_freq_mhz, max_freq_mhz=max_freq_mhz)
 
     # Estimate per-cell carrier dominant frequency in mHz
     car_det = orthonormal_poly_detrend(car_tn, degree=1)

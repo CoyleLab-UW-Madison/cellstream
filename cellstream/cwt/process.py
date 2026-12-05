@@ -141,8 +141,8 @@ def process_cwt_image_cellstreams(
             
             num_cells, num_banks, T_len = means_np.shape
             
-            # --- FAST METADATA EXTRACTION ---
-            # Pre-compute temporal means instantly from the tensors for Zarr .attrs
+            # --- Per-Cell Summary Statistics for Zarr Attributes ---
+            # Pre-compute temporal means from tensors to attach onto Zarr cell groups
             temp_mean = means_np.mean(axis=-1)
             temp_std = stds_np.mean(axis=-1)
             for c_idx in range(num_cells):
@@ -151,8 +151,8 @@ def process_cwt_image_cellstreams(
                     fast_cell_summary.setdefault(c_idx, {})[f"{key}_mean"] = temp_mean[c_idx, b_idx].item()
                     fast_cell_summary[c_idx][f"{key}_std"] = temp_std[c_idx, b_idx].item()
             
-            # --- LONG DATAFRAME BUILD ---
-            # Grid of coordinates
+            # --- Tidy Long-Form DataFrame Assembly ---
+            # Build (cell_id, filter_bank, frame) coordinate grid
             cell_ids, bank_indices, frames = np.meshgrid(
                 np.arange(num_cells),
                 np.arange(num_banks),
@@ -435,6 +435,10 @@ def process_cell(
     parent_mask: torch.Tensor = None,
     **kwargs
 ):
+    """
+    Compute CWT features for a single cropped cell group inside a Zarr store,
+    writing per-channel CWT arrays under `<cell>/cwt` and returning `(processed, df_rows)`.
+    """
     from ..utils import empty_device_cache, get_compute_device
 
     if device is None:
@@ -449,22 +453,25 @@ def process_cell(
             
         found_subchannels = False
         any_processed = False
+        collected_rows = []
         for key in list(cell_group.keys()):
             subgroup = cell_group[key]
             if isinstance(subgroup, zarr.Group):
-                processed = process_cell(subgroup, force_recompute=force_recompute, device=device, parent_mask=top_mask, **kwargs)
-                if processed:
+                sub_res = process_cell(subgroup, force_recompute=force_recompute, device=device, parent_mask=top_mask, **kwargs)
+                sub_ok, sub_rows = sub_res if isinstance(sub_res, tuple) else (bool(sub_res), [])
+                if sub_ok:
                     any_processed = True
+                    collected_rows.extend(sub_rows)
                 found_subchannels = True
                 
         if not found_subchannels:
             logger.info(f"Skipping {cell_group.name}: No raw timeseries found.")
-        return any_processed
+        return any_processed, collected_rows
 
     cwt_group = cell_group.require_group('cwt')
     
     if not force_recompute and len(cwt_group.keys()) > 0:
-        return False
+        return False, []
 
     mask = None
     if 'mask' in cell_group:
@@ -572,6 +579,11 @@ def process_cell(
     return processed_any, df_rows
 
 def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
+    """
+    Process an existing Zarr store with CWT feature extraction across either all
+    per-cell spatial crops (`process_full_field=False`) or the full-field movie
+    (`process_full_field=True`), exporting a tidy summary table alongside the store.
+    """
     logger.info(f"Opening Zarr store: {zarr_path}")
     store = zarr.open(zarr_path, mode='a')
     

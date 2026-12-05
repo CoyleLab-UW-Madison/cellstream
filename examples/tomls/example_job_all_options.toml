@@ -1,8 +1,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # cellstream MASTER JOB CONFIGURATION REFERENCE
 #
-# Usage: cellstream run examples/example_job_all_options.toml
-#        cellstream run examples/example_job_all_options.toml --dry-run
+# Usage: cellstream run examples/tomls/example_job_all_options.toml
+#        cellstream run examples/tomls/example_job_all_options.toml --dry-run
 #
 # This file demonstrates ALL available job types and settings.
 # Commented-out lines show optional settings with their default values.
@@ -29,7 +29,7 @@ min_scale = 20                            # Minimum wavelet scale in frames
 max_scale = 180                           # Maximum wavelet scale in frames
 num_filter_banks = 1                      # Number of compressed scale banks
 crop_zarrs = true                         # Generate per-cell Zarr crop stores
-min_mask_size=200
+min_mask_size = 200                       # Skip small segmentation masks (< 200 px)
 # ── Optional CWT Settings (commented defaults) ──
 # bank_method = "max_pool"                # Scale compression: "max_pool" or "sort"
 # normalize_histogram = true              # Frame-wise zero-mean, unit-variance normalization
@@ -51,7 +51,7 @@ save_processed_timeseries = true         # Save pre-processed image to root Zarr
 type = "phase"
 # Note: When chained after CWT/FFT with crop_zarrs=true, 'input' is automatically
 # passed from the previous step. Specify 'input' explicitly only for standalone runs:
-# input = "D:/data/experiment_01/results/cell_crops.zarr"
+# input = "../results/cell_crops.zarr"
 
 ftle_integration_time = 20                # Time window T for Lyapunov exponent advection
 smooth_sigma = 1.0                        # 2D Gaussian spatial smoothing sigma for phase fields
@@ -79,10 +79,10 @@ carrier_index = 1                         # Carrier channel index
 # max_bin = 50                            # Maximum frequency bin to analyze
 # batch_size = "auto"                     # Spatial pixel batch size ('auto' or integer)
 fft_features_to_process = [
-  "full_amplitude", 
-  "normalized_amplitude", 
-  "z_score", 
-  #"phase"
+  "full_amplitude",
+  "normalized_amplitude",
+  "z_score",
+  "phase",
 ]
 
 

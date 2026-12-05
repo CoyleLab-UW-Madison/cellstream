@@ -1,30 +1,19 @@
 """
 cellstream.fft.process
 
-High-Level FFT-Based Image Processing Pipelines
+High-level FFT-based image and Zarr processing pipelines for single-cell
+oscillation profiling.
 
-@authors: coylelab
-
-This module defines the high-level interface for processing time-resolved
-microscopy images into per-cell frequency-domain feature summaries using the FFT.
-
-Functions:
-- process_image_cellstreams:
-    Main entry point for analyzing a single image and its segmentation masks.
-    Performs FFT extraction, frequency peak querying, mask thresholding,
-    and single-cell aggregation.
-
-- create_dataframe:
-    Converts aggregated feature statistics into a structured `pandas.DataFrame`
-    for export or modeling.
-
-- reshape_to_longform`:
-    Transforms wide-form DataFrame into tidy/long-form format for plotting or
-    statistical analysis.
-
-- process_folder_cellstreams`:
-    Batch-processes all compatible image/mask pairs in a directory.
-
+Functions
+---------
+- `process_image_cellstreams`:
+    Analyzes a single `(T, C, Y, X)` movie and segmentation mask set via FFT
+    feature extraction, carrier-locked peak querying, optional SNR/amplitude
+    mask thresholding, and single-cell aggregation.
+- `process_folder_cellstreams`:
+    Batch-processes all matching image/mask pairs in a directory.
+- `process_cell` / `process_zarr_store`:
+    Computes FFT features on cropped cell Zarr groups or full-field Zarr stores.
 """
 
 import logging
@@ -194,7 +183,7 @@ def process_image_cellstreams(
             else:
                 logger.warning(f" Feature '{queried_feature_key}' not found in queried_fft_features. Skipping threshold.")
 
-        logger.info("Extracting single-cell data...")
+    logger.info("Extracting single-cell data...")
     results = extract_single_cell_data(masks_dict, queried_fft_features, mean_image)
 
     logger.info("making dataframe...")
@@ -454,7 +443,10 @@ def process_cell(
     parent_mask = None,
     **kwargs
 ):
-    import torch
+    """
+    Compute FFT spectra and carrier-queried summaries for a single cell group
+    inside a Zarr store, returning `(processed, df_rows)`.
+    """
     from ..utils import empty_device_cache, get_compute_device
     if device is None:
         device = str(get_compute_device(use_gpu=True))
@@ -610,6 +602,10 @@ def process_cell(
     return processed_any, df_rows
 
 def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
+    """
+    Compute FFT features across all cropped cells (`process_full_field=False`) or
+    the full-field movie (`process_full_field=True`) of an existing Zarr store.
+    """
     logger.info(f"Opening Zarr store: {zarr_path}")
     store = zarr.open(zarr_path, mode='a')
     

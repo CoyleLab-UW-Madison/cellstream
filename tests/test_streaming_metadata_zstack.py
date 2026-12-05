@@ -1,7 +1,7 @@
 """
-tests/test_milestone1_streaming_metadata_zstack.py
+tests/test_streaming_metadata_zstack.py
 
-Tests for Milestone 1 (`cellstream2`):
+Tests for bounded-memory streaming, hardware metadata inspection, and Z-stack policies:
 - Pure-PyTorch `scatter_mean_std` & `nan_for_missing` track extraction
 - Hardware metadata inspection (OME-TIFF, ImageJ TIFF, mocked ND2 turret/stim/DMD/PFS)
 - 5D Z-stack policies & 3D out-of-phase post-spectral projection

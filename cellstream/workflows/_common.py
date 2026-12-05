@@ -1,4 +1,6 @@
 """
+cellstream.workflows._common
+
 Shared image/mask pairing and vectorized trace extraction helpers for workflows.
 """
 
@@ -7,7 +9,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -130,6 +132,8 @@ def extract_cell_traces_from_stack(
 
     if m_dev.dim() == 2:
         idx_flat = lut[m_dev.clamp(min=0, max=max_id).reshape(-1)]  # (H*W,)
+        # Route background (`0`) and unmapped pixels (`-1`) into throwaway bin `N`
+        # so a single vectorized scatter pass computes all `N` cell means at once.
         idx_safe = torch.where(idx_flat >= 0, idx_flat, N)
         src = img_4d.float().reshape(T * C, H * W)
         mean_tc, _ = scatter_mean_std(src, idx_safe, dim=-1, dim_size=N + 1, unbiased=False, empty_fill=float("nan"))

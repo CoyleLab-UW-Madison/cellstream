@@ -12,7 +12,11 @@ from .utils import scatter_mean_std
 
 def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     """
-    Aggregate per-pixel features into per-cell statistics using segmentation masks.
+    Aggregate per-pixel feature maps `(F, C, Y, X)` or `(C, Y, X)` into per-label
+    spatial means and standard deviations using 2D integer segmentation masks.
+
+    Note: Label `0` (`cell_id == 0` in `create_dataframe`) represents background
+    pixels outside segmented cells (`label >= 1`).
     """
     # Get spatial dimensions from first feature
     first_feat = feature_maps[list(feature_maps.keys())[0]]

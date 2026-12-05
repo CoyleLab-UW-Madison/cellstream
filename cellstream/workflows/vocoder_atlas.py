@@ -1,12 +1,12 @@
 """
 cellstream.workflows.vocoder_atlas
 
-Turnkey stem-cell / syncytial Phase Vocoder & 2D (MinD, MinE) manifold workflow
-(`stemcellcodes` / `h9_vocoder_work` / `bewo_fusion_vocoder` archetype):
-- Sub-bin Phase Vocoder + harmonic lock + optional 3D Z-stack spectral projection
-- Iso-frequency node-bridged single-cell segmentation
-- 2D (D, E) -> Freq reference manifold fitting and exact additive dF decomposition
-- Crofton cell geometry + aclonal spatial coherence C_nc and lengthscale r_1/2
+Multi-cellular Phase Vocoder, iso-frequency domain segmentation, and 2D
+stoichiometry-to-frequency manifold workflow:
+- Sub-bin Phase Vocoder with harmonic lock and optional 3D Z-stack spectral projection
+- Iso-frequency node-bridged oscillatory domain segmentation
+- 2D `(D, E) -> Frequency` reference manifold fitting and additive `dF` decomposition
+- Crofton boundary geometry and aclonal spatial coherence (`C_nc`, `r_1/2`)
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-import torch
 
 from ..compartments import (
     compute_spatial_coherence_and_geometry,

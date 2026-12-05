@@ -1,7 +1,7 @@
 """
-tests/test_milestone3_volumetric_3d_and_viz3d.py
+tests/test_volumetric_3d_and_viz3d.py
 
-Integration and unit tests for Milestone 3:
+Integration and unit tests for 5D volumetric restoration, 3D domain tracking, and 3D visualization:
 - Flamingo SPIM sequence metadata, incomplete-scan skipping, and bounded 5D `MovieStream`
 - Dark-offset estimation, 3D tissue bbox auto-crop, and XY pooling
 - Wave-safe 3D `(dZ, dY, dX)` rigid registration & 3D nearest-neighbor label mask warping

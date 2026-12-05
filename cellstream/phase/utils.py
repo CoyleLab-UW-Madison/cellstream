@@ -7,12 +7,15 @@ and unified phase-field feature generation (defects, velocity, FTLE).
 
 import torch
 import torch.nn.functional as F
-import numpy as np
 from tqdm.auto import tqdm
 
 def winding_number(phase_img, n=5, mode="replicate", row_blocks=1, device='cpu', disable_tqdm=False):
     """
-    Compute winding number (topological charge) in local windows.
+    Compute the topological winding number (charge) around each pixel's `n x n`
+    clockwise perimeter:
+        $W = \\frac{1}{2\\pi} \\oint \\mathrm{wrap}(\\Delta\\phi)$
+    Spiral wave cores (phase singularities) appear as integer $+1$ or $-1$
+    topological charges, whereas smooth traveling plane waves evaluate to $0$.
     """
     assert n % 2 == 1, "Window size n must be odd"
     pad = n // 2
@@ -241,7 +244,7 @@ def generate_phase_features(
     if rich_progress and own_task and task:
         rich_progress.remove_task(task)
 
-    # Store processing parameters for reproducibility (P3)
+    # Store processing parameters for reproducibility
     features['_attrs'] = {
         'smooth_sigma': smooth_sigma,
         'ftle_integration_time': ftle_integration_time,

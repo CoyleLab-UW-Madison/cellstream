@@ -1,7 +1,13 @@
+# Tutorial 04 — Declarative 22-Hour Streaming & STFT FM-Tracking Pipeline
+# Run from inside TUTORIALS/tutorial_04_long_timeseries_fm_tracking/:
+#   cellstream run tutorial_04_pipeline.toml
+# (First run `python prepare_tutorial_04_data.py` if `u2os_nls_minde_22h.ome.tif` does not yet exist.)
+
 [pipeline]
 name = "tutorial_04_22h_fm_tracking"
 stop_on_error = true
 
+# Step 1: Stream and spatially downsample the 22-hour OME-TIFF into a chunked Zarr workspace
 [[jobs]]
 name = "ingest_22h_movie"
 type = "ingest"
@@ -9,6 +15,7 @@ images = "u2os_nls_minde_22h.ome.tif"
 downsample_by = 0.5
 output = "outputs/toml_run/zarr"
 
+# Step 2: Scan rolling 6-minute windows across 22 hours to map active oscillatory episodes
 [[jobs]]
 name = "scout_windowed_vocoder"
 type = "windowed_vocoder"
@@ -18,6 +25,7 @@ carrier_channel = 0
 min_freq_mhz = 10.0
 max_freq_mhz = 62.0
 
+# Step 3: High-pass detrended (`detrend_window = 15` frames) STFT to track slow FM drift
 [[jobs]]
 name = "gpu_stft_transform"
 type = "stft"
@@ -31,6 +39,7 @@ normalize_histogram = false
 mean_center = true
 use_gpu = true
 
+# Step 4: Custom summary report and multi-panel heatmap figure
 [[jobs]]
 name = "report_fm_modulation_and_flashes"
 type = "custom"

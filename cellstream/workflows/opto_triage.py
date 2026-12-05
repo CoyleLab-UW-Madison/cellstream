@@ -1,11 +1,14 @@
 """
 cellstream.workflows.opto_triage
 
-Turnkey optogenetic DMD stimulation triage workflow (OptoMinDE archetype):
-- Bounded streaming / high-speed striding via MovieStream
-- Wave-safe 60s block-median drift check & warp
-- DMD ROI rasterization & IN_ROI / OUT_ROI / DARK_CONTROL partitioning
-- Piecewise constant-light Phase Vocoder spectral comparison & 10-state classifier
+Optogenetic DMD stimulation response and triage workflow:
+- Bounded streaming and temporal striding via `MovieStream`
+- Wave-safe block-median drift screening and warp
+- DMD ROI rasterization and `IN_ROI` / `OUT_ROI` / `DARK_CONTROL` partitioning
+- Piecewise PRE / ON / POST Phase Vocoder comparison and 10-state phenotype classification
+  (`SHORT_PRE_NO_BASELINE`, `NO_PRE_OR_ON_WAVES`, `WAVE_SILENCE`, `AM_DROP_FM_SPEEDUP`,
+   `AM_ATTENUATION`, `FM_SLOWDOWN`, `FM_SPEEDUP`, `WAVE_AWAKEN_CARGO`,
+   `LOCALIZATION_ONLY`, `NO_CLEAR_EFFECT`)
 """
 
 from __future__ import annotations

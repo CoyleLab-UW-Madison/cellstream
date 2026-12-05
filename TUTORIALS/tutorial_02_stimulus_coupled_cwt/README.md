@@ -6,7 +6,7 @@ This tutorial uses the registered stimulus dataset `timeseries_for_cwt.tif` (`26
 
 ## Contents
 
-- `tutorial_02_stimulus_coupled_cwt.mp4` — Call-and-Response GUI tutorial video (`1920×1080`, 30 fps)
+- `tutorial_02_stimulus_coupled_cwt.mp4` — Guided GUI tutorial video (`1920×1080`, 30 fps)
 - `timeseries_for_cwt.tif` & `timeseries_masks_for_cwt.tif` — Symlinks to the 3-channel movie and dynamic track masks
 - `downstream_single_cell_analysis.py` — Post-GUI (or standalone) single-cell extraction producing time-course curves, fold-change summaries, and a 4-panel deep-dive figure (+ `--gui` interactive launcher)
 - `tutorial_02_pipeline.toml` & `tutorial_02_hooks.py` — Declarative CLI pipeline (`ingest` → `coupled_cwt` → pixelwise `cwt` with `beta=6` → `custom` report hook)

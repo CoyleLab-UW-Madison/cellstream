@@ -1,7 +1,20 @@
 """
 cellstream.filters
 
-Time-domain filtering utilities for image timeseries.
+Windowed-sinc Finite Impulse Response (FIR) temporal filters (low-pass,
+high-pass, and band-pass) for fluorescence microscopy time-series.
+
+Frequency Units Convention
+--------------------------
+`cutoff_freq`, `low_cutoff`, and `high_cutoff` are specified as **fractions of
+the Nyquist frequency** (`f_nyquist = fs_hz / 2 = 1 / (2 * dt_s)`), so valid
+cutoffs lie strictly in `(0.0, 1.0)`:
+
+    cutoff_freq = f_hz / (fs_hz / 2) = 2.0 * f_hz * dt_s
+
+Example: if frames are acquired every `dt_s = 5.0 s` (`fs_hz = 0.20 Hz`,
+Nyquist = `0.10 Hz = 100 mHz`), then a `20 mHz` (`0.020 Hz`) oscillation has
+`cutoff_freq = 20.0 / 100.0 = 0.20`.
 """
 
 import torch
@@ -11,7 +24,14 @@ from .utils import normalize_dims
 
 def create_ir_filter(cutoff_freq, high_pass=False, window_size=101):
     """
-    Create a sinc impulse response filter natively in PyTorch.
+    Create a Hamming-windowed sinc FIR impulse response filter in PyTorch.
+
+    Args:
+        cutoff_freq: Cutoff frequency in normalized Nyquist units `(0.0, 1.0)`,
+            equal to `2 * f_hz * dt_s`.
+        high_pass: If False (default), returns a low-pass filter; if True, uses
+            spectral inversion (`delta - low_pass`) to return a high-pass filter.
+        window_size: Odd filter tap length in frames (larger = sharper roll-off).
     """
     if not isinstance(cutoff_freq, torch.Tensor):
         cutoff_freq = torch.as_tensor(cutoff_freq, dtype=torch.float32)
@@ -38,8 +58,9 @@ def create_ir_filter(cutoff_freq, high_pass=False, window_size=101):
 
 def create_bandpass_filter(low_cutoff, high_cutoff, window_size=101):
     """
-    Create a bandpass impulse response filter natively in PyTorch
-    by subtracting two normalized low-pass sinc filters.
+    Create a Hamming-windowed sinc bandpass FIR filter by subtracting two
+    DC-normalized low-pass responses (`low_cutoff`, `high_cutoff` in `(0.0, 1.0)`
+    normalized Nyquist units `2 * f_hz * dt_s`).
     """
     if not isinstance(low_cutoff, torch.Tensor):
         low_cutoff = torch.as_tensor(low_cutoff, dtype=torch.float32)
@@ -83,7 +104,8 @@ def create_bandpass_filter(low_cutoff, high_cutoff, window_size=101):
 
 def apply_fir_filter(image, impulse_response, batch_size='auto'):
     """
-    Apply a FIR filter along the time axis of an image tensor (T, C, X, Y).
+    Convolve a 1D FIR `impulse_response` along the temporal axis (`dim=0`) of a
+    `(T, C, Y, X)` microscopy movie in memory-bounded pixel batches.
     """
     from .utils import get_auto_batch_size
     image = normalize_dims(image, 1)

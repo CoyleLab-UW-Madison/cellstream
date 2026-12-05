@@ -1,8 +1,8 @@
 """
-tests/test_milestone2_workflows_and_toml.py
+tests/test_workflows_and_toml.py
 
-Integration tests verifying Milestone 2 workflows (GLP1R coupling, OptoMinDE DMD triage,
-StemCell Phase Vocoder + 2D manifold, NLS Wave Navigator + 5D Z-stack spectral_3d projection)
+Integration tests verifying end-to-end workflows (carrier-coupled CWT, optogenetic DMD triage,
+Phase Vocoder + 2D manifold, Wave Navigator + 5D Z-stack `spectral_3d` projection)
 executed declaratively through `.toml` runner configs, CLI presets, and MCP tools.
 """
 
@@ -84,7 +84,7 @@ def test_wave_safe_registration_and_mask_warping():
     assert abs(float(ys_end.mean()) - 14.0) < 0.6
     assert abs(float(xs_end.mean()) - 14.0) < 0.6
 
-    # Also test WAVE_SAFE entrypoint on legacy wrapper (full-res & downsampled compact uint16 + temporal block)
+    # Also test WAVE_SAFE entrypoint on register_and_transform_image_timeseries (full-res & downsampled uint16)
     stack_u16 = np.clip(stack, 0, 65535).astype(np.uint16)
     reg2, sh2 = register_and_transform_image_timeseries(
         stack_u16,
@@ -108,7 +108,7 @@ def test_wave_safe_registration_and_mask_warping():
     assert abs(float(np.median(sh_ds[15:, 0])) - true_dy) < 0.55
 
 
-def test_workflow1_glp1r_coupling_via_toml(tmp_path):
+def test_glp1r_coupling_via_toml(tmp_path):
     T, C, H, W = 64, 3, 24, 24
     dt_s = 4.0
     t = np.arange(T, dtype=np.float32) * dt_s
@@ -198,7 +198,7 @@ type = "coupling"
     assert bool(tr["artifact_mask"][17]) is True
 
 
-def test_workflow2_opto_dmd_triage_preset_toml(tmp_path):
+def test_opto_dmd_triage_preset_toml(tmp_path):
     T, C, H, W = 48, 1, 32, 32
     dt_s = 4.0
     t = np.arange(T, dtype=np.float32) * dt_s
@@ -256,7 +256,7 @@ epochs_override = [
     assert row["in_roi_px"] > 0 and row["dark_px"] > 0
 
 
-def test_workflow3_stemcell_vocoder_and_manifold_via_toml(tmp_path):
+def test_stemcell_vocoder_and_manifold_via_toml(tmp_path):
     T, C, H, W = 48, 2, 32, 32
     dt_s = 4.0
     t = np.arange(T, dtype=np.float32) * dt_s
@@ -327,7 +327,7 @@ type = "vocoder"
     assert np.isfinite(cells_df["c_aclonal"]).any()
 
 
-def test_workflow4_wave_navigator_isochrons_5d_zstack_cli_and_mcp(tmp_path, capsys):
+def test_wave_navigator_isochrons_5d_zstack_cli_and_mcp(tmp_path, capsys):
     # 5D volumetric Z-stack (T, Z, C, Y, X) where Z=0 and Z=2 are out-of-phase in one cell!
     T, Z, C, H, W = 48, 3, 2, 24, 24
     dt_s = 4.0

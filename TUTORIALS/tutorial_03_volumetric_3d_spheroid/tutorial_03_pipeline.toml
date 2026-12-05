@@ -11,6 +11,7 @@ responder_channel = 0      # C01 (488 nm): ERK-KTR reporter (cytoplasmic/nuclear
 min_freq_mhz = 33.0
 max_freq_mhz = 46.5
 
+# Step 1: Ingest 5D SPIM folder, subtract dark offset, and crop tightly around the spheroid
 [[jobs]]
 type = "ingest"
 z_policy = "keep"
@@ -19,20 +20,24 @@ margin_xy_px = 12
 dark_offset_percentile = 1.0
 pool_xy = 1
 
+# Step 2: Wave-safe 3D (dZ, dY, dX) drift correction using 30 s block medians
 [[jobs]]
 type = "register"
 reg_channel = 0
 temporal_block_s = 30.0
 upsample_factor = 6
 
+# Step 3: Fourier sub-frame alignment compensating sequential Z-sweep channel lag
 [[jobs]]
 type = "lag_align"
 align_to_channel = 0
 
+# Step 4: Volumetric Phase Vocoder across all Z planes
 [[jobs]]
 type = "vocoder"
 z_policy = "keep"
 
+# Step 5: Anisotropic 3D iso-frequency cellular domain segmentation
 [[jobs]]
 type = "segment_domains"
 z_thresh = 4.5
@@ -40,6 +45,7 @@ freq_cliff_mhz = 2.0
 node_bridge_um = 1.8
 min_voxels = 18
 
+# Step 6: Empirical-null-calibrated coupled responder burst detection
 [[jobs]]
 type = "coupled_cwt"
 coupling_mode = "burst_null"
@@ -48,6 +54,7 @@ fdr_alpha = 0.05
 min_burst_cycles = 4.0
 save_wave_channels = false
 
+# Step 7: Offscreen 3D raycast, cutaway wedge, and wave-playback montages
 [[jobs]]
 type = "viz3d"
 modes = ["showcase", "cutaway", "smoked_glass", "fm_wave_cutaway", "responder_wave_cutaway"]
@@ -58,6 +65,7 @@ cutaway_deg = 90.0
 wave_cmap = "coolwarm_heated"
 max_grid_size = 160
 
+# Step 8: Custom cohort summary table and 4-panel figure
 [[jobs]]
 type = "custom"
 callable = "./tutorial_03_hooks.py:summarize_3d_drift_and_erk_architecture"

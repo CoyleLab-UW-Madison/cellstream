@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -101,9 +101,12 @@ def apply_manifold_demodulation(
     out_prefix: str = "dF",
 ) -> pd.DataFrame:
     """
-    Evaluate a fitted reference manifold on `df` to produce the exact additive
-    decomposition `(F - F_eq) == dF_stoich + dF_manifold`, along with
-    `log2_ED`, `clock_offset`, and `stoich_tilt`.
+    Evaluate a fitted 2D stoichiometry-to-frequency reference manifold on `df`
+    to decompose each cell/domain's frequency shift `(F - F_eq)` into:
+      - `dF_stoich = F_ref(D, E) - F_eq` (intrinsic shift explained by protein
+        expression levels / stoichiometry `log2(E / D)`), and
+      - `dF_manifold = F - F_ref(D, E)` (extrinsic residual shift from spatial
+        coupling, geometry, or perturbation).
     """
     out = df.copy()
     if out.empty:
@@ -295,9 +298,13 @@ def classify_fm_states_and_slow_mod(
     slow_band_period_min: Tuple[float, float] = (25.0, 130.0),
 ) -> Dict[str, Any]:
     """
-    Measure intranuclear slow-FM modulation metrics and classify frames into
-    5 Markov states:
-    `0: Quiet`, `1: Phase1_Flat`, `2: Phase2_Throb`, `3: Phase3_Flash`, `4: Phase4_Div`.
+    Measure slow frequency-modulation metrics and classify temporal windows into
+    five dynamical regimes:
+      - `0: Quiet`       — sub-threshold oscillatory amplitude
+      - `1: Phase1_Flat` — steady oscillation with low frequency drift
+      - `2: Phase2_Throb`— active frequency modulation / period variability
+      - `3: Phase3_Flash`— high-amplitude cytoplasmic translocation pulse
+      - `4: Phase4_Div`  — mitotic / cell-division window (`div_mask`)
     """
     f_arr = np.asarray(freq_mhz, dtype=np.float64)
     na = np.asarray(nuc_amp, dtype=np.float64)

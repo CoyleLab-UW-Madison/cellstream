@@ -1,24 +1,24 @@
 """
 cellstream.cwt.utils
 
-Low-level utilities for cwt image processing.
-@authors: coylelab
+Block-streamed Continuous Wavelet Transform (CWT) feature extraction and
+carrier-locked multi-channel querying for microscopy movies.
 
-Functions:
-- query_cwt_block: block processor that generates cwts and queries data lines with a carrier signals.
-        When bank_method='max_pool':
-            Adaptive max pooling maps the range of selected scales (min_scale, max_scale) to num_filter_banks.
-            Within each bank, we store amplitude (maxes) and scale (indices) for the local maximum in the carrier channel.
-            Data lines are queried (phase, amp, ...) at these locations and used to generate the associted stream tensor.
-        When bank_method='sort'
-            Carrier amplitudes are sorted to locate the num_filter_banks peaks.
-            Data lines are queried at these locations to generate the associated stream tensor as above.
-        For num_banks=1 these methods perform the same and use the dominant carrier signal to query the other lines.
+Biological Concept: Carrier-Locked Filter Banks
+-----------------------------------------------
+In multi-channel live-cell experiments (for example, an oscillatory reference
+protein in Channel 0 and a downstream signaling reporter in Channel 1),
+`query_cwt_block` locates the dominant instantaneous oscillation ridge at every
+pixel and timepoint within `[min_scale, max_scale]` of `carrier_channel`:
+  - `bank_method="max_pool"`: Partitions `[min_scale, max_scale]` into
+    `num_filter_banks` subbands and takes the peak scale within each subband.
+  - `bank_method="sort"`: Selects the top `num_filter_banks` highest-amplitude
+    scales across the entire `[min_scale, max_scale]` range.
+    (For `num_filter_banks=1`, both methods pick the single strongest carrier peak.)
 
-- generate_cwt_image_cellstreams: performs the above processing through blocked processing of the entire image
-
-- extract_cwt_cellstreams: fast extraction of cwt_features timeseries using label image tracks.
-
+All requested channels are then evaluated at those exact carrier scales so
+cross-channel amplitude, z-score, and phase difference (`[0, 2*pi)` radians)
+are measured at a matched instantaneous frequency.
 """
 
 import logging
@@ -139,6 +139,7 @@ def query_cwt_block(
             raise
 
     def _extract_carrier(twx_sub):
+        """Return `(amp, scale_idx, phase)` at the dominant subband ridge(s); `scale_idx` indexes axis 1 of `twx_sub`."""
         amp = twx_sub.abs()
         k_banks = max(1, min(int(num_filter_banks), amp.shape[1]))
         if bank_method == "max_pool":
@@ -225,8 +226,10 @@ def query_cwt_block(
                         ch_ph[:, :num_filter_banks, :]
                     ).cpu()
                 else:
+                    # Wrap phase difference to [0, 2*pi); use circular statistics (atan2(mean(sin), mean(cos)))
+                    # when averaging near-zero in-phase angles across pixels or frames.
                     results[channel]["phase_difference"] = (
-                        ((ch_ph - ch_carrier_phase) % (2 * torch.pi)).abs()
+                        (ch_ph - ch_carrier_phase) % (2 * torch.pi)
                     )[:, :num_filter_banks, :].cpu()
 
             if "amp" in returns:
@@ -338,13 +341,15 @@ def generate_cwt_image_cellstreams(
     **cwt_kwargs,
 ):
     """
-    Process image in blocks with selective outputs and kwargs forwarding.
+    Process a `(T, Y, X)` or `(T, C, Y, X)` movie in memory-bounded pixel blocks
+    and assemble full-frame CWT feature tensors `(T, num_filter_banks, Y, X)`.
+
     Args:
-        img: Input array (T, X, Y) or (T, C, X, Y)
-        return_timeseries: If True, adds the preprocessed timeseries to the results dictionary.
+        img: Input array or tensor of shape `(T, Y, X)` or `(T, C, Y, X)`.
+        return_timeseries: If True, includes the preprocessed timeseries in the output dictionary.
         **cwt_kwargs: Wavelet/scale options (`wavelet`, `scales`, `nv`, `l1_norm`, `padtype`, `batch_chunk`).
     Returns:
-        Dictionary of requested outputs as tensors
+        Dictionary of requested channel outputs as tensors, plus `"_attrs"` provenance metadata.
     """
     cwt_kwargs.pop("show_progress", None)
 
@@ -579,25 +584,28 @@ def generate_cwt_image_cellstreams(
 
 
 def extract_cwt_cellstreams(features, track_masks, nan_for_missing=False, time_chunk_size=64):
-    """extract single-cell trajectories using label_image tracks"""
+    """
+    Aggregate per-pixel CWT feature movies `(T, B, Y, X)` into single-cell trajectories
+    `(num_masks, B, T)` of spatial mean and standard deviation using 2D static or 3D
+    tracked label masks (label `0` corresponds to background).
+    """
     from ..utils import scatter_mean_std
 
-    # reshape features
     if features.dim() == 3:
-        logger.info("3 channel image detected; unsqueezing C dimension...")
+        logger.info("Single-channel 3D (T, Y, X) tensor detected; adding singleton bank/channel axis...")
         features = features.unsqueeze(1)
-    T, C, X, Y = features.shape
+    T, C, Y, X = features.shape
     features_flat = features.reshape(T, C, -1)
 
     if not isinstance(track_masks, torch.Tensor):
         track_masks = torch.as_tensor(track_masks)
 
-    if track_masks.dim() == 2:  # static 2D mask -> (1, 1, XY), broadcast without int64 explosion
-        masks_view = track_masks.reshape(1, 1, X * Y)
-    elif track_masks.dim() == 3:  # dynamic (T, X, Y) -> (T, 1, XY)
-        masks_view = track_masks.reshape(T, 1, X * Y)
+    if track_masks.dim() == 2:  # static 2D mask -> (1, 1, Y*X), broadcast without int64 copy
+        masks_view = track_masks.reshape(1, 1, Y * X)
+    elif track_masks.dim() == 3:  # dynamic (T, Y, X) -> (T, 1, Y*X)
+        masks_view = track_masks.reshape(T, 1, Y * X)
     elif track_masks.dim() == 4:
-        masks_view = track_masks.reshape(T, -1, X * Y)
+        masks_view = track_masks.reshape(T, -1, Y * X)
     else:
         raise ValueError(f"Expected 2D, 3D, or 4D track_masks, got {track_masks.dim()}D.")
 

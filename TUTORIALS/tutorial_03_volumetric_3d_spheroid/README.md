@@ -16,7 +16,7 @@ python prepare_tutorial_03_data.py
 
 ## Contents
 
-- `tutorial_03_volumetric_3d_spheroid.mp4` — Call-and-Response GUI tutorial video (`1920×1080`, 30 fps)
+- `tutorial_03_volumetric_3d_spheroid.mp4` — Guided GUI tutorial video (`1920×1080`, 30 fps)
 - `prepare_tutorial_03_data.py` — Builds the local 802-frame, 34-Z-plane Flamingo SPIM directory preserving the `d10_s2_starved_EGF` physics, lag, dark offset, and 3D specimen drift
 - `run_tutorial_03.py` — Standalone/post-GUI 5D workflow (`--gui` preloads `napari` + `3D Tools`, or headless generates 3D registration CSV, domain table, optical slice comparison & 4-panel 3D showcase)
 - `tutorial_03_pipeline.toml` & `tutorial_03_hooks.py` — Declarative CLI pipeline (`ingest` → `register` → `lag_align` → `vocoder` → `segment_domains` → `coupled_cwt` → `viz3d` → `custom` cohort report hook)
@@ -36,7 +36,7 @@ Key GUI steps covered in the video:
 2. Scrub the `Time` slider (`0 → 801 → 0`) at fixed `Z=7` to uncover severe multi-axis specimen drift (`~10 um` in `X`, `~4.7 um` in `Z`).
 3. Run **3D Tools -> 3D Z-Stack Registration (dZ, dY, dX)** (`reg_channel = 0`, `temporal_block_s = 30.0`, `upsample_factor = 6`, `align_channel_lag = True`), inspect the wave-stabilized `MinD` stack, and re-check the `120-min` single-voxel spectrum (`41.5 mHz` locked continuously).
 4. Run **3D Tools -> 3D Volumetric FM Barcode** targeting oscillatory `Ch 1 (MinD carrier)` (`33.0–46.5 mHz`, `z_thresh = 4.5`, `z_slab_size = 6` Z-slices/batch to cap GPU/host memory cleanly).
-5. Remove the 5D stacks to align axes onto `Z` and scrub **top → bottom** through crackle-free `3D_FM_slices` optical planes.
+5. Remove the 5D stacks to align axes onto `Z` and scrub **top → bottom** through optical-section `3D_FM_slices` planes.
 6. Run **3D Tools -> 3D Raycast & Turntable** (`cutaway_turntable`, `90° wedge`, `turbo`) for the interactive 3D cutaway spin, then switch to **3D Tools -> 3D Cutaway Wave Playback** to play **both** live 3D wave overlays right inside `napari`:
    - `fm_wave_cutaway` (`Ch 1 = MinD`, polar sub-frame interpolation): luminous translucent `MinD` waves sweeping over the 90° FM-barcoded scaffold
    - `responder_wave_cutaway` (`Ch 0 = ERK-KTR`, `coolwarm_heated`, `stride=3`): multicellular `ERK-KTR` waves igniting from cool sapphire troughs into fiery crimson & gold crests inside the cutaway sphere

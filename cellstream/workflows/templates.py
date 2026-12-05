@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
     "glp1r_coupling": {
-        "description": "Carrier-coupled split Morlet CWT responder pipeline (GLP1R PKA/ERK archetype).",
+        "description": "Carrier-coupled split Morlet CWT responder pipeline for multi-channel signaling assays.",
         "defaults": {
             "carrier_channel": 0,
             "min_freq_mhz": 8.0,

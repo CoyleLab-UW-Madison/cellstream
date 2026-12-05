@@ -4,7 +4,7 @@ screencast tutorial driving the real napari-cellstream GUI on `example_timeserie
 
 Features:
   - Crisp Arial / Helvetica typography across GUI, plots, HUD pills, and footer dialogue
-  - Ace Attorney-style character-by-character typewriter captions with bold + color emphasis and animated `...`
+  - Character-by-character typewriter captions with bold + color emphasis and animated `...`
   - Race-free @thread_worker synchronization (zero hung frames between FFT and CWT)
   - Direct entry into workspace (no splash screen) + subtle 5%-volume original lo-fi hip-hop soundtrack
 """
@@ -302,7 +302,7 @@ def synthesize_lofi_hiphop_wav(
         r_buf[i0 : i0 + ln] += sig * pan * 0.5
 
     total_bars = int(math.ceil(n_samples / (bar_s * sr))) + 1
-    swing_off = 0.08 * beat_s  # Laid-back Dilla/lo-fi eighth swing
+    swing_off = 0.08 * beat_s  # Subtle eighth-note swing offset
 
     for bar_idx in range(total_bars):
         bar_t = bar_idx * bar_s
@@ -559,7 +559,7 @@ class NapariCanvasProxy(QLabel):
 
 class TutorialRecorder:
     """
-    Captures live Qt GUI + popups + desktop cursor and renders an Ace Attorney-inspired
+    Captures live Qt GUI + popups + desktop cursor and renders a bottom caption
     typewriter dialogue panel with bold/color emphasis and animated ellipsis.
     """
 
@@ -818,7 +818,7 @@ class TutorialRecorder:
             draw.rounded_rectangle([bx, by, bx + int(tw) + 18, by + 26], radius=5, fill=(20, 30, 48), outline=self.pill_color, width=2)
             draw.text((bx + 9, by + 5), self.cursor_badge, font=self.f_tag, fill=(240, 248, 255))
 
-        # Dialogue box panel (Ace Attorney style)
+        # Bottom caption dialogue panel
         fy = GUI_H
         draw.rectangle([0, fy, VID_W, VID_H], fill=(10, 15, 25))
         box_x0, box_y0, box_x1, box_y1 = 18, fy + 8, VID_W - 18, VID_H - 8
@@ -880,7 +880,7 @@ class TutorialRecorder:
         prev_idx = int(round(self.typed_chars))
         self.typed_chars = min(float(self.total_chars), self.typed_chars + self.chars_per_frame)
         new_idx = int(round(self.typed_chars))
-        # Subtle micro-pause when crossing punctuation for Ace Attorney readability
+        # Subtle micro-pause when crossing punctuation for caption readability
         flat_txt = "".join(tok[2] for ln in self.wrapped_lines for tok in ln)
         seg = flat_txt[prev_idx:new_idx]
         if any(ch in seg for ch in ("—", ":", ".", ",")):

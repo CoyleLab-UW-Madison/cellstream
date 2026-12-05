@@ -59,7 +59,13 @@ def _preprocess_for_registration(
     dog_sigma: Tuple[float, float] = (2.0, 18.0),
     suppress_col_fpn: bool = True,
 ) -> torch.Tensor:
-    """Apply column-median FPN suppression, DoG bandpass filtering, and 2D Hann windowing."""
+    """
+    Isolate stationary cell/tissue architecture prior to phase-correlation registration:
+    1. Subtract per-column medians (`suppress_col_fpn`) to remove sCMOS camera stripe noise.
+    2. Apply a Difference-of-Gaussians (`dog_sigma`) spatial bandpass so broad intracellular
+       signaling waves and uneven illumination do not bias rigid drift estimates.
+    3. Taper edges with a 2D Hann window to prevent Fourier wrap-around boundary peaks.
+    """
     x = frames.float()
     if suppress_col_fpn:
         x = x - x.median(dim=-2, keepdim=True).values

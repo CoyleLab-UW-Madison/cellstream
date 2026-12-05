@@ -1,12 +1,17 @@
 """
 cellstream.viz
 
-Visualization utilities for images and masks.
+Visualization utilities for false-color spectral projections, napari tensor
+interoperability, and painting tabular single-cell measurements onto masks.
 """
+
+import functools
+import logging
 
 import matplotlib.pyplot as plt
 import torch
-import functools
+
+logger = logging.getLogger(__name__)
 
 def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
     """
@@ -67,11 +72,11 @@ def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
     return out
 
 def patch_napari_for_torch():
-    """Patch Napari to automatically convert Torch tensors to numpy arrays."""
+    """Patch napari Viewer methods to convert PyTorch tensors to NumPy arrays automatically."""
     try:
         import napari
     except ImportError:
-        print("Napari not found. Skipping patch.")
+        logger.debug("napari not installed; skipping PyTorch layer patch.")
         return
 
     if getattr(napari.Viewer, "_cellstream_torch_patched", False):
@@ -103,19 +108,22 @@ def patch_napari_for_torch():
             setattr(napari, fn_name, _wrap_func(getattr(napari, fn_name)))
 
     napari.Viewer._cellstream_torch_patched = True
-    print("Napari patched for Torch.")
+    logger.debug("Patched napari Viewer for PyTorch tensors.")
+
 
 def map_data_onto_mask(mask, df, column):
     """
-    Map values from a DataFrame column back onto a label mask.
+    Paint per-cell scalar values from `df[column]` back onto a 2D/3D integer
+    segmentation `mask` so spatial phenotypes can be visualized in situ.
     """
     if "cell_id" in df.columns:
         df = df.set_index("cell_id")
 
-    cell_ids = df.index.to_numpy()
-    values = df[column].to_numpy()
+    mask_cpu = torch.as_tensor(mask).long().cpu()
+    cell_ids = torch.as_tensor(df.index.to_numpy(), dtype=torch.long)
+    values = torch.as_tensor(df[column].to_numpy())
 
-    lut = torch.zeros(int(mask.max().item()) + 1, dtype=torch.as_tensor(values).dtype)
-    lut[cell_ids] = torch.as_tensor(values)
-
-    return lut[mask]
+    max_id = max(int(mask_cpu.max().item()), int(cell_ids.max().item()) if cell_ids.numel() > 0 else 0)
+    lut = torch.zeros(max_id + 1, dtype=values.dtype)
+    lut[cell_ids] = values
+    return lut[mask_cpu]

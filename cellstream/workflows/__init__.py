@@ -1,8 +1,8 @@
 """
 cellstream.workflows
 
-High-level turnkey pipeline orchestrators & declarative TOML presets unifying
-all Coyle Lab single-cell & multicellular dynamical analysis workflows.
+End-to-end pipeline orchestrators and declarative TOML presets for single-cell
+and multicellular oscillatory microscopy analysis.
 """
 
 from .coupling import run_carrier_coupling_workflow

@@ -1,52 +1,53 @@
-# -*- coding: utf-8 -*-
 """
-Created on Mon Jun  1 21:54:44 2026
+Pixels Example 1: Single-Movie Stoichiometry-to-Frequency Encoding Landscape
 
-@author: coylelab
+Profiles oscillatory pixels directly without cell segmentation masks, selecting
+pixels whose joint MinE * MinD spectral Z-score product (`filter_method='product'`)
+exceeds `c_val = 35.0`, and maps how local `(MinD, MinE)` fluorescence levels
+shape the dominant oscillation frequency (`F_bin`).
 """
 
+from pathlib import Path
 import cellstream
+from cellstream.utils import get_compute_device
 
-img=cellstream.load_image("../images/example_timeseries_mini_0.tif")
+HERE = Path(__file__).resolve().parent
+image_path = HERE.parent / "images" / "example_timeseries_mini_0.tif"
+device = str(get_compute_device(use_gpu=True))
 
-#generate pixel features
-pixel_features=cellstream.pixels.profile_image_pixels(
-        #experiment params
-        img,
-        channel_names={0: 'E', 1: 'D'},
-        filename_label="test",
-        
-        #FFT params
-        min_bin=4,
-        max_bin=40,
-        max_fft_bin=50,
-        
-        #filter params
-        filter_method='product',
-        c_val=35.0,
-        filter_channel=0,
-        peak_constraint='exactly_one',
-        
-        #acceleration
-        device='cuda',
-        fft_batch_size=2500,
+img = cellstream.load_image(str(image_path))
 
-    )
+pixel_features = cellstream.pixels.profile_image_pixels(
+    img,
+    channel_names={0: "E", 1: "D"},
+    filename_label=image_path.name,
+    # FFT frequency bin window
+    min_bin=4,
+    max_bin=40,
+    max_fft_bin=50,
+    # Select pixels where both channels oscillate coherently at a single dominant peak
+    filter_method="product",
+    c_val=35.0,
+    filter_channel=0,
+    peak_constraint="exactly_one",
+    # Compute backend (`cuda` -> `mps` -> `cpu`)
+    device=device,
+    fft_batch_size=2500,
+)
 
-#generate waveform encoding landscape from pixel features
-pixel_landscape=cellstream.pixels.compute_2d_landscape(
-        pixel_features,
-        x_col='D',
-        y_col='E',
-        z_col='F_bin',
-        bins=25,
-        x_range=None,
-        y_range=None,
-        min_count=10,
-        percentiles=(5.0, 95.0)
-    )
+pixel_landscape = cellstream.pixels.compute_2d_landscape(
+    pixel_features,
+    x_col="D",
+    y_col="E",
+    z_col="F_bin",
+    bins=25,
+    x_range=None,
+    y_range=None,
+    min_count=10,
+    percentiles=(5.0, 95.0),
+)
 
 cellstream.pixels.plot_2d_landscape(
     pixel_landscape,
-    cmap='turbo'
-    )
+    cmap="turbo",
+)

@@ -1771,7 +1771,7 @@ def main():
     log_step(rec, "END_STEP_2")
 
     # =====================================================================
-    # STEP 3: HARDCORE 3D (dZ, dY, dX) Z-STACK REGISTRATION VIA 3D TOOLS
+    # STEP 3: WAVE-SAFE 3D (dZ, dY, dX) Z-STACK REGISTRATION VIA 3D TOOLS
     # =====================================================================
     rec.call_then_act(
         "STEP 3 / 6",
@@ -1873,7 +1873,7 @@ def main():
     rec.call_then_act(
         "STEP 4 / 6",
         "Extract Memory-Safe 3D Spectral Maps",
-        "Click {cyan:Generate 3D FM Barcodes} — {green:4.5 s} on GPU extracts {coral:3D_freq_mhz}, {coral:3D_z_score}, {coral:3D_domains}, and crackle-free {coral:3D_FM_slices}",
+        "Click {cyan:Generate 3D FM Barcodes} — {green:4.5 s} on GPU extracts {coral:3D_freq_mhz}, {coral:3D_z_score}, {coral:3D_domains}, and optical-section {coral:3D_FM_slices}",
         pill_color=(52, 211, 153),
         highlight=voc_btn,
         mid_keyframe="keyframe_t3_05_mid_typing_still.png",

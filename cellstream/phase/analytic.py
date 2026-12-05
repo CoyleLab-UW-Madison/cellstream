@@ -1,25 +1,57 @@
+"""
+cellstream.phase.analytic
+
+Analytical phase-field kinematics and Lagrangian coherent structure (FTLE)
+routines for traveling signaling waves in live cells and tissues.
+
+Biological Overview
+-------------------
+Given an instantaneous phase movie $\\phi(t, y, x) \\in [-\\pi, \\pi]$ (from CWT
+or bandpass + Hilbert transform):
+  - `phase_velocity`: Maps $\\phi$ onto the unit circle $Z = e^{i\\phi}$ so spatial
+    and temporal derivatives never jump across $\\pm\\pi$ branch cuts, yielding
+    local wave propagation velocity `(vx, vy)` (`pixels / frame`), wave `speed`,
+    and spatial `wavenumber` $|\\nabla\\phi|$ (`radians / pixel`, where wavelength
+    $\\lambda = 2\\pi / |\\nabla\\phi|$).
+  - `compute_ftle`: Integrates tracer trajectories forward or backward in time to
+    locate Finite-Time Lyapunov Exponent ridges:
+      * **Forward FTLE (`backward=False`)** highlights repelling manifolds—wave
+        pacemaker zones and initiation boundaries from which waves diverge.
+      * **Backward FTLE (`backward=True`)** highlights attracting manifolds—wave
+        collision fronts and termination sinks where opposing wavefronts annihilate.
+  - `generate_streamlines` / `generate_phase_colored_streamlines`: Advects
+    virtual tracer particles along `(vx, vy)` to visualize wave transport highways.
+"""
+
+from __future__ import annotations
+
 import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
+
 def phase_velocity(phase, epsilon=1e-4, smooth_sigma=None, device='cpu', row_blocks='auto', disable_tqdm=False):
     """
-    Compute instantaneous wave velocity field from a phase timeseries
-    using the analytic level-set velocity formula on the complex signal.
-    
+    Compute instantaneous wave velocity, speed, and spatial wavenumber from a
+    phase movie `(..., T, Y, X)` using branch-cut-free complex differentiation
+    on $Z = e^{i\\phi}$.
+
     Args:
-        phase: (T, X, Y) tensor of phase values in radians
-        epsilon: regularization for |grad_phi|^2 denominator near defects
-        smooth_sigma: optional Gaussian smoothing kernel size (float) for complex signal before gradient computation
-        device: 'cpu' or 'cuda'
-        row_blocks: memory blocking along spatial rows
-        
+        phase: `(T, Y, X)` (or batched `(..., T, Y, X)`) tensor of phase in radians.
+        epsilon: Regularization added to $|\\nabla\\phi|^2$ near phase defects.
+        smooth_sigma: Optional Gaussian smoothing sigma (in pixels) applied to $Z$
+            prior to central differences.
+        device: Compute device (`'cpu'`, `'cuda'`, `'mps'`).
+        row_blocks: Spatial row chunk size (`'auto'` or int) to bound memory.
+        disable_tqdm: Disable progress bar display.
+
     Returns:
-        velocity: (T, 2, X, Y) tensor where [t, 0] = v_x, [t, 1] = v_y
-        speed: (T, X, Y) tensor of |v| (magnitude)
+        velocity: `(..., T, 2, Y, X)` tensor (`[..., t, 0] = vx`, `[..., t, 1] = vy` in pixels/frame).
+        speed: `(..., T, Y, X)` tensor of wave speed $|\\mathbf{v}|$ in pixels/frame.
+        wavenumber: `(..., T, Y, X)` tensor of $|\\nabla\\phi|$ in radians/pixel.
     """
     if phase.ndim < 3:
-        raise ValueError("Phase must be at least 3D (T, X, Y)")
+        raise ValueError("Phase must be at least 3D (T, Y, X)")
         
     original_shape = phase.shape
     T, H, W = original_shape[-3:]

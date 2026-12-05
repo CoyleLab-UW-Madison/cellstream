@@ -593,7 +593,7 @@ class NapariCanvasProxy(QLabel):
 
 class TutorialRecorder:
     """
-    Captures live Qt GUI + popups + desktop cursor and renders an Ace Attorney-inspired
+    Captures live Qt GUI + popups + desktop cursor and renders a bottom caption
     typewriter dialogue panel enforcing Call-and-Response and Point-then-Explain pacing.
     """
 
@@ -854,7 +854,7 @@ class TutorialRecorder:
             draw.rounded_rectangle([bx, by, bx + int(tw) + 18, by + 26], radius=5, fill=(20, 30, 48), outline=self.pill_color, width=2)
             draw.text((bx + 9, by + 5), self.cursor_badge, font=self.f_tag, fill=(240, 248, 255))
 
-        # Dialogue box panel (Ace Attorney style)
+        # Bottom caption dialogue panel
         fy = GUI_H
         draw.rectangle([0, fy, VID_W, VID_H], fill=(10, 15, 25))
         box_x0, box_y0, box_x1, box_y1 = 18, fy + 8, VID_W - 18, VID_H - 8

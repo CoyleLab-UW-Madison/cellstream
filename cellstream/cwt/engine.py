@@ -1,10 +1,27 @@
 """
 cellstream.cwt.engine
 
-Self-contained pure-PyTorch Continuous Wavelet Transform (CWT) engine.
-Replaces `ssqueezepy` with zero numba/cupy/scipy.fft runtime dependencies and
-eliminates global `SSQ_GPU` environment state while preserving numerical parity
-across amplitude, analytic phase, scale grids, and wavelet families.
+Self-contained PyTorch Continuous Wavelet Transform (CWT) engine for live-cell
+and volumetric time-series microscopy.
+
+Biological & Signal-Processing Overview
+---------------------------------------
+Unlike a whole-movie FFT (which assumes oscillations keep a constant frequency
+and amplitude throughout an experiment), the Continuous Wavelet Transform slides
+and dilates an oscillating wavelet filter across both time and scale:
+  - Small `scales` probe fast oscillations (short periods, high mHz).
+  - Large `scales` probe slow oscillations (long periods, low mHz).
+
+Supported analytic and real wavelets (`SUPPORTED_WAVELETS`):
+  - `"gmw"` (Generalized Morse Wavelet, default `gamma=3.0`, `beta=60.0`):
+      `gamma` sets wavelet symmetry (`3.0` = Airy symmetric envelope), while
+      `beta` controls the time-frequency trade-off (roughly proportional to the
+      number of oscillatory cycles inside the wavelet packet). Use lower `beta`
+      (`6`–`15`) to pinpoint brief signaling flashes or pulses in time, and
+      higher `beta` (`30`–`60`) to measure steady oscillator frequencies cleanly.
+  - `"morlet"`: Classic Gaussian-windowed complex sinusoid (`mu` carrier parameter).
+  - `"bump"`: Compactly supported frequency-domain band-pass wavelet.
+  - `"cmhat"` / `"hhhat"`: Complex Mexican-hat and Hilbert-Hermite pulse wavelets.
 """
 
 from __future__ import annotations
@@ -28,9 +45,9 @@ _MAX_PSIH_CACHE = 64
 
 def p2up(n: int) -> Tuple[int, int, int]:
     """
-    Match `ssqueezepy.utils.p2up`:
-    next power-of-two FFT length `up = 2**(1 + round(log2(n)))` with symmetric
-    padding (`n1` left, `n2` right; extra sample on the left when `up - n` is odd).
+    Compute the padded power-of-two FFT length `up = 2**(1 + round(log2(n)))`
+    with symmetric boundary padding (`n1` left, `n2` right; extra sample placed
+    on the left when `up - n` is odd) to suppress wrap-around edge ringing.
     """
     n_int = int(n)
     if n_int <= 1:
@@ -205,7 +222,7 @@ def _xifn_numpy(scale: Union[float, np.ndarray], n_fft: int) -> np.ndarray:
 
 
 def _find_wavelet_maximum(wname: str, params: Dict[str, Any]) -> Tuple[float, float]:
-    """Return `(w_peak, peak_val)` matching `ssqueezepy.utils.find_maximum` (`step_size=1e-3`)."""
+    """Locate `(w_peak, peak_val)` of the Fourier-domain wavelet over positive radian frequencies."""
     ck = _wavelet_cache_key(wname, params)
     if ck in _PEAK_WC_CACHE:
         return _PEAK_WC_CACHE[ck]
@@ -258,6 +275,7 @@ def _find_first_occurrence(
     step_size: float = 1e-3,
     steps_per_search: int = 10000,
 ) -> float:
+    """Scan radian frequency `w >= step_start` until `|Psi(w)|` first crosses `target_value`."""
     increment = steps_per_search * step_size
     search_idx = 0
     limit_exceeded = False
@@ -280,6 +298,7 @@ def _find_first_occurrence(
 
 
 def _find_min_scale(wname: str, params: Dict[str, Any], cutoff: float = -0.5) -> float:
+    """Smallest CWT scale before the wavelet's passband exceeds the Nyquist frequency (`pi`)."""
     w_peak, peak = _find_wavelet_maximum(wname, params)
     if cutoff > 0:
         s0, s1 = w_peak, 10.0 * w_peak
@@ -294,6 +313,7 @@ def _find_min_scale(wname: str, params: Dict[str, Any], cutoff: float = -0.5) ->
 def _find_max_scale(
     wname: str, params: Dict[str, Any], n_fft: int, bin_loc: int = 2, bin_amp: float = 1.0
 ) -> float:
+    """Largest CWT scale whose Fourier support remains resolved above DC for length `n_fft`."""
     w_peak, _ = _find_wavelet_maximum(wname, params)
     scalec_ct = (4.0 / math.pi) * w_peak
     xi = _xifn_numpy(scalec_ct, n_fft)
@@ -315,6 +335,7 @@ def _find_max_scale_alt(
     min_cutoff: float = 0.6,
     max_cutoff: float = 0.8,
 ) -> float:
+    """Conservative upper scale bound keeping multiple wavelet oscillations inside `n_fft`."""
     w_peak, peak = _find_wavelet_maximum(wname, params)
     w_cut = _find_first_occurrence(
         wname, params, target_value=min_cutoff * peak, step_start=0.0, step_limit=w_peak
@@ -342,6 +363,7 @@ def _find_downsampling_scale(
     nonzero_tol: float = 4.0,
     n_ref: int = 2048,
 ) -> Optional[int]:
+    """Identify the scale index above which adjacent log-spaced wavelets become spectrally redundant."""
     xi = _xifn_numpy(scales, n_ref)[:, : n_ref // 2]
     psih = np.abs(_eval_wavelet_numpy(xi, wname, params))
     n_scales = len(psih)
@@ -368,7 +390,7 @@ def cwt_scalebounds(
     preset: Optional[str] = None,
     use_padded_N: bool = True,
 ) -> Tuple[float, float]:
-    """Compute `(min_scale, max_scale)` matching `ssqueezepy.utils.cwt_scalebounds`."""
+    """Compute valid `(min_scale, max_scale)` bounds for signal length `N` and `wavelet`."""
     wname, params = parse_wavelet_spec(wavelet)
     if preset == "naive":
         return 1.0, float(N)
@@ -392,9 +414,11 @@ def process_scales(
     downsample: int = 4,
 ) -> np.ndarray:
     """
-    Generate or validate 1D float32 CWT scales matching `ssqueezepy._cwt.process_scales`.
-    Supports `'log-piecewise'` (default), `'log'`, `'linear'`, `'log:maximal'`, or an
-    explicit 1D scale array/tensor.
+    Generate or validate a 1D float32 CWT scale vector for recording length `N`.
+
+    Supports `'log-piecewise'` (default; log-spaced at high/mid frequencies and
+    coarsened at very large scales where adjacent DFT filters overlap), `'log'`
+    (`nv` voices per octave), `'linear'`, `'log:maximal'`, or an explicit 1D array/tensor.
     """
     if isinstance(scales, torch.Tensor):
         arr = scales.detach().cpu().numpy().squeeze()
@@ -468,14 +492,16 @@ def scale_to_freq(
     mode: Literal["continuous", "discrete"] = "continuous",
 ) -> np.ndarray:
     """
-    Convert CWT `scales` to physical frequencies in Hz (given frame rate `fs`).
+    Convert CWT `scales` to physical frequencies in Hz (given frame rate `fs` in Hz).
 
-    By default (`mode="continuous"`), uses the exact continuous wavelet peak
-    frequency $\\omega_c$:
+    Note that wavelet scale is inversely proportional to frequency: smaller scales
+    correspond to higher frequencies (shorter periods), while larger scales correspond
+    to lower frequencies (longer periods).
+
+    By default (`mode="continuous"`), maps scales smoothly via the exact continuous
+    wavelet peak frequency $\\omega_c$:
         $f(s) = \\min(\\frac{\\omega_c f_s}{2\\pi s}, \\frac{f_s}{2})$
-    which eliminates the discrete FFT-bin stair-stepping present in
-    `ssqueezepy.experimental.scale_to_freq` while agreeing across the spectrum.
-    Set `mode="discrete"` to reproduce `ssqueezepy`'s FFT-bin `argmax` quantization.
+    Set `mode="discrete"` to quantize each scale to its nearest discrete FFT bin peak.
     """
     if isinstance(scales, torch.Tensor):
         s_arr = scales.detach().cpu().numpy().astype(np.float64).reshape(-1)
@@ -532,7 +558,7 @@ def freq_to_scale(
 def _pad_traces_2d(
     x_2d: torch.Tensor, padtype: Optional[str], padlength: Optional[int] = None
 ) -> Tuple[torch.Tensor, int, int, int]:
-    """Pad `(B, T)` tensor along time matching `ssqueezepy.utils.padsignal`."""
+    """Pad a `(B, T)` trace batch along time to suppress circular FFT boundary artifacts."""
     n_samples = int(x_2d.shape[-1])
     if padtype is None:
         return x_2d, n_samples, 0, 0
@@ -619,10 +645,12 @@ def _get_cached_filterbank(
     xi_full = _xifn_numpy(s64, int(n_fft))  # (n_scales, n_fft)
     psih_np = _eval_wavelet_numpy(xi_full, wname, params)
 
-    # Halve Nyquist bin for even-length FFTs (matches `Wavelet(..., nohalf=False)`)
+    # Halve Nyquist bin for even-length FFTs to preserve analytic time-domain decay
     if n_fft % 2 == 0:
         psih_np[:, n_fft // 2] *= 0.5
 
+    # L1 ("bandpass") normalization keeps equal-amplitude sinusoids at equal CWT peak height
+    # across frequencies; L2 ("energy", l1_norm=False) scales filter responses by sqrt(scale).
     if not l1_norm:
         psih_np = psih_np * np.sqrt(s64)[:, None]
 
@@ -743,9 +771,9 @@ class CellStreamCWT(nn.Module):
         n_traces = int(x_2d.shape[0])
 
         if self.padtype is not None:
-            n_fft, n1, _ = p2up(n_samples)
+            n_fft = p2up(n_samples)[0]
         else:
-            n_fft, n1 = n_samples, 0
+            n_fft = n_samples
 
         psih_pos, psih_full, dc_is_zero = _get_cached_filterbank(
             self.wavelet_name,
@@ -829,10 +857,11 @@ def cwt(
     Tuple[Union[np.ndarray, torch.Tensor], Union[np.ndarray, torch.Tensor], Union[np.ndarray, torch.Tensor]],
 ]:
     """
-    Drop-in pure-PyTorch replacement for `ssqueezepy.cwt`.
+    Compute the Continuous Wavelet Transform of 1D `(T,)`, 2D `(B, T)`, or N-D `(..., T)`
+    NumPy arrays or PyTorch tensors across CUDA, Apple Silicon (`mps`), or CPU.
 
-    Accepts 1D `(T,)`, 2D `(B, T)`, or N-D `(..., T)` NumPy arrays or PyTorch tensors.
-    Returns `(Wx, scales)` (or `(Wx, scales, dWx)` if `derivative=True`).
+    Returns `(Wx, scales)` (or `(Wx, scales, dWx)` if `derivative=True`), where
+    `|Wx|` gives instantaneous amplitude and `angle(Wx)` gives instantaneous phase.
     """
     is_input_tensor = isinstance(x, torch.Tensor)
     if astensor is None:

@@ -1,7 +1,7 @@
 """
 cellstream.cwt
 
-Continuous Wavelet Transform (CWT) processing and feature extraction.
+Continuous Wavelet Transform (CWT) processing and single-cell feature extraction.
 """
 
 from .engine import (
@@ -45,5 +45,3 @@ __all__ = [
     "process_cell",
     "process_zarr_store",
 ]
-
-

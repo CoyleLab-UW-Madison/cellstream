@@ -128,7 +128,7 @@ def summarize_3d_drift_and_erk_architecture(
         best_z = int(np.argmax((zsc >= 4.5).sum(axis=(1, 2))))
         rgb_sl = render_optical_slice_fm(freq, zsc, z_index=best_z, structural_zyx=struct, z_min=4.5, vmin=33.0, vmax=46.5)
         ax.imshow(rgb_sl, origin="upper")
-        ax.set_title(f"B. MinD Optical Slice Z={best_z} ({best_z * dz_um:.0f} um) — Zero Crackle", color="#f8fafc", fontsize=10.5, fontweight="bold")
+        ax.set_title(f"B. MinD Optical Slice Z={best_z} ({best_z * dz_um:.0f} um)", color="#f8fafc", fontsize=10.5, fontweight="bold")
         ax.set_xticks([])
         ax.set_yticks([])
 

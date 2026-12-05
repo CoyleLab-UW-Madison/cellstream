@@ -3,9 +3,9 @@ cellstream.viz3d
 
 High-level 3D volumetric & optical-section visualization utilities:
 - Anisotropic-to-isotropic 3D resampling (`(Z, Y, X)` physical voxel scaling)
-- Crackle-free single optical slice FM-barcode & whole-contour scalar rendering
-- Pure-PyTorch Beer-Lambert volumetric raycasting, 3D cutaway wedges, and smoked-glass shells
-- Offscreen 2x2 publication showcase card generation (`FigureCanvasAgg`)
+- Single optical-slice FM-barcode and whole-domain scalar contour rendering
+- Pure-PyTorch Beer-Lambert volumetric raycasting, 3D cutaway wedges, and semi-transparent shell views
+- Offscreen 2x2 summary showcase card generation (`FigureCanvasAgg`)
 """
 
 from __future__ import annotations
@@ -157,9 +157,9 @@ def render_optical_slice_fm(
     bg_rgb: Tuple[float, float, float] = (0.04, 0.06, 0.09),
 ) -> np.ndarray:
     """
-    Render a crisp, crackle-free 2D RGB image `(H, W, 3)` from a single optical Z slice
-    of a 3D `(Z, H, W)` spectral volume. Optionally overlays whole-domain scalar values
-    onto each natural oscillatory contour (`domain_labels_zyx` + `domain_values`).
+    Render a clean 2D RGB image `(H, W, 3)` from a single optical Z slice of a
+    3D `(Z, H, W)` spectral volume (avoiding MIP Z-plane mixing). Optionally
+    overlays per-domain scalar values onto segmented oscillatory contours.
     """
     f_arr = freq_zyx.detach().cpu().numpy() if isinstance(freq_zyx, torch.Tensor) else np.asarray(freq_zyx)
     z_arr = z_score_zyx.detach().cpu().numpy() if isinstance(z_score_zyx, torch.Tensor) else np.asarray(z_score_zyx)
@@ -729,10 +729,10 @@ def render_volumetric_wave_movie(
 ) -> np.ndarray:
     """
     Render an interactive 3D cutaway wave-playback movie `(N_frames, S, S, 3)` `uint8`:
-    - `mode="fm_wave_cutaway"`: 90° cutaway 3D FM-barcoded spheroid (`turbo`) overlaid with a
-      translucent luminous pearl-cyan wave veil of live carrier oscillations (`wave_channel`).
-    - `mode="responder_wave_cutaway"`: Translucent smoked-glass 90° cutaway shell with live
-      3D responder waves (`wave_channel`) glowing inside in `wave_cmap` (`coolwarm_heated`, `coolwarm`, `afmhot`, `inferno`).
+    - `mode="fm_wave_cutaway"`: 90-degree cutaway 3D FM-barcoded tissue (`turbo`) overlaid with a
+      semi-transparent cyan carrier-wave crest layer (`wave_channel`).
+    - `mode="responder_wave_cutaway"`: Semi-transparent 90-degree cutaway structural shell with
+      band-passed 3D responder waves (`wave_channel`) rendered inside in `wave_cmap`.
     """
     mode_l = str(mode).lower()
     if mode_l not in ("fm_wave_cutaway", "responder_wave_cutaway"):
@@ -970,11 +970,11 @@ def save_volumetric_showcase_card(
     max_grid_size: int = 160,
 ) -> Path:
     """
-    Generate and save a 2x2 dark-background 3D visualization showcase PNG:
-      A. Pure Optical Slice FM Barcode
+    Generate and save a 2x2 dark-background 3D visualization summary PNG:
+      A. Single Optical Slice FM Barcode
       B. Full 3D Volumetric Beer-Lambert Raycast
-      C. 3D 90° Cutaway Wedge
-      D. Smoked-Glass 3D X-Ray Shell (Responder / Amplitude Glow)
+      C. 3D 90-Degree Cutaway Wedge
+      D. Semi-Transparent 3D Shell (Responder / Amplitude Overlay)
     """
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1030,10 +1030,10 @@ def save_volumetric_showcase_card(
     FigureCanvasAgg(fig)
     axes = fig.subplots(2, 2)
     panels = [
-        (axes[0, 0], img_slice, "A. Pure Optical Slice FM Barcode (Zero Z-Crackle)"),
+        (axes[0, 0], img_slice, "A. Optical Slice FM Barcode"),
         (axes[0, 1], img_full, "B. 3D Volumetric Beer-Lambert Raycast (FM)"),
         (axes[1, 0], img_cut, "C. 3D 90° Cutaway Wedge (Interior Cross-Section)"),
-        (axes[1, 1], img_smoke, "D. Smoked-Glass 3D X-Ray Shell (Coupled Glow)"),
+        (axes[1, 1], img_smoke, "D. Semi-Transparent 3D Shell (Coupled Response)"),
     ]
     for ax, im, subtitle in panels:
         ax.imshow(im, origin="upper")

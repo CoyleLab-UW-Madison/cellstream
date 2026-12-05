@@ -16,12 +16,20 @@ def hilbert_transform(
     return_type='amp_phase' # 'amp_phase', 'real_imag', or 'complex'
 ):
     """
-    Compute the Hilbert transform of an image timeseries.
-    Expects (T, C, X, Y) tensor.
-    Returns depending on return_type:
-    - 'amp_phase': dict with 'amplitude' and 'phase' tensors
-    - 'real_imag': dict with 'real' and 'imag' tensors
-    - 'complex': single complex64 tensor
+    Compute the temporal Hilbert analytic signal $z(t) = x(t) + i\\,\\mathcal{H}[x](t)$
+    across a `(T, C, Y, X)` microscopy time-series.
+
+    Note for Biologists
+    -------------------
+    Instantaneous Hilbert phase `angle(z)` is well-defined when each pixel trace
+    is dominated by a single narrowband oscillation. For noisy or broadband raw
+    fluorescence traces, apply `cellstream.filters.create_bandpass_filter` +
+    `apply_fir_filter` around your oscillation band first (or use CWT phase).
+
+    Returns depending on `return_type`:
+    - `'amp_phase'`: dict with `'amplitude'` and `'phase'` (`[-pi, pi]`) tensors
+    - `'real_imag'`: dict with `'real'` and `'imag'` tensors
+    - `'complex'`: complex64 analytic tensor `(T, C, Y, X)`
     """
     from .utils import get_auto_batch_size
     image = normalize_dims(image, 1)
@@ -72,7 +80,8 @@ def hilbert_transform(
 
 def _process_hilbert_batch(batch):
     """
-    Compute Hilbert transform on a batch (T, ...).
+    Construct the analytic signal along axis 0 (`T`) by shifting positive Fourier
+    frequencies by -90 degrees (`-1j`) to obtain the quadrature component.
     """
     T = batch.shape[0]
     freqs = torch.fft.rfft(batch, axis=0)  

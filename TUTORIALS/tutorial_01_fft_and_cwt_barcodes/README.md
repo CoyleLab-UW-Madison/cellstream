@@ -6,7 +6,7 @@ This folder contains everything needed to run the Tutorial 01 MinE/MinD frequenc
 
 ## Contents
 
-- `tutorial_01_fft_and_cwt_barcodes.mp4` — Call-and-Response GUI tutorial video (`1920×1080`, 30 fps)
+- `tutorial_01_fft_and_cwt_barcodes.mp4` — Guided GUI tutorial video (`1920×1080`, 30 fps)
 - `example_timeseries_mini_0.tif` & `example_timeseries_mini_0_masks.tif` — Symlinks to raw movie and cell masks
 - `run_tutorial_01.py` — Standalone Python analysis (**beyond the GUI video**: adds per-cell dominant frequency mapping, stoichiometry vs. frequency scatter, and CWT trajectories) + `--gui` interactive launcher
 - `tutorial_01_pipeline.toml` & `tutorial_01_hooks.py` — Declarative CLI pipeline (`ingest` → `vocoder` → `fft` → `cwt` → `custom` plotting hook)

@@ -1,11 +1,11 @@
 """
 cellstream.workflows.wave_navigator
 
-Turnkey streaming wave navigator & coupled compartment dynamics workflow
-(mammalian NLS wave / yeast nuclear oscillation / 5D Z-stack spectral 3D archetypes):
-- Single-pass ring-buffered streaming via MovieStream.iter_temporal_windows
+Sliding-window streaming wave navigator and coupled nuclear-cytoplasmic
+oscillation workflow for multi-hour recordings:
+- Single-pass ring-buffered streaming via `MovieStream.iter_temporal_windows`
 - Nuclear vs. cytoplasmic compartment separation (area-split or annulus)
-- Otsu-cleaned frequency traces, coupled limit-cycle isochrons & 5-state FM Markov model
+- Otsu-cleaned frequency traces, coupled limit-cycle isochrons, and 5-state FM Markov modeling
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-import torch
 
 from ..compartments import partition_nuclear_cytoplasmic_masks, segment_oscillatory_foreground
 from ..io import open_stream, save_dataframe_safely
@@ -200,7 +199,6 @@ def run_wave_navigator_workflow(
             )
             trans_mats.append(fm_res["transition_matrix"])
 
-            idxs = grp.index.tolist()
             # Store cleaned freq & FM state back into win_rows matching index order
             k_pos = 0
             for r in win_rows:

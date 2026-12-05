@@ -14,8 +14,6 @@ Expected Zarr layout written by ``process_cell``::
         mask              # (Y, X) optional input
         defects/
             winding_number   # (T, 1, Y, X)  — matches CWT sibling shape
-            positive_coords  # (N, 3) — [t, y, x]
-            negative_coords  # (N, 3) — [t, y, x]
         flow/
             velocity         # (T, 2, Y, X)
             speed            # (T, 1, Y, X)  — matches CWT sibling shape
@@ -98,19 +96,22 @@ def process_cell(
             top_mask = torch.from_numpy(cell_group['mask'][:].astype('float32'))
             
         any_processed = False
+        collected_rows = []
         for key in list(cell_group.keys()):
             subgroup = cell_group[key]
             if isinstance(subgroup, zarr.Group):
-                processed = process_cell(subgroup, force_recompute=force_recompute, device=device, parent_mask=top_mask, root_group=root_group, **kwargs)
-                if processed:
+                sub_res = process_cell(subgroup, force_recompute=force_recompute, device=device, parent_mask=top_mask, root_group=root_group, **kwargs)
+                sub_ok, sub_rows = sub_res if isinstance(sub_res, tuple) else (bool(sub_res), [])
+                if sub_ok:
                     any_processed = True
+                    collected_rows.extend(sub_rows)
                 
-        return any_processed
+        return any_processed, collected_rows
         
     flow_group = cell_group.require_group('flow')
     defects_group = cell_group.require_group('defects')
     
-    # --- P4: Smart skip logic — check which requested features are missing ---
+    # Skip computation when all requested features are already stored
     requested = kwargs.get('phase_features_to_process', None)
     if requested is None:
         requested = ['velocity', 'speed', 'ftle_forward', 'ftle_backward', 'winding_number']
@@ -125,7 +126,7 @@ def process_cell(
         
         missing = [f for f in requested if f not in existing]
         if not missing:
-            return False # All requested features already present
+            return False, []  # All requested features already present
         
     # Load data
     phase = torch.from_numpy(cell_group['phase'][:].astype('float32'))
@@ -150,7 +151,7 @@ def process_cell(
             f"Skipping {cell_group.name}: expected 3-D phase (T, Y, X), "
             f"got shape {tuple(phase.shape)}"
         )
-        return False
+        return False, []
 
     # Extract rich_progress if present so we can pass it down
     rich_progress = kwargs.pop('rich_progress', None)
@@ -168,7 +169,7 @@ def process_cell(
     # Generate unified features
     features = generate_phase_features(phase, mask=mask, device=device, **kwargs)
     
-    # --- Write _attrs metadata for reproducibility (P3) ---
+    # --- Write _attrs metadata for reproducibility ---
     attrs_dict = features.get('_attrs', {})
     if attrs_dict:
         root_group.attrs.update({'phase_processing': attrs_dict})
@@ -177,7 +178,7 @@ def process_cell(
     wn_np = features.get('winding_number')
 
     if wn_np is not None:
-        # P0: Expand (T, Y, X) → (T, 1, Y, X) to match CWT axis convention
+        # Expand (T, Y, X) -> (T, 1, Y, X) to match CWT sibling axis convention
         wn_4d = _expand_to_4d(wn_np)
         if 'winding_number' in defects_group:
             del defects_group['winding_number']
@@ -226,7 +227,7 @@ def process_cell(
             overwrite=True,
         )
     
-    # P0: Write scalar fields with singleton bank dim to match CWT convention
+    # Write scalar fields with singleton bank dim to match CWT convention
     for name, arr in [('speed', speed_np), ('wavenumber', wavenumber_np),
                       ('ftle_forward', ftle_fwd_np), ('ftle_backward', ftle_bwd_np),
                       ('streamlines', streams_np)]:

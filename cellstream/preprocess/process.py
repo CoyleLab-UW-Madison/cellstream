@@ -1,3 +1,10 @@
+"""
+cellstream.preprocess.process
+
+Image preprocessing routines for standardizing raw microscopy stacks before
+spectral or phase-field analysis.
+"""
+
 import os
 import logging
 import contextlib
@@ -65,9 +72,7 @@ def process_folder_preprocess(
     data = []
     
     target_dir = crop_output_dir or output or images_directory
-    
-    import contextlib
-    
+
     valid_images = []
     for image_filename in images:
         name, ext = os.path.splitext(image_filename)
@@ -214,8 +219,8 @@ def process_zarr_store(
     **kwargs
 ):
     """
-    Run preprocessing on an existing Zarr store containing raw_timeseries.
-    Writes preprocessed_timeseries back to the store.
+    Run preprocessing on an existing Zarr store containing `raw_timeseries`
+    and write the resulting stack back to `processed`.
     """
     if "normalize_histogram" in kwargs:
         normalize_histogram_flag = kwargs.pop("normalize_histogram")

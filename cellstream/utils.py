@@ -51,11 +51,12 @@ def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
 
 def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
     """
-    Ensure the image tensor is 4D (T, C, X, Y) (or 5D if z_policy='keep').
-    - 3D (T, X, Y) adds a channel dimension at `channel_dim`.
-    - 4D (T, C, X, Y) is returned unchanged unless `axes` specifies another order.
-    - 5D (T, Z, C, X, Y) is reduced along Z via `z_policy` (default 'max').
-    - Explicit `axes` (e.g. 'TZCYX', 'TZYX', 'ZCYX', 'TCYX', 'TYX', 'CYX', 'YX')
+    Normalize an input array/tensor into canonical 4D `(T, C, Y, X)` layout
+    (or 5D `(T, Z, C, Y, X)` when `z_policy='keep'`).
+    - 3D `(T, Y, X)` adds a singleton channel dimension at `channel_dim`.
+    - 4D `(T, C, Y, X)` is returned unchanged unless `axes` specifies another order.
+    - 5D `(T, Z, C, Y, X)` is reduced along `Z` via `z_policy` (default `'max'`).
+    - Explicit `axes` (e.g. `'TZCYX'`, `'TZYX'`, `'ZCYX'`, `'TCYX'`, `'TYX'`, `'CYX'`, `'YX'`)
       permutes and normalizes arbitrary axis orderings deterministically.
     """
     image = _coerce_tensor(image, float_for_dsp=False)
@@ -471,23 +472,21 @@ def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
     corr = pearson_num / (pearson_denom + 1e-8)
     return corr
 
-def hann_image_series(img,norm_histogram=False):
+def hann_image_series(img, norm_histogram=False):
     """
-    Apply hanning window to image timeseries.
-    Assumes (T,C,H,W) tensor input.
+    Taper a `(T, C, Y, X)` image time-series along time (`T`) with a Hann window
+    to reduce spectral leakage at recording boundaries.
     """
-    
-    #for convenience
-    if norm_histogram==True:
-        img=normalize_histogram(img)
+    if norm_histogram:
+        img = normalize_histogram(img)
     else:
         img = normalize_dims(_coerce_tensor(img, float_for_dsp=True), 1)
-        
-    T=img.shape[0]
-    hann=torch.hann_window(T, device=img.device)
-    hann_series=hann.view(T, 1, 1, 1)
-    hann_img=img*hann_series
-    return hann_img
+
+    T = img.shape[0]
+    hann = torch.hann_window(T, device=img.device, dtype=img.dtype)
+    return img * hann.view(T, 1, 1, 1)
+
+
 def is_mps_available() -> bool:
     """Return True when Apple Silicon Metal Performance Shaders (`mps`) is available."""
     try:
@@ -628,29 +627,32 @@ def get_auto_batch_size(
     bytes_per_element_multiplier=10
 ):
     """
-    Generic auto batch size calculator for memory-intensive operations.
-    Returns the number of pixels/elements to process in one batch.
+    Estimate a safe pixel batch size for memory-intensive temporal operations.
     """
-    import psutil
-    
     T = tensor_shape[0] if len(tensor_shape) > 0 else 1
     element_size = 4 if dtype == torch.float32 else 8
     if dtype in (torch.complex64,):
         element_size = 8
-        
-    bytes_per_pixel = T * element_size * bytes_per_element_multiplier
-    
+
+    bytes_per_pixel = max(1, T * element_size * bytes_per_element_multiplier)
+
     if str(device).startswith('cuda') and torch.cuda.is_available():
         torch.cuda.empty_cache()
         dev_idx = 0
         if isinstance(device, torch.device) and device.index is not None:
             dev_idx = device.index
-        total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
-        available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
+        if hasattr(torch.cuda, "mem_get_info"):
+            available_mem, _ = torch.cuda.mem_get_info(dev_idx)
+        else:
+            total_mem = torch.cuda.get_device_properties(dev_idx).total_memory
+            available_mem = total_mem - torch.cuda.memory_allocated(dev_idx)
     else:
         empty_device_cache(device)
-        available_mem = psutil.virtual_memory().available
-        
+        try:
+            import psutil
+            available_mem = psutil.virtual_memory().available
+        except ImportError:
+            available_mem = 2 * (1024 ** 3)  # conservative 2 GiB fallback when psutil is absent
+
     mem_to_use = available_mem * buffer_fraction
-    batch_size = max(1, int(mem_to_use / bytes_per_pixel))
-    return batch_size
+    return max(1, int(mem_to_use / bytes_per_pixel))

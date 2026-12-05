@@ -9,7 +9,6 @@ daughter mitotic FM + sawtooth flash benchmark movie with ``--synthetic``.
 from __future__ import annotations
 
 import argparse
-from glob import glob
 import os
 from pathlib import Path
 from typing import Optional
@@ -20,23 +19,12 @@ import tifffile
 
 DEFAULT_OUT = Path(__file__).resolve().parent / "u2os_nls_minde_22h.ome.tif"
 
-_CANDIDATE_GLOBS = [
-    "/home/*/CODEBASE/cellstream/raw_data/*TwinSisters*22p0h*.tif",
-    "/home/*/.gemini/antigravity-cli/scratch/*_nls_analysis/long_traces/*TwinSisters_Full22p0h*.tif",
-    "/home/*/scratch/*_nls_analysis/long_traces/*TwinSisters_Full22p0h*.tif",
-]
-
 
 def _find_local_source() -> Optional[Path]:
+    """Resolve an external source movie from `CELLSTREAM_TUTORIAL04_SOURCE` if set."""
     env_src = os.environ.get("CELLSTREAM_TUTORIAL04_SOURCE", "").strip()
     if env_src and Path(env_src).is_file():
         return Path(env_src)
-    for pattern in _CANDIDATE_GLOBS:
-        hits = sorted(glob(pattern))
-        for hit in hits:
-            p = Path(hit)
-            if p.is_file():
-                return p
     return None
 
 

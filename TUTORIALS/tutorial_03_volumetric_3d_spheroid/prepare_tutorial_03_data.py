@@ -7,7 +7,8 @@ C02=MinD carrier with 3.87 s sequential Z-sweep lag), physical voxel geometry
 (dz=2.5 um, dxy=0.8125 um, dt=8.98 s), dark offset (95 AU), hydrogel border
 (for `auto_crop_tissue` demo), and the exact measured 3D (dZ, dY, dX) SPIM drift.
 
-Falls back cleanly via `--synthetic-fallback` if no local researchdrive archive is available.
+Falls back cleanly via `--synthetic-fallback` when no external `--archive-dir` or
+`CELLSTREAM_SPIM_ARCHIVE` directory is provided.
 """
 
 from __future__ import annotations
@@ -39,15 +40,13 @@ DEFAULT_OUT_DIR = TUTORIAL_DIR / "d10_s2_starved_EGF_spim"
 
 
 def _resolve_archive_paths(archive_dir: Optional[Path] = None) -> Optional[tuple[Path, Path, Path]]:
+    """Resolve optional external SPIM archive paths from `--archive-dir` or `CELLSTREAM_SPIM_ARCHIVE`."""
     candidates = []
     if archive_dir is not None:
         candidates.append(Path(archive_dir))
     env_dir = os.environ.get("CELLSTREAM_SPIM_ARCHIVE", "").strip()
     if env_dir:
         candidates.append(Path(env_dir))
-    rd_general = Path("/mnt/researchdrive/General")
-    if rd_general.is_dir():
-        candidates.extend(sorted(rd_general.glob("*/analysis_2026_11_20_july_cohorts")))
     for base in candidates:
         zarr_p = base / "registered_pooled_zarrs" / "d10_s2_starved_EGF_reg3d_pool4_uint16.zarr"
         sh_p = base / "data" / "d10_s2_starved_EGF" / "d10_s2_starved_EGF_reg3d_shifts.csv"
@@ -72,7 +71,7 @@ def _write_spim_metadata_files(
   <Experiment>
     Name = d10_s2_starved_EGF_32x_0p8
     Active = true
-    Image file location = {out_dir}
+    Image file location = ./{out_dir.name}
     Purpose = Live 3D spheroid ERK-KTR reporter (C01) + MinD carrier (C02) SPIM timelapse
   </Experiment>
   <Image>
@@ -228,7 +227,7 @@ def build_from_archive(
 
 
 def build_synthetic_fallback(out_dir: Path, T: int = 96, Z: int = 24, H: int = 128, W: int = 128) -> None:
-    """Create a realistic synthetic 3D SPIM spheroid fallback when researchdrive is unmounted."""
+    """Create a synthetic 3D SPIM spheroid benchmark dataset when no external archive is supplied."""
     import scipy.ndimage as ndi
 
     dt_s, dz_um, dxy_um, lag_c2_s = 8.98, 2.5, 0.8125, 3.87

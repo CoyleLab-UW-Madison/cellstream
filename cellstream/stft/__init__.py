@@ -1,7 +1,7 @@
 """
 cellstream.stft
 
-Continuous Wavelet Transform (STFT) processing and feature extraction.
+Short-Time Fourier Transform (STFT) processing and single-cell feature extraction.
 """
 
 from .utils import (

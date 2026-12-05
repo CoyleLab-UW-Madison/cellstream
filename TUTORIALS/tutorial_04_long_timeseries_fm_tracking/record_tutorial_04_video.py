@@ -5,7 +5,7 @@ screencast tutorial driving the real napari-cellstream GUI on a 22-hour live-cel
 U2OS nls-MinDE timelapse (`u2os_nls_minde_22h.ome.tif`, 9901 x 240 x 240, dt = 8.0 s):
 
   Step 1: Lazy Movie Streaming (`Stream Long Movie`) -> open 2.28 GB-equivalent TIFF in <1 s,
-          chill scrub across interphase & mitotic cleavage (~13.8 h), zoom & play waves.
+          scrub across interphase & mitotic cleavage (~13.8 h), zoom & play waves.
   Step 2: Shift+Click clean pixel (92, 99) -> raw drift vs. `High-Pass Detrend` + `STFT (mHz)`
           spectrogram revealing ~40 mHz interphase FM and 14-22 h sawtooth flash ridges.
   Step 3: Long Movie -> `Wave Navigator Scout` (GPU) -> field-wide heatmap & frequency overlay.
@@ -1593,7 +1593,7 @@ def main():
 
     rec.call_then_act(
         "STEP 1 / 6",
-        "Chill Scrub Across 22 Hours & Zoom on Dividing Waves",
+        "Scrub Across 22 Hours & Zoom on Dividing Waves",
         "Tune contrast to {gold:(175, 295)}, scrub smoothly through {coral:mitotic cleavage (~13.8 h)}, then zoom onto the **Twin Sisters** and hit **Play**",
         pill_color=(56, 189, 248),
         highlight=layer_controls,

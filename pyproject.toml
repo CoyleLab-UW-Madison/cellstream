@@ -28,6 +28,7 @@ dependencies = [
     "zarr",
     "pyarrow",
     "scipy",
+    "scikit-image",
     "tomli; python_version < '3.11'",
 ]
 
@@ -41,10 +42,9 @@ cellstream = "cellstream.cli:main"
 
 [project.optional-dependencies]
 registration = ["pystackreg"]
-filters = []
 profiling = ["psutil"]
 viz = ["napari"]
-all = ["cellstream[registration,filters,profiling,viz]"]
+all = ["cellstream[registration,profiling,viz]"]
 
 [tool.setuptools.packages.find]
 where = ["."]

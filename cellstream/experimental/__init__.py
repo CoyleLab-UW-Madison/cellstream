@@ -1,8 +1,7 @@
-# -*- coding: utf-8 -*-
 """
 cellstream.experimental
 
-Experimental features and prototypes.
+Compatibility re-exports for time-series image registration utilities.
 """
 
 from ..registration import register_and_transform_image_timeseries

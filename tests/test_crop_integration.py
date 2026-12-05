@@ -72,7 +72,7 @@ class TestFFTCropIntegration:
         # Zarr store should exist
         assert os.path.exists(out_path)
 
-        # Should have cells/cell_1 and cells/cell_2 groups (v0.2 workspace contract)
+        # Should have cells/cell_1 and cells/cell_2 groups in unified Zarr layout
         assert "cells" in list(crop_root.group_keys())
         cell_keys = list(crop_root["cells"].group_keys())
         assert "cell_1" in cell_keys

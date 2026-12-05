@@ -12,7 +12,7 @@ Fast, PyTorch-accelerated digital signal processing, spectral restoration, and d
 - **Single-Cell, Subcellular & Domain Profiling**: Extract per-cell and nuclear/cytoplasmic time-series from segmentation masks, segment and track coherent iso-frequency domains in 2D monolayers or 3D tissues, and map how protein stoichiometry shapes oscillation frequency.
 - **Automatic Metadata & Out-of-Core Streaming**: Process multi-gigabyte Nikon `.nd2`, OME-TIFF/ImageJ `.tif`, lightsheet sequence folders, and Zarr datasets within available RAM/VRAM, automatically carrying forward frame intervals, physical micron scales, multi-epoch stitches, and optogenetic stimulation ROIs.
 - **3D Z-Stack & Volumetric Lightsheet Restoration**: Analyze 3D Z-stacks without canceling out-of-phase waves across planes, correct 2D/3D sample drift while preserving traveling waves, align sequential Z-sweep channel delays, export ImageJ-ready hyperstacks, and render 3D volumetric, cutaway, and showcase views.
-- **Turnkey `.toml` Workflows & Agent Integration**: Run reproducible multi-step analyses from concise `.toml` configs (`cellstream run`), scaffold pipelines from built-in presets (`cellstream init`), or connect AI assistants via `cellstream mcp` to inspect datasets, configure workflows, and render 3D outputs.
+- **Declarative `.toml` Workflows & Agent Integration**: Run reproducible multi-step analyses from concise `.toml` configs (`cellstream run`), scaffold pipelines from built-in presets (`cellstream init`), or connect AI assistants via `cellstream mcp` to inspect datasets, configure workflows, and render 3D outputs.
 
 ---
 
@@ -131,15 +131,20 @@ import cellstream as cs
 
 # Zero-pixel hardware inspection + bounded-memory streaming
 meta = cs.inspect_file_metadata("path/to/movie.nd2")
-with cs.open_stream("path/to/movie.nd2", z_policy="max") as stream:
-    vol = stream.read_all()
+with cs.open_stream("path/to/movie.nd2") as stream:
+    vol = stream.to_tensor(z_policy="max")
 
 # Phase Vocoder FM features & standalone offscreen 3D raycast rendering
 vocoder = cs.generate_vocoder_features(vol, dt_s=meta.dt_s, min_freq_mhz=8.0, max_freq_mhz=65.0)
+voxel_zyx = (
+    (meta.voxel_um["z"], meta.voxel_um["y"], meta.voxel_um["x"])
+    if meta.voxel_um and all(meta.voxel_um.get(k) for k in ("z", "y", "x"))
+    else (2.5, 0.8, 0.8)
+)
 rgb = cs.render_volumetric_raycast(
     scalar_zyx=vocoder["freq_mhz"],
     weight_zyx=vocoder["z_score"],
-    voxel_um=meta.voxel_um.as_tuple() if meta.voxel_um else (2.5, 0.8, 0.8),
+    voxel_um=voxel_zyx,
     mode="cutaway",
 )
 ```

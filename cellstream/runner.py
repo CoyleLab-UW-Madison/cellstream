@@ -4,12 +4,13 @@ cellstream.runner
 TOML job configuration loader, parser, and sequential pipeline execution engine.
 """
 
+from __future__ import annotations
+
 import glob
 import importlib
 import inspect
 import os
 import re
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 

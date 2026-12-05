@@ -1,10 +1,17 @@
+"""
+cellstream.pixels.process
+
+Segmentation-free pixel-level oscillation profiling for mapping how local
+protein concentrations and stoichiometry encode wave frequency and amplitude.
+"""
+
 import logging
 import gc
 import torch
 import pandas as pd
 from pathlib import Path
 
-from ..image import load_image
+from ..io import load_image
 from ..fft import generate_fft_features
 from ..registration import register_and_transform_image_timeseries
 
@@ -35,7 +42,22 @@ def profile_image_pixels(
     filename_label="unknown"
 ):
     """
-    Profiles pixel-level features from a single microscopy image time-series using cellstream.
+    Profile oscillatory pixels directly from a `(T, C, Y, X)` movie without
+    requiring cell segmentation masks.
+
+    Biological & Algorithmic Summary
+    --------------------------------
+    1. Computes per-pixel temporal FFT spectra (`z_score`, amplitude, phase).
+    2. Combines spectral Z-scores across channels via `filter_method`
+       (`'product'` multiplies Z-scores across channels to select pixels where
+       all channels oscillate coherently; `'min'`, `'max'`, `'channel'`, or a
+       custom callable are also supported).
+    3. Identifies oscillatory pixels whose composite Z-score exceeds `c_val`
+       within `[min_bin, max_bin)` subject to `peak_constraint` (`'exactly_one'`
+       rejects multi-harmonic/noisy pixels; `'at_least_one'` keeps any supra-threshold pixel).
+    4. Returns a tidy DataFrame recording each oscillatory pixel's `(x, y)`,
+       temporal mean expression levels (e.g. `E`, `D`), dominant `F_bin`,
+       spectral amplitudes, and cross-channel phase offsets.
     """
     #gather metadata
     run_metadata = locals().copy()

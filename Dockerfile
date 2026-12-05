@@ -23,6 +23,7 @@ RUN pip install \
     pandas \
     pyarrow \
     scipy \
+    scikit-image \
     matplotlib \
     tifffile \
     nd2 \

@@ -2,8 +2,8 @@
 # cellstream Job Configuration Example: Single CWT Job
 #
 # Usage:
-#   cellstream run examples/example_job.toml
-#   cellstream run examples/example_job.toml --dry-run
+#   cellstream run examples/tomls/example_job.toml
+#   cellstream run examples/tomls/example_job.toml --dry-run
 # ─────────────────────────────────────────────────────────────────────────────
 
 [defaults]

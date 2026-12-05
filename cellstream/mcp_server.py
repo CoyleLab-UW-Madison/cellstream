@@ -95,7 +95,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "render_3d_volume",
-        "description": "Render an offscreen 3D raycast, 90-degree cutaway wedge, smoked-glass X-ray shell, optical slice, or 2x2 showcase PNG from a spectral3d .zarr store.",
+        "description": "Render an offscreen 3D raycast, 90-degree cutaway wedge, semi-transparent shell, optical slice, or 2x2 showcase PNG from a spectral3d .zarr store.",
         "inputSchema": {
             "type": "object",
             "properties": {

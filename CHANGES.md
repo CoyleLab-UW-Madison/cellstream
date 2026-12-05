@@ -4,6 +4,10 @@
 
 Building directly on `cellstream`'s GPU-accelerated DSP, phase-field, and single-cell extraction core, `v0.2.0` adds hardware-aware streaming I/O, Zarr v2/v3 portability, declarative workflows, an agent-ready MCP interface, and full 3D/5D lightsheet restoration.
 
+### Pure-PyTorch CWT Engine & Cross-Platform Acceleration
+* **Native PyTorch Wavelet Engine (`cellstream.cwt.engine`):** Implemented a self-contained PyTorch Continuous Wavelet Transform module (`gmw`, `morlet`, `bump`, `cmhat`, `hhhat`) with chunked FFT workspaces, fused subband reductions, and continuous/discrete frequency-to-scale mapping, removing external CWT/Numba/CuPy dependencies.
+* **Unified CUDA, Apple Silicon (`mps`) & CPU Support (`cellstream.utils`):** Added automatic device selection (`get_compute_device`), cross-backend cache release (`empty_device_cache`), and live hardware/memory telemetry (`query_hardware_telemetry`).
+
 ### Hardware Metadata & Bounded-Memory Streaming
 * **Zero-Pixel Acquisition Inspection (`cellstream.metadata`):** Added `inspect_file_metadata` and `build_folder_manifest` across Nikon `.nd2` (multi-epoch timing, pixel calibration, DMD stimulation ROIs), OME-TIFF/ImageJ `.tif`, Flamingo SPIM sequence directories (with Z-sweep lag parsing and dropped-channel filtering), and Zarr v2/v3 stores (`TCZYX` / `TZCYX`).
 * **Streaming & Memory Planning (`cellstream.io`, `cellstream.zstack`):** Added `plan_memory_strategy`, chunked `MovieStream` / `open_stream`, pure-PyTorch `scatter_mean_std`, unified Zarr v2/v3 read/write helpers, ImageJ `<4 GB` / BigTIFF hyperstack export, and configurable Z-stack reductions (`max`, `mean`, `focus_weighted`, `spectral_3d`, `keep`).
@@ -28,11 +32,11 @@ Building directly on `cellstream`'s GPU-accelerated DSP, phase-field, and single
 ## Earlier Releases & Core Updates (Phase, FTLE, Streamlines & Spatial Cropping)
 
 ### Architecture & Restructuring
-* **Phase & Flow Merge:** Unified the `flow/` and `phase/` modules under `phase/` alongside `cellstream.features`, centralizing phase-field and flow analysis into a clean API.
+* **Phase & Flow Merge:** Unified the `flow/` and `phase/` modules under `cellstream.phase`, centralizing phase-field and flow analysis into a clean API.
 * **Module & Schema Polish:** Consolidated `generate_phase_features` utilities, refined device defaults, and added shape validation for Zarr schema handling.
 
 ### Advanced Flow Dynamics (FTLE & Streamlines)
-* **High-Performance Tracing:** Introduced a GPU-accelerated particle streamline tracer for oscillatory vector fields.
+* **Streamline Tracing:** Added a GPU-accelerated particle streamline tracer for oscillatory vector fields.
 * **FTLE Computation:** Added capabilities to compute both **Forward and Backward FTLE** (Finite-Time Lyapunov Exponent) fields.
 * **Advanced Streamline Models:** Added phase-colored particles, static streamlines, and a birth-rate particle injection model with `stream_mask` support.
 

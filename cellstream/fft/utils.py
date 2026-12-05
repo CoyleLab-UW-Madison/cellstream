@@ -1,26 +1,23 @@
 """
 cellstream.fft.utils
-FFT Feature Extraction and Analysis Module
 
-@authors: coylelab
+Fast Fourier Transform (FFT) feature extraction and dominant-carrier peak
+querying for time-resolved fluorescence microscopy.
 
-This module provides tools to extract per-pixel frequency-domain features from
-time-resolved microscopy data using FFT, and to map these features to single-cell
-summaries via segmentation masks. The extracted features can include amplitude,
-normalized amplitude, z-scored amplitude, and phase, enabling a rich downstream
-analysis of cell oscillatory behavior in the frequency domain.
-
-Main Components:
-----------------
+Main Components
+---------------
 1. `generate_fft_features`:
-    Computes per-pixel FFT features from 4D image stacks (T x C x X x Y).
+    Computes per-pixel temporal rFFT spectra from 4D `(T, C, Y, X)` movies,
+    returning raw amplitude, fraction-of-total-spectrum `normalized_amplitude`,
+    per-pixel spectral SNR `z_score` (how many standard deviations a frequency
+    bin rises above that pixel's spectral background), and Fourier `phase`.
 
 2. `query_fft_features`:
-    Extracts the dominant frequency features per pixel or channel and computes
-    phase differences relative to a reference ("carrier") channel.
-
-3. `extract_single_cell_data`:
-    Aggregates FFT-derived features at the single-cell level using segmentation masks.
+    Finds the dominant oscillatory frequency bin (`>= cutoff_frequency_bin`) in
+    `carrier_index` at every pixel and evaluates amplitude, normalized amplitude,
+    z-score, and cross-channel phase difference (`[0, 2*pi)`) across all channels
+    at that carrier frequency, while also recording each channel's own peak bin
+    in `argmaxes` (and physical Hz in `frequencies` when `sampling` is provided).
 """
 
 import logging
@@ -42,18 +39,9 @@ def _infer_batch_size(
     buffer_fraction=0.5,
 ):
     """
-    Infers the batch size to use for processing based on available memory.
+    Estimate the number of pixels to process per FFT batch within available memory.
     """
-    try:
-        import torch
-    except ImportError:
-        warnings.warn(
-            "PyTorch not found, which is required for FFT processing. "
-            "Cannot infer batch size. Falling back to no batching."
-        )
-        return None
-
-    T, C, X, Y = img_shape
+    T, C, Y, X = img_shape
     mem_to_use = 0
 
     is_cuda = str(device).startswith("cuda")
@@ -88,31 +76,21 @@ def _infer_batch_size(
     if max_bin is None:
         max_bin = F
     
-    # Peak memory usage within the loop for a single pixel
-    # input_batch (float32) + fft_chunk (complex64) + amp (float32) + other intermediates
-    mem_per_pixel = (T * C * 4) + (F * C * 8) + (F * C * 4) 
+    # Peak memory usage within the loop for a single pixel:
+    # input_batch (float32) + fft_chunk (complex64) + amp (float32)
+    mem_per_pixel = (T * C * 4) + (F * C * 8) + (F * C * 4)
 
-    # Add memory for the features that are computed
-    num_features = len(fft_features_to_process)
-    # This is a conservative estimate, assuming all features need temporary storage of size F*C*4
-    # A more precise calculation would depend on which features are requested.
     if "normalized_amplitude" in fft_features_to_process:
         mem_per_pixel += F * C * 4
     if "z_score" in fft_features_to_process:
         mem_per_pixel += F * C * 4
-    if "phase" in fft_features_to_process:
-        # phase is derived from fft_chunk, so amp is not needed at the same time
-        # but let's be conservative
-        pass
 
-    # Add a small epsilon to avoid division by zero
-    if mem_per_pixel == 0: mem_per_pixel = 1
+    if mem_per_pixel == 0:
+        mem_per_pixel = 1
 
-    max_pixels_in_batch = mem_to_use / mem_per_pixel
-    
-    if max_pixels_in_batch < 1: max_pixels_in_batch = 1
+    max_pixels_in_batch = max(1, int(mem_to_use / mem_per_pixel))
+    return max_pixels_in_batch
 
-    return int(max_pixels_in_batch)
 
 def generate_fft_features(
     image,
@@ -126,35 +104,32 @@ def generate_fft_features(
     **kwargs,
 ):
     """
-    Compute FFT-based feature maps from a time-resolved image stack.
+    Compute per-pixel FFT feature maps from a time-resolved microscopy stack.
 
-    Parameters:
-    -----------
-    image : torch.Tensor
-        4D tensor of shape (T, C, X, Y) representing the input image stack.
+    Parameters
+    ----------
+    image : torch.Tensor or array-like
+        Time-series stack normalized to `(T, C, Y, X)`.
     normalize_histogram : bool
-        Whether to histogram-equalize the input image before processing.
+        If True, standardizes each frame and channel `(frame - mean) / std` prior
+        to FFT to compensate for photobleaching or global illumination drift.
     max_bin : int or None
-        Maximum number of frequency bins to keep from the FFT.
-        If None, keeps all bins.
-    batch_size : int or None
-        If set, computes FFTs in flattened spatial batches to save memory.
-    device : torch.device
-        Device to use for batched FFT computation.
+        Number of positive frequency bins `[:max_bin]` to retain (`None` keeps all `T // 2 + 1`).
+    batch_size : int, `'auto'`, or None
+        Flattened pixel batch size used to bound GPU/CPU memory.
+    device : str, torch.device, or None
+        Compute device (`'cuda'`, `'mps'`, `'cpu'`); unavailable accelerators fall back automatically.
     fft_features_to_process : list of str
-        List of which FFT features to compute. Options:
-        - 'full_amplitude'
-        - 'normalized_amplitude'
-        - 'z_score'
-        - 'phase'
+        Subset of `['full_amplitude', 'normalized_amplitude', 'z_score', 'phase']`.
     downsample_by : float or None
-        If set, spatially downsamples the input image by this scale factor.
+        Optional spatial downsampling factor applied before FFT.
     return_timeseries : bool
-        If True, adds the preprocessed timeseries to the results dictionary.
-    Returns:
-    --------
+        If True, includes the preprocessed `(T, C, Y, X)` movie under `'timeseries'`.
+
+    Returns
+    -------
     feature_map : dict
-        Dictionary of FFT features keyed by feature type, each of shape (F, C, X, Y).
+        Dictionary of `(F, C, Y, X)` tensors plus `'_attrs'` metadata.
     """
 
     if fft_features_to_process is None:
@@ -407,19 +382,19 @@ def query_fft_features(
         logger.warning(f"{requested} not in features; defaulting to {peak_method}...")
 
     num_channels = fft_features[peak_method].shape[1]
-    maxes, argmaxes = torch.max(fft_features[peak_method][cutoff_frequency_bin:], dim=0)
+    _, argmaxes = torch.max(fft_features[peak_method][cutoff_frequency_bin:], dim=0)
 
-    # Set all non-carrier channels to use carrier's argmax
+    # Evaluate amplitude, z-score, and phase difference across all channels at the
+    # carrier channel's dominant frequency bin (`carrier_index`), while keeping each
+    # channel's independent dominant bin in `argmaxes` / `frequencies` below.
     query_image = argmaxes.unsqueeze(0).clone().contiguous()
-    carrier_argmax = query_image[:, carrier_index, :, :].unsqueeze(1)
+    carrier_argmax = query_image[:, carrier_index : carrier_index + 1, :, :].clone()
     non_carrier_mask = torch.ones(num_channels, dtype=torch.bool)
     non_carrier_mask[carrier_index] = False
-    query_image_clone = query_image.clone()
-    query_image_clone[:, non_carrier_mask, :, :] = carrier_argmax.expand(
+    query_image[:, non_carrier_mask, :, :] = carrier_argmax.expand(
         -1, non_carrier_mask.sum().item(), -1, -1
     )
-
-    query_image = query_image_clone + cutoff_frequency_bin
+    query_image = query_image + cutoff_frequency_bin
 
     queried_features = {}
 

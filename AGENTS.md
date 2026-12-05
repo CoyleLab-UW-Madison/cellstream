@@ -2,12 +2,12 @@
 
 `cellstream` is a PyTorch-accelerated microscopy signal-processing and biophysical oscillation analysis library (`v0.2.0`), built around Zarr-backed composable pipelines and interactive Python/IPython primitives.
 
-## 1. Turn-0 Operating Rules
+## 1. Core Operating Principles
 
 1. **Inspect metadata before touching pixels.** Never call `tifffile.imread(...)` or `nd2.imread(...)` blindly on `.nd2`, `.tif/.tiff`, `.zarr`, or SPIM folders (datasets can be 10–100+ GB). Always inspect hardware metadata and compute a bounded-memory plan first:
    - CLI: `python -m cellstream.cli inspect <path>`
    - Python: `meta = cs.inspect_file_metadata(path)` + `plan = cs.plan_memory_strategy(meta, z_policy=..., downsample_by=...)`
-2. **Stream or ingest into chunked `.zarr`.** Use `cs.open_stream(path, z_policy=...)` (`MovieStream`) or a `.toml` `ingest` stage to populate shared `.zarr` workspaces (`cellstream.io` supports both Zarr v2 and Zarr v3).
+2. **Stream or ingest into chunked `.zarr`.** Use `cs.open_stream(path)` (`MovieStream`, then `.to_tensor(z_policy=...)` or `.iter_temporal_windows(...)`) or a `.toml` `ingest` stage to populate shared `.zarr` workspaces (`cellstream.io` supports both Zarr v2 and Zarr v3).
 3. **Preserve hardware units.** Propagate `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`, `channel_names`, `channel_delays_s`, `epochs`, `dmd_rois`) so spectra report in physical `mHz` and geometry in `µm`.
 4. **Pure PyTorch & modular extensions.** All per-label reductions run natively in pure PyTorch (`cellstream.utils.scatter_mean_std`) with standard wheels. Keep study-specific gating or cohort rules in project-local `type = "custom"` `.toml` stage hooks rather than core `cellstream/`.
 
@@ -60,15 +60,15 @@ table_name = "cohort_scores"
 custom_threshold = 2.0
 ```
 
-`cellstream.stages.run_custom_stage` resolves relative `.py` paths against the `.toml` file's directory, injects requested parameters (`stores`, `zarr_path`, `output`, `params`, plus matching TOML keys), and automatically saves any returned `pd.DataFrame` as `<stem>_<table_name>.parquet` (or `.csv`).
+`cellstream.stages.run_custom_stage` resolves relative `.py` paths against the `.toml` file's directory, injects requested parameters (`stores`, `zarr_path`, `images_directory`, `masks_directory`, `output`, plus matching TOML keys), and automatically saves any returned `pd.DataFrame` as `<stem>_<table_name>.parquet` (or `.csv`).
 
 ## 4. Environments, Testing & Optional MCP Server
 
-- **Local Conda Environments**:
-  - `cellstreamer`: Python 3.10 environment with CUDA PyTorch, `zarr` v2, `pytest`, and `napari` (`conda activate cellstreamer`).
-  - `cs`: Python 3.13 environment with `zarr` v3 and `pyarrow` (`conda activate cs`).
+- **Conda Environments**:
+  - CUDA / Linux & Windows GPU: `conda env create -f environment_cuda.yml`
+  - CPU / Apple Silicon (`mps`): `conda env create -f environment_cpu.yml`
 - **Running CLI & Tests**:
-  Use `python -m cellstream.cli ...` and `MPLCONFIGDIR=/tmp/mpl_cache XDG_CONFIG_HOME=/tmp/xdg_config python -m pytest ...` (no standalone wrapper binaries needed).
+  Run CLI commands via `cellstream ...` (or `python -m cellstream.cli ...`) and run the test suite via `python -m pytest tests/`.
 - **MCP Server**:
   `python -m cellstream.cli mcp` starts a zero-dependency stdio JSON-RPC 2.0 server (`cellstream/mcp_server.py`) exposing `inspect_dataset`, `list_workflows`, `list_pipeline_stages`, `generate_workflow_toml`, `validate_pipeline_toml`, `run_pipeline_toml`, and `render_3d_volume`.
 - **Interactive Video Tutorials (`TUTORIALS/`)**:
