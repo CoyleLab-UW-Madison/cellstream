@@ -172,6 +172,164 @@ def scatter_mean_std(
     return mean, std
 
 
+def scatter_weighted_mean_std(
+    src,
+    weights,
+    index,
+    dim=-1,
+    dim_size=None,
+    empty_fill=0.0,
+):
+    """
+    Pure-PyTorch weighted spatial mean and standard deviation grouped by integer mask `index`.
+
+    Used by Carrier-Weighted Spatial Lock-In to weight cortical carrier-wave pixels by
+    their instantaneous carrier amplitude `|W_carrier|` while suppressing non-oscillating
+    nuclear or interior pixels without requiring hard threshold cutoffs. Falls back to
+    uniform unweighted mean on any label/frame whose weights sum to zero.
+    """
+    if weights is None:
+        return scatter_mean_std(src, index, dim=dim, dim_size=dim_size, unbiased=True, empty_fill=empty_fill)
+
+    if not isinstance(src, torch.Tensor):
+        src = torch.as_tensor(src)
+    if not isinstance(weights, torch.Tensor):
+        weights = torch.as_tensor(weights)
+    if not isinstance(index, torch.Tensor):
+        index = torch.as_tensor(index)
+
+    src_f = src if src.is_floating_point() else src.float()
+    w_f = weights.to(device=src_f.device, dtype=src_f.dtype).clamp(min=0.0)
+    if w_f.shape != src_f.shape:
+        w_f = w_f.expand_as(src_f)
+    idx = index.to(device=src_f.device, dtype=torch.long)
+
+    if dim < 0:
+        dim = src_f.dim() + dim
+
+    while idx.dim() < src_f.dim():
+        idx = idx.unsqueeze(0)
+    idx_exp = idx.expand_as(src_f)
+
+    if dim_size is None:
+        dim_size = int(idx.max().item()) + 1 if idx.numel() > 0 else 0
+
+    out_shape = list(src_f.shape)
+    out_shape[dim] = dim_size
+    if dim_size == 0 or src_f.numel() == 0:
+        empty = torch.full(out_shape, empty_fill, dtype=src_f.dtype, device=src_f.device)
+        return empty, empty.clone()
+
+    ones = torch.ones((), dtype=src_f.dtype, device=src_f.device).expand_as(src_f)
+    counts = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    w_sums = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    wx_sums = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    u_sums = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+
+    counts.scatter_add_(dim, idx_exp, ones)
+    w_sums.scatter_add_(dim, idx_exp, w_f)
+    wx_sums.scatter_add_(dim, idx_exp, w_f * src_f)
+    u_sums.scatter_add_(dim, idx_exp, src_f)
+
+    has_w = w_sums > 1e-12
+    mean_w = wx_sums / w_sums.clamp(min=1e-12)
+    mean_u = u_sums / counts.clamp(min=1.0)
+    mean = torch.where(has_w, mean_w, mean_u)
+
+    diff_sq = (src_f - mean.gather(dim, idx_exp)).square()
+    w_var = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    u_var = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
+    w_var.scatter_add_(dim, idx_exp, w_f * diff_sq)
+    u_var.scatter_add_(dim, idx_exp, diff_sq)
+
+    std_w = torch.sqrt((w_var / w_sums.clamp(min=1e-12)).clamp(min=0.0))
+    std_u = torch.where(
+        counts > 1.0,
+        torch.sqrt((u_var / (counts - 1.0).clamp(min=1.0)).clamp(min=0.0)),
+        torch.zeros_like(u_var),
+    )
+    std = torch.where(has_w, std_w, std_u)
+
+    if empty_fill != 0.0:
+        fill_t = torch.tensor(empty_fill, dtype=src_f.dtype, device=src_f.device)
+        mean = torch.where(counts > 0.0, mean, fill_t)
+        std = torch.where(counts > 0.0, std, fill_t)
+    else:
+        mean = torch.where(counts > 0.0, mean, torch.zeros_like(mean))
+        std = torch.where(counts > 0.0, std, torch.zeros_like(std))
+
+    return mean, std
+
+
+def scatter_circular_mean_std(
+    angles,
+    index,
+    weights=None,
+    dim=-1,
+    dim_size=None,
+    wrap="signed",
+    empty_fill=0.0,
+):
+    """
+    Circular directional mean `atan2(<sin>, <cos>)` and circular standard deviation
+    `sqrt(-2 * ln(R))` (radians) grouped by integer mask `index`.
+
+    Prevents wrap-around averaging artifacts near `0` / `2*pi` radians (for example,
+    pixels at `0.01` and `6.27` rad correctly average to `0.00` rad rather than `pi`).
+    `wrap="2pi"` maps the mean into `[0, 2*pi)`; `wrap="signed"` keeps `(-pi, pi]`.
+    """
+    if not isinstance(angles, torch.Tensor):
+        angles = torch.as_tensor(angles)
+    ang_f = angles if angles.is_floating_point() else angles.float()
+
+    cos_m, _ = scatter_weighted_mean_std(
+        torch.cos(ang_f), weights, index, dim=dim, dim_size=dim_size, empty_fill=float("nan")
+    )
+    sin_m, _ = scatter_weighted_mean_std(
+        torch.sin(ang_f), weights, index, dim=dim, dim_size=dim_size, empty_fill=float("nan")
+    )
+    valid = torch.isfinite(cos_m) & torch.isfinite(sin_m)
+
+    mean_ang = torch.atan2(sin_m, cos_m)
+    if str(wrap).lower() in ("2pi", "unsigned", "positive"):
+        mean_ang = mean_ang % (2.0 * torch.pi)
+
+    r_len = torch.hypot(cos_m, sin_m).clamp(min=1e-8, max=1.0)
+    circ_std = torch.sqrt((-2.0 * torch.log(r_len)).clamp(min=0.0))
+
+    fill_t = torch.tensor(empty_fill, dtype=ang_f.dtype, device=ang_f.device)
+    mean_ang = torch.where(valid, mean_ang, fill_t)
+    circ_std = torch.where(valid, circ_std, fill_t)
+    return mean_ang, circ_std
+
+
+def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int) -> torch.Tensor:
+    """
+    Apply reflection-padded, NaN-safe 1D boxcar smoothing along the trailing time axis `T`
+    of a `(N, B, T)` float32 tensor. Returns the input unchanged if `window_frames <= 1`.
+    """
+    w = int(window_frames) if window_frames is not None else 1
+    if w <= 1 or tensor_nbt.numel() == 0 or tensor_nbt.shape[-1] < 2:
+        return tensor_nbt
+    t_len = tensor_nbt.shape[-1]
+    half = min(w // 2, t_len - 1)
+    if half < 1:
+        return tensor_nbt
+    k_eff = 2 * half + 1
+    orig_shape = tensor_nbt.shape
+    flat = tensor_nbt.reshape(-1, 1, t_len)
+    if torch.isnan(flat).any():
+        valid = torch.isfinite(flat)
+        clean = torch.where(valid, flat, torch.zeros_like(flat))
+        num = F.avg_pool1d(F.pad(clean, (half, half), mode="reflect"), kernel_size=k_eff, stride=1)
+        den = F.avg_pool1d(F.pad(valid.to(flat.dtype), (half, half), mode="reflect"), kernel_size=k_eff, stride=1)
+        smoothed = torch.where(valid & (den > 0.0), num / den.clamp(min=1e-8), flat)
+        return smoothed.reshape(orig_shape)
+    padded = F.pad(flat, (half, half), mode="reflect")
+    smoothed = F.avg_pool1d(padded, kernel_size=k_eff, stride=1)
+    return smoothed.reshape(orig_shape)
+
+
 def traces_to_4d(traces, time_dim=-1):
     """
     Adapt 1D (T,), 2D (N_cells, T) / (T, N_cells), or 3D (N_cells, C, T) / (T, C, N_cells)

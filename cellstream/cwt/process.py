@@ -27,7 +27,132 @@ except ImportError:
 
 from ..io import load_image, load_masks, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
-from .utils import generate_cwt_image_cellstreams, extract_cwt_cellstreams
+from .utils import (
+    generate_cwt_image_cellstreams,
+    extract_cwt_cellstreams,
+    extract_lock_in_cellstreams,
+)
+
+
+def _augment_outputs_for_spatial_lock_in(channel_outputs, carrier_channel, spatial_weight="carrier"):
+    """
+    Ensure `lock_in_x` / `lock_in_y` (and carrier `amp` when `spatial_weight='carrier'`)
+    are computed internally so mask aggregation performs true Spatial Lock-In before
+    polar conversion, tracking temporary keys for clean removal afterward.
+    """
+    if channel_outputs is None:
+        return None, {}
+    exec_co = {ch: list(outs) for ch, outs in channel_outputs.items()}
+    temp_added = {}
+    need_carrier_weight = False
+
+    for ch, outs in list(exec_co.items()):
+        if ("lock_in" in outs) or ("lock_in_phase" in outs):
+            for aux in ("lock_in_x", "lock_in_y"):
+                if aux not in outs:
+                    outs.append(aux)
+                    temp_added.setdefault(ch, set()).add(aux)
+            if str(spatial_weight).strip().lower() == "carrier":
+                need_carrier_weight = True
+        if "carrier_weighted_amp" in outs and str(spatial_weight).strip().lower() == "carrier":
+            need_carrier_weight = True
+
+    if need_carrier_weight and carrier_channel is not None:
+        c_outs = exec_co.setdefault(carrier_channel, [])
+        if "amp" not in c_outs:
+            c_outs.append("amp")
+            temp_added.setdefault(carrier_channel, set()).add("amp")
+
+    return exec_co, temp_added
+
+
+def _resolve_carrier_amp_tensor(cwt_features, carrier_channel, channel_names=None):
+    if carrier_channel is None:
+        return None
+    cand_keys = [carrier_channel]
+    if channel_names is not None and 0 <= int(carrier_channel) < len(channel_names):
+        cand_keys.insert(0, channel_names[int(carrier_channel)])
+    for ck in cand_keys:
+        ch_dict = cwt_features.get(ck)
+        if isinstance(ch_dict, dict) and "amp" in ch_dict:
+            return ch_dict["amp"]
+    return None
+
+
+def _cleanup_temp_cwt_features(cwt_features, temp_added, channel_names=None):
+    for ch_idx, tmp_keys in temp_added.items():
+        key_name = (
+            channel_names[int(ch_idx)]
+            if (channel_names is not None and isinstance(ch_idx, int) and 0 <= ch_idx < len(channel_names))
+            else ch_idx
+        )
+        ch_dict = cwt_features.get(key_name)
+        if isinstance(ch_dict, dict):
+            for tk in tmp_keys:
+                ch_dict.pop(tk, None)
+            if len(ch_dict) == 0:
+                cwt_features.pop(key_name, None)
+        attrs = cwt_features.get("_attrs")
+        if isinstance(attrs, dict) and isinstance(attrs.get("channel_outputs"), dict):
+            co_d = attrs["channel_outputs"]
+            if ch_idx in co_d:
+                co_d[ch_idx] = [k for k in co_d[ch_idx] if k not in tmp_keys]
+                if len(co_d[ch_idx]) == 0:
+                    co_d.pop(ch_idx, None)
+
+
+def _extract_cwt_feature_trajectories_for_channel(
+    features_dict,
+    masks,
+    carrier_amp=None,
+    skip_keys=(),
+    phase_mode="dual_phase",
+    spatial_weight="carrier",
+    lock_in_smooth_frames=5,
+):
+    """
+    Extract `(means, stds)` per requested feature in `features_dict`, routing
+    `lock_in` / `lock_in_phase` through Carrier-Weighted Spatial Lock-In and
+    `phase` / `phase_difference` through circular statistics.
+    """
+    extracted = {}
+    li_cache = None
+    want_li = any(
+        (k in features_dict) and (k not in skip_keys) for k in ("lock_in", "lock_in_phase")
+    )
+    if want_li and ("lock_in_x" in features_dict) and ("lock_in_y" in features_dict):
+        li_cache = extract_lock_in_cellstreams(
+            features_dict["lock_in_x"],
+            features_dict["lock_in_y"],
+            masks,
+            carrier_amp=carrier_amp,
+            phase_mode=phase_mode,
+            spatial_weight=spatial_weight,
+            lock_in_smooth_frames=lock_in_smooth_frames,
+        )
+
+    sw_carrier = str(spatial_weight).strip().lower() == "carrier"
+    w_opt = carrier_amp if sw_carrier else None
+
+    for feat_key, feat_tensor in features_dict.items():
+        if feat_key in skip_keys:
+            continue
+        if feat_key in ("lock_in", "lock_in_phase") and li_cache is not None:
+            means, stds = li_cache[feat_key]
+        elif feat_key == "carrier_weighted_amp":
+            means, stds = extract_cwt_cellstreams(feat_tensor, masks, weights=carrier_amp)
+        elif feat_key == "phase_difference":
+            means, stds = extract_cwt_cellstreams(
+                feat_tensor, masks, weights=w_opt, circular=True, circular_wrap="2pi"
+            )
+        elif feat_key == "phase":
+            means, stds = extract_cwt_cellstreams(
+                feat_tensor, masks, circular=True, circular_wrap="signed"
+            )
+        else:
+            means, stds = extract_cwt_cellstreams(feat_tensor, masks)
+        extracted[feat_key] = (means, stds)
+    return extracted
 
 def process_cwt_image_cellstreams(
     image,
@@ -105,6 +230,13 @@ def process_cwt_image_cellstreams(
     if save_processed_timeseries:
         cwt_kwargs["return_timeseries"] = True
 
+    phase_mode_val = cwt_kwargs.get("phase_mode", "dual_phase")
+    spatial_weight_val = cwt_kwargs.get("spatial_weight", "carrier")
+    lock_in_smooth_val = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
+    exec_co, temp_added = _augment_outputs_for_spatial_lock_in(
+        channel_outputs, carrier_channel, spatial_weight=spatial_weight_val
+    )
+
     cwt_features = generate_cwt_image_cellstreams(
         image,
         min_scale=min_scale,
@@ -118,31 +250,44 @@ def process_cwt_image_cellstreams(
         mean_center=mean_center,
         carrier_channel=carrier_channel,
         channel_names=channel_names,
-        channel_outputs=channel_outputs,
+        channel_outputs=exec_co,
         sampling=sampling,
         **cwt_kwargs,
     )
     if acquisition_metadata is not None and isinstance(cwt_features.get("_attrs"), dict):
         cwt_features["_attrs"]["acquisition"] = acquisition_metadata
-    
+
+    carrier_amp_tensor = _resolve_carrier_amp_tensor(cwt_features, carrier_channel, channel_names)
+
     # Compile results into a tidy/long-form dataframe using vectorized ops
     dfs = []
     fast_cell_summary = {}
-    
+
     for ch_key, features_dict in cwt_features.items():
         if ch_key == "_attrs" or not isinstance(features_dict, dict):
             continue
-        for feat_key, feat_tensor in features_dict.items():
-            # Extract trajectories
-            means, stds = extract_cwt_cellstreams(feat_tensor, masks)
-            
+        ch_idx_lookup = (
+            channel_names.index(ch_key)
+            if (channel_names is not None and ch_key in channel_names)
+            else ch_key
+        )
+        skip_set = temp_added.get(ch_idx_lookup, set())
+        extracted_ch = _extract_cwt_feature_trajectories_for_channel(
+            features_dict,
+            masks,
+            carrier_amp=carrier_amp_tensor,
+            skip_keys=skip_set,
+            phase_mode=phase_mode_val,
+            spatial_weight=spatial_weight_val,
+            lock_in_smooth_frames=lock_in_smooth_val,
+        )
+        for feat_key, (means, stds) in extracted_ch.items():
             means_np = means.detach().cpu().numpy()
             stds_np = stds.detach().cpu().numpy()
-            
+
             num_cells, num_banks, T_len = means_np.shape
-            
+
             # --- Per-Cell Summary Statistics for Zarr Attributes ---
-            # Pre-compute temporal means from tensors to attach onto Zarr cell groups
             temp_mean = means_np.mean(axis=-1)
             temp_std = stds_np.mean(axis=-1)
             for c_idx in range(num_cells):
@@ -150,16 +295,15 @@ def process_cwt_image_cellstreams(
                     key = f"ch{ch_key}_{feat_key}_bank{b_idx}"
                     fast_cell_summary.setdefault(c_idx, {})[f"{key}_mean"] = temp_mean[c_idx, b_idx].item()
                     fast_cell_summary[c_idx][f"{key}_std"] = temp_std[c_idx, b_idx].item()
-            
+
             # --- Tidy Long-Form DataFrame Assembly ---
-            # Build (cell_id, filter_bank, frame) coordinate grid
             cell_ids, bank_indices, frames = np.meshgrid(
                 np.arange(num_cells),
                 np.arange(num_banks),
                 np.arange(T_len),
                 indexing='ij'
             )
-            
+
             df_part = pd.DataFrame({
                 "cell_id": cell_ids.ravel(),
                 "frame": frames.ravel(),
@@ -173,8 +317,10 @@ def process_cwt_image_cellstreams(
                 df_part["image_filename"] = image_filename
             if masks_filename is not None:
                 df_part["mask_filename"] = masks_filename
-                
+
             dfs.append(df_part)
+
+    _cleanup_temp_cwt_features(cwt_features, temp_added, channel_names)
             
     if not dfs:
         df = pd.DataFrame()
@@ -500,27 +646,67 @@ def process_cell(
         raw_arr = torch.from_numpy(cell_group[rk][:].astype('float32'))
         if raw_arr.ndim == 3:
             raw_arr = raw_arr.unsqueeze(1)
-            
-        features = generate_cwt_image_cellstreams(raw_arr, use_gpu=(str(device) != 'cpu'), **kwargs)
-        
+
+        cell_kw = dict(kwargs)
+        co_in = cell_kw.get("channel_outputs")
+        car_ch = cell_kw.get("carrier_channel")
+        ch_names = cell_kw.get("channel_names")
+        pm_val = cell_kw.get("phase_mode", "dual_phase")
+        sw_val = cell_kw.get("spatial_weight", "carrier")
+        li_sm_val = int(cell_kw.get("lock_in_smooth_frames", 5))
+        exec_co, temp_added = _augment_outputs_for_spatial_lock_in(co_in, car_ch, spatial_weight=sw_val)
+        if exec_co is not None:
+            cell_kw["channel_outputs"] = exec_co
+
+        features = generate_cwt_image_cellstreams(raw_arr, use_gpu=(str(device) != 'cpu'), **cell_kw)
+        carrier_amp_t = _resolve_carrier_amp_tensor(features, car_ch, ch_names)
+
+        single_mask_t = None
+        if mask is not None:
+            mask_np = mask.numpy() if hasattr(mask, 'numpy') else np.asarray(mask)
+            valid_pixels = mask_np > 0
+            if valid_pixels.sum() > 0:
+                single_mask_t = torch.from_numpy(valid_pixels.astype(np.int32))
+
         target_group = cwt_group.require_group(rk)
-        
-        for ch_key, ch_features in features.items():
-            if ch_key == '_attrs': continue
-            
+
+        for ch_key, ch_features in list(features.items()):
+            if ch_key == '_attrs' or not isinstance(ch_features, dict):
+                continue
+            ch_idx_lookup = (
+                ch_names.index(ch_key)
+                if (ch_names is not None and ch_key in ch_names)
+                else ch_key
+            )
+            skip_set = temp_added.get(ch_idx_lookup, set())
+
+            extracted_cell = {}
+            if single_mask_t is not None:
+                extracted_cell = _extract_cwt_feature_trajectories_for_channel(
+                    ch_features,
+                    single_mask_t,
+                    carrier_amp=carrier_amp_t,
+                    skip_keys=skip_set,
+                    phase_mode=pm_val,
+                    spatial_weight=sw_val,
+                    lock_in_smooth_frames=li_sm_val,
+                )
+
             ch_group = target_group.require_group(f"channel_{ch_key}")
-            
-            for feat_name, feat_val in ch_features.items():
+
+            for feat_name, feat_val in list(ch_features.items()):
+                if feat_name in skip_set:
+                    continue
                 if feat_name in ch_group:
                     del ch_group[feat_name]
-                    
+
                 feat_val = feat_val.detach().cpu().numpy() if hasattr(feat_val, 'detach') else np.asarray(feat_val)
-                    
+
                 chunks = (1, 1, feat_val.shape[-2], feat_val.shape[-1]) if feat_val.ndim >= 3 else True
                 if feat_val.ndim == 3:
-                    feat_val = np.expand_dims(feat_val, axis=1) # match CWT axis convention
+                    feat_val = np.expand_dims(feat_val, axis=1)  # match CWT axis convention
                     chunks = (1, 1, feat_val.shape[2], feat_val.shape[3])
-                    
+
                 create_zarr_array(
                     ch_group,
                     name=feat_name,
@@ -529,49 +715,45 @@ def process_cell(
                     compressor="default",
                     overwrite=True,
                 )
-                
-                # --- Inline Aggregation ---
-                if mask is not None:
-                    mask_np = mask.numpy() if hasattr(mask, 'numpy') else np.asarray(mask)
-                    valid_pixels = mask_np > 0
-                    if valid_pixels.sum() > 0:
-                        # feat_val is (T, num_banks, Y, X)
-                        spatial_mean = feat_val[..., valid_pixels].mean(axis=-1)
-                        spatial_std = feat_val[..., valid_pixels].std(axis=-1)
-                        
-                        T_len, num_banks = spatial_mean.shape
-                        
-                        # Add to long-form dataframe
-                        for t in range(T_len):
-                            for b in range(num_banks):
-                                df_rows.append({
-                                    "image_filename": image_name,
-                                    "cell_id": label_id,
-                                    "frame": t,
-                                    "channel": ch_key,
-                                    "feature": feat_name,
-                                    "filter_bank": b,
-                                    "mean": float(spatial_mean[t, b]),
-                                    "std": float(spatial_std[t, b])
-                                })
-                        
-                        # Quick temporal mean for .attrs
-                        temp_mean = spatial_mean.mean(axis=0)
-                        temp_std = spatial_std.mean(axis=0)
-                        
-                        attrs_update = {}
+
+                # --- Inline Aggregation (label 1 of single-cell mask) ---
+                if feat_name in extracted_cell:
+                    m_t, s_t = extracted_cell[feat_name]
+                    # m_t shape is (2, num_banks, T_len); index 1 is the foreground cell
+                    spatial_mean = m_t[1].detach().cpu().numpy().T  # (T_len, num_banks)
+                    spatial_std = s_t[1].detach().cpu().numpy().T
+
+                    T_len, num_banks = spatial_mean.shape
+                    for t in range(T_len):
                         for b in range(num_banks):
-                            key = f"ch{ch_key}_{feat_name}_bank{b}"
-                            attrs_update[f"{key}_mean"] = float(temp_mean[b])
-                            attrs_update[f"{key}_std"] = float(temp_std[b])
-                        
-                        cwt_stats = dict(cell_group.attrs.get('cwt_stats', {}))
-                        cwt_stats.update(attrs_update)
-                        cell_group.attrs.update({'cwt_stats': cwt_stats})
-            
+                            df_rows.append({
+                                "image_filename": image_name,
+                                "cell_id": label_id,
+                                "frame": t,
+                                "channel": ch_key,
+                                "feature": feat_name,
+                                "filter_bank": b,
+                                "mean": float(spatial_mean[t, b]),
+                                "std": float(spatial_std[t, b]),
+                            })
+
+                    temp_mean = spatial_mean.mean(axis=0)
+                    temp_std = spatial_std.mean(axis=0)
+
+                    attrs_update = {}
+                    for b in range(num_banks):
+                        key = f"ch{ch_key}_{feat_name}_bank{b}"
+                        attrs_update[f"{key}_mean"] = float(temp_mean[b])
+                        attrs_update[f"{key}_std"] = float(temp_std[b])
+
+                    cwt_stats = dict(cell_group.attrs.get('cwt_stats', {}))
+                    cwt_stats.update(attrs_update)
+                    cell_group.attrs.update({'cwt_stats': cwt_stats})
+
+        _cleanup_temp_cwt_features(features, temp_added, ch_names)
         if '_attrs' in features:
             target_group.attrs.update({'cwt_processing': features['_attrs']})
-            
+
         processed_any = True
 
     empty_device_cache(device)
@@ -658,10 +840,38 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         else:
             progress_ctx = contextlib.nullcontext()
             
+        temp_added_ff = {}
+        if kwargs.get("crop_zarrs", False) and "masks" in store:
+            exec_co_ff, temp_added_ff = _augment_outputs_for_spatial_lock_in(
+                kwargs_no_device.get("channel_outputs"),
+                kwargs_no_device.get("carrier_channel"),
+                spatial_weight=kwargs_no_device.get("spatial_weight", "carrier"),
+            )
+            if exec_co_ff is not None:
+                kwargs_no_device["channel_outputs"] = exec_co_ff
+
         with progress_ctx as progress:
             if RICH_AVAILABLE:
                 kwargs_no_device['rich_progress'] = progress
             cwt_features = generate_cwt_image_cellstreams(image_tensor, use_gpu=use_gpu, **kwargs_no_device)
+            carrier_amp_ff = _resolve_carrier_amp_tensor(
+                cwt_features,
+                kwargs_no_device.get("carrier_channel"),
+                kwargs_no_device.get("channel_names"),
+            )
+            # Stash temporary lock_in_x / lock_in_y tensors for cell summary extraction before writing Zarr
+            stashed_li_xy = {}
+            ch_names_ff = kwargs_no_device.get("channel_names")
+            for ch_i, tkeys in temp_added_ff.items():
+                kname = (
+                    ch_names_ff[int(ch_i)]
+                    if (ch_names_ff is not None and isinstance(ch_i, int) and 0 <= ch_i < len(ch_names_ff))
+                    else ch_i
+                )
+                ch_d = cwt_features.get(kname)
+                if isinstance(ch_d, dict):
+                    stashed_li_xy[kname] = {tk: ch_d[tk] for tk in tkeys if tk in ch_d}
+            _cleanup_temp_cwt_features(cwt_features, temp_added_ff, ch_names_ff)
         
             if RICH_AVAILABLE:
                 write_task = progress.add_task("[bold blue]Writing full-field CWT to Zarr...", total=None)
@@ -739,9 +949,21 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
 
                     fast_cell_summary = {}
                     for ch_key, features_dict in cwt_features.items():
-                        if ch_key in ["_attrs", "raw_timeseries", "timeseries"]: continue
-                        for feat_key, feat_tensor in features_dict.items():
-                            means, stds = extract_cwt_cellstreams(feat_tensor, masks_tensor)
+                        if ch_key in ["_attrs", "raw_timeseries", "timeseries"] or not isinstance(features_dict, dict):
+                            continue
+                        merged_ch_dict = dict(features_dict)
+                        extra_xy = stashed_li_xy.get(ch_key, {})
+                        merged_ch_dict.update(extra_xy)
+                        extracted_ff = _extract_cwt_feature_trajectories_for_channel(
+                            merged_ch_dict,
+                            masks_tensor,
+                            carrier_amp=carrier_amp_ff,
+                            skip_keys=set(extra_xy.keys()),
+                            phase_mode=kwargs_no_device.get("phase_mode", "dual_phase"),
+                            spatial_weight=kwargs_no_device.get("spatial_weight", "carrier"),
+                            lock_in_smooth_frames=int(kwargs_no_device.get("lock_in_smooth_frames", 5)),
+                        )
+                        for feat_key, (means, stds) in extracted_ff.items():
                             means_np = means.detach().cpu().numpy()
                             stds_np = stds.detach().cpu().numpy()
                             num_cells, num_banks, T_len = means_np.shape

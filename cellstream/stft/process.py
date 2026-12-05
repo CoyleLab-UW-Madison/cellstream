@@ -93,6 +93,20 @@ def process_stft_image_cellstreams(
     if save_processed_timeseries:
         torch_stft_kwargs["return_timeseries"] = True
 
+    from ..cwt.process import (
+        _augment_outputs_for_spatial_lock_in,
+        _cleanup_temp_cwt_features,
+        _extract_cwt_feature_trajectories_for_channel,
+        _resolve_carrier_amp_tensor,
+    )
+
+    phase_mode_val = torch_stft_kwargs.get("phase_mode", "dual_phase")
+    spatial_weight_val = torch_stft_kwargs.get("spatial_weight", "carrier")
+    lock_in_smooth_val = int(torch_stft_kwargs.get("lock_in_smooth_frames", 3))
+    exec_co, temp_added = _augment_outputs_for_spatial_lock_in(
+        channel_outputs, carrier_channel, spatial_weight=spatial_weight_val
+    )
+
     stft_features = generate_stft_image_cellstreams(
         image,
         min_bin=min_bin,
@@ -106,29 +120,42 @@ def process_stft_image_cellstreams(
         mean_center=mean_center,
         carrier_channel=carrier_channel,
         channel_names=channel_names,
-        channel_outputs=channel_outputs,
+        channel_outputs=exec_co,
         sampling=sampling,
         **torch_stft_kwargs,
     )
     if acquisition_metadata is not None and isinstance(stft_features.get("_attrs"), dict):
         stft_features["_attrs"]["acquisition"] = acquisition_metadata
 
-    
+    carrier_amp_tensor = _resolve_carrier_amp_tensor(stft_features, carrier_channel, channel_names)
+
     # Compile results into a tidy/long-form dataframe using vectorized ops
     dfs = []
-    
+
     for ch_key, features_dict in stft_features.items():
         if ch_key == "_attrs" or not isinstance(features_dict, dict):
             continue
-        for feat_key, feat_tensor in features_dict.items():
-            # Extract trajectories
-            means, stds = extract_stft_cellstreams(feat_tensor, masks)
-            
+        ch_idx_lookup = (
+            channel_names.index(ch_key)
+            if (channel_names is not None and ch_key in channel_names)
+            else ch_key
+        )
+        skip_set = temp_added.get(ch_idx_lookup, set())
+        extracted_ch = _extract_cwt_feature_trajectories_for_channel(
+            features_dict,
+            masks,
+            carrier_amp=carrier_amp_tensor,
+            skip_keys=skip_set,
+            phase_mode=phase_mode_val,
+            spatial_weight=spatial_weight_val,
+            lock_in_smooth_frames=lock_in_smooth_val,
+        )
+        for feat_key, (means, stds) in extracted_ch.items():
             means_np = means.detach().cpu().numpy()
             stds_np = stds.detach().cpu().numpy()
-            
+
             num_cells, num_banks, T_len = means_np.shape
-            
+
             # Grid of coordinates
             cell_ids, bank_indices, frames = np.meshgrid(
                 np.arange(num_cells),
@@ -136,7 +163,7 @@ def process_stft_image_cellstreams(
                 np.arange(T_len),
                 indexing='ij'
             )
-            
+
             df_part = pd.DataFrame({
                 "cell_id": cell_ids.ravel(),
                 "frame": frames.ravel(),
@@ -150,8 +177,10 @@ def process_stft_image_cellstreams(
                 df_part["image_filename"] = image_filename
             if masks_filename is not None:
                 df_part["mask_filename"] = masks_filename
-                
+
             dfs.append(df_part)
+
+    _cleanup_temp_cwt_features(stft_features, temp_added, channel_names)
             
     if not dfs:
         df = pd.DataFrame()

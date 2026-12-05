@@ -85,6 +85,16 @@ def query_cwt_block(
     l1_norm = cwt_kwargs.get("l1_norm", True)
     padtype = cwt_kwargs.get("padtype", "reflect")
     batch_chunk = cwt_kwargs.get("batch_chunk", 512)
+    phase_mode = str(cwt_kwargs.get("phase_mode", "dual_phase")).strip().lower()
+    if phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
+        raise ValueError(
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'."
+        )
+    lock_in_smooth_frames = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
+    phase_offset_sec = float(cwt_kwargs.get("phase_offset_sec", 0.0))
+    phase_offset_rad = float(cwt_kwargs.get("phase_offset_rad", 0.0))
+    if phase_offset_sec != 0.0 and sampling is None:
+        raise ValueError("`phase_offset_sec` requires `sampling={'fs': ..., 'N': ...}` to convert seconds to radians.")
 
     channels_to_compute = []
     if carrier_channel is not None:
@@ -201,12 +211,17 @@ def query_cwt_block(
 
             twx_sel = torch.gather(twx_sub, 1, ch_carrier_freq)
 
+            lock_in_tokens = ("lock_in", "lock_in_phase", "lock_in_x", "lock_in_y")
+            has_lock_in = any(tok in returns for tok in lock_in_tokens)
+
             need_amp = (
                 normalize_amplitudes
                 or ("amp" in returns)
+                or ("carrier_weighted_amp" in returns)
                 or ("normalized_amp" in returns)
                 or ("normalized_amplitude" in returns)
                 or ("z_score" in returns)
+                or has_lock_in
             )
             if need_amp:
                 ch_p_raw = twx_sel.abs()
@@ -214,7 +229,7 @@ def query_cwt_block(
                     ch_p_norm = ch_p_raw / psum
                 ch_p = ch_p_norm if normalize_amplitudes else ch_p_raw
 
-            if ("phase" in returns) or ("phase_difference" in returns):
+            if ("phase" in returns) or ("phase_difference" in returns) or has_lock_in:
                 ch_ph = twx_sel.angle()
 
             if "phase" in returns:
@@ -226,14 +241,54 @@ def query_cwt_block(
                         ch_ph[:, :num_filter_banks, :]
                     ).cpu()
                 else:
-                    # Wrap phase difference to [0, 2*pi); use circular statistics (atan2(mean(sin), mean(cos)))
-                    # when averaging near-zero in-phase angles across pixels or frames.
+                    # Wrap phase difference to [0, 2*pi); circular statistics are used automatically
+                    # by `extract_cwt_cellstreams(..., circular=True)` when aggregating over masks.
                     results[channel]["phase_difference"] = (
                         (ch_ph - ch_carrier_phase) % (2 * torch.pi)
                     )[:, :num_filter_banks, :].cpu()
 
+            if has_lock_in:
+                from ..utils import smooth_temporal_1d
+
+                if carrier_channel is None:
+                    dphi = torch.zeros_like(ch_ph[:, :num_filter_banks, :])
+                else:
+                    dphi = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
+                    if phase_offset_rad != 0.0:
+                        dphi = dphi - phase_offset_rad
+                    if phase_offset_sec != 0.0:
+                        freq_hz_sel = ch_carrier_freq_converted[:, :num_filter_banks, :]
+                        if str(freq_unit).lower() == "mhz":
+                            freq_hz_sel = freq_hz_sel * 1e-3
+                        dphi = dphi - (2.0 * torch.pi * phase_offset_sec) * freq_hz_sel
+
+                amp_b = ch_p[:, :num_filter_banks, :]
+                lx = amp_b * torch.cos(dphi)
+                ly = amp_b * torch.sin(dphi)
+
+                if "lock_in_x" in returns:
+                    results[channel]["lock_in_x"] = lx.cpu()
+                if "lock_in_y" in returns:
+                    results[channel]["lock_in_y"] = ly.cpu()
+
+                if ("lock_in" in returns) or ("lock_in_phase" in returns):
+                    lx_s = smooth_temporal_1d(lx, lock_in_smooth_frames)
+                    ly_s = smooth_temporal_1d(ly, lock_in_smooth_frames)
+                    if "lock_in" in returns:
+                        if phase_mode == "dual_phase":
+                            li_val = torch.hypot(lx_s, ly_s)
+                        elif phase_mode == "in_phase":
+                            li_val = lx_s
+                        else:  # anti_phase
+                            li_val = -lx_s
+                        results[channel]["lock_in"] = li_val.cpu()
+                    if "lock_in_phase" in returns:
+                        results[channel]["lock_in_phase"] = torch.atan2(ly_s, lx_s).cpu()
+
             if "amp" in returns:
                 results[channel]["amp"] = ch_p[:, :num_filter_banks, :].cpu()
+            if "carrier_weighted_amp" in returns:
+                results[channel]["carrier_weighted_amp"] = ch_p[:, :num_filter_banks, :].cpu()
 
             if "normalized_amp" in returns or "normalized_amplitude" in returns:
                 if "normalized_amp" in returns:
@@ -583,19 +638,49 @@ def generate_cwt_image_cellstreams(
     return result
 
 
-def extract_cwt_cellstreams(features, track_masks, nan_for_missing=False, time_chunk_size=64):
+def extract_cwt_cellstreams(
+    features,
+    track_masks,
+    nan_for_missing=False,
+    time_chunk_size=64,
+    weights=None,
+    circular=False,
+    circular_wrap="signed",
+):
     """
     Aggregate per-pixel CWT feature movies `(T, B, Y, X)` into single-cell trajectories
     `(num_masks, B, T)` of spatial mean and standard deviation using 2D static or 3D
     tracked label masks (label `0` corresponds to background).
-    """
-    from ..utils import scatter_mean_std
 
+    Parameters
+    ----------
+    weights : Tensor or ndarray, optional
+        Non-negative pixel weights of shape `(T, B, Y, X)` or `(T, 1, Y, X)` (e.g. carrier
+        amplitude `|W_carrier|` for parameter-free good-carrier spatial weighting).
+    circular : bool, default False
+        When True, aggregates radian angles via circular statistics (`atan2(<sin>, <cos>)`
+        and circular std `sqrt(-2 ln R)`) so angles near `0` / `2*pi` never wrap-average to `pi`.
+    circular_wrap : {"signed", "2pi"}, default "signed"
+        Range for circular mean angles (`(-pi, pi]` for `"signed"`, `[0, 2*pi)` for `"2pi"`).
+    """
+    from ..utils import scatter_circular_mean_std, scatter_mean_std, scatter_weighted_mean_std
+
+    if not isinstance(features, torch.Tensor):
+        features = torch.as_tensor(features)
     if features.dim() == 3:
         logger.info("Single-channel 3D (T, Y, X) tensor detected; adding singleton bank/channel axis...")
         features = features.unsqueeze(1)
     T, C, Y, X = features.shape
     features_flat = features.reshape(T, C, -1)
+
+    weights_flat = None
+    if weights is not None:
+        w_t = torch.as_tensor(weights, device=features.device, dtype=features.dtype)
+        if w_t.dim() == 3:
+            w_t = w_t.unsqueeze(1)
+        if w_t.shape[1] == 1 and C > 1:
+            w_t = w_t.expand(T, C, Y, X)
+        weights_flat = w_t.reshape(T, C, -1)
 
     if not isinstance(track_masks, torch.Tensor):
         track_masks = torch.as_tensor(track_masks)
@@ -612,34 +697,114 @@ def extract_cwt_cellstreams(features, track_masks, nan_for_missing=False, time_c
     num_masks = int(track_masks.max().item()) + 1
     empty_fill = float("nan") if nan_for_missing else 0.0
 
+    def _agg_slice(f_sl, w_sl, m_sl):
+        if circular:
+            return scatter_circular_mean_std(
+                f_sl, m_sl, weights=w_sl, dim=-1, dim_size=num_masks, wrap=circular_wrap, empty_fill=empty_fill
+            )
+        if w_sl is not None:
+            return scatter_weighted_mean_std(
+                f_sl, w_sl, m_sl, dim=-1, dim_size=num_masks, empty_fill=empty_fill
+            )
+        return scatter_mean_std(
+            f_sl, m_sl, dim=-1, dim_size=num_masks, unbiased=True, empty_fill=empty_fill
+        )
+
     # Process in temporal chunks so 3D dynamic masks do not materialize a full (T, C, XY) int64 copy
-    if time_chunk_size is not None and T > time_chunk_size and masks_view.shape[0] == T:
+    if time_chunk_size is not None and T > time_chunk_size and (masks_view.shape[0] == T or weights_flat is not None):
         mean_chunks = []
         std_chunks = []
         for s in range(0, T, time_chunk_size):
             e = min(s + time_chunk_size, T)
-            m_c, s_c = scatter_mean_std(
-                features_flat[s:e],
-                masks_view[s:e],
-                dim=-1,
-                dim_size=num_masks,
-                unbiased=True,
-                empty_fill=empty_fill,
-            )
+            m_sl = masks_view[s:e] if masks_view.shape[0] == T else masks_view
+            w_sl = weights_flat[s:e] if weights_flat is not None else None
+            m_c, s_c = _agg_slice(features_flat[s:e], w_sl, m_sl)
             mean_chunks.append(m_c)
             std_chunks.append(s_c)
         cellstreams_mean = torch.cat(mean_chunks, dim=0).permute(2, 1, 0)
         cellstreams_std = torch.cat(std_chunks, dim=0).permute(2, 1, 0)
     else:
-        mean_t, std_t = scatter_mean_std(
-            features_flat,
-            masks_view,
-            dim=-1,
-            dim_size=num_masks,
-            unbiased=True,
-            empty_fill=empty_fill,
-        )
+        mean_t, std_t = _agg_slice(features_flat, weights_flat, masks_view)
         cellstreams_mean = mean_t.permute(2, 1, 0)
         cellstreams_std = std_t.permute(2, 1, 0)
 
     return cellstreams_mean, cellstreams_std
+
+
+def extract_lock_in_cellstreams(
+    lock_in_x,
+    lock_in_y,
+    track_masks,
+    carrier_amp=None,
+    phase_mode="dual_phase",
+    spatial_weight="carrier",
+    lock_in_smooth_frames=5,
+    nan_for_missing=False,
+    time_chunk_size=64,
+):
+    """
+    Compute single-cell Carrier-Weighted Spatial Lock-In trajectories `(num_masks, B, T)`
+    from pixelwise Cartesian lock-in components `(lock_in_x, lock_in_y)`.
+
+    Order of operations:
+      1. Aggregate signed `(X_p, Y_p)` across each cell mask first—weighted by pixelwise
+         carrier amplitude `|W_carrier,p|` when `spatial_weight="carrier"` (default) so
+         cortical wave crests dominate over non-oscillating nuclear/interior pixels without
+         hard threshold cutoffs, while random-phase shot noise cancels by `1/sqrt(N_pix)`.
+      2. Smooth cell-level `(X_cell, Y_cell)` along time over `lock_in_smooth_frames`.
+      3. Project to `phase_mode`:
+           - `"dual_phase"` (default): `R_tau = hypot(X_tau, Y_tau)` (`0-180 deg` phase-lag invariant)
+           - `"in_phase"`: `+X_tau` (signed synchronous component)
+           - `"anti_phase"`: `-X_tau` (signed inverse/depletion component)
+         and companion phase lag `theta_tau = atan2(Y_tau, X_tau)` in `(-pi, pi]` radians.
+
+    Returns
+    -------
+    dict
+        `{"lock_in": (amp_mean, amp_std), "lock_in_phase": (phase_mean, phase_std)}`
+    """
+    from ..utils import smooth_temporal_1d
+
+    pm = str(phase_mode).strip().lower()
+    if pm not in ("dual_phase", "in_phase", "anti_phase"):
+        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    sw = str(spatial_weight).strip().lower()
+    if sw not in ("carrier", "uniform"):
+        raise ValueError(f"Unsupported spatial_weight '{spatial_weight}'. Expected 'carrier' or 'uniform'.")
+
+    w_use = carrier_amp if (sw == "carrier" and carrier_amp is not None) else None
+    x_mean, x_std = extract_cwt_cellstreams(
+        lock_in_x, track_masks, nan_for_missing=nan_for_missing, time_chunk_size=time_chunk_size, weights=w_use
+    )
+    y_mean, y_std = extract_cwt_cellstreams(
+        lock_in_y, track_masks, nan_for_missing=nan_for_missing, time_chunk_size=time_chunk_size, weights=w_use
+    )
+
+    x_tau = smooth_temporal_1d(x_mean, lock_in_smooth_frames)
+    y_tau = smooth_temporal_1d(y_mean, lock_in_smooth_frames)
+
+    if pm == "dual_phase":
+        amp_mean = torch.hypot(x_tau, y_tau)
+        amp_std = torch.hypot(x_std, y_std) * (2.0 ** -0.5)
+    elif pm == "in_phase":
+        amp_mean = x_tau
+        amp_std = x_std
+    else:
+        amp_mean = -x_tau
+        amp_std = x_std
+
+    phase_mean = torch.atan2(y_tau, x_tau)
+    # Approximate angular dispersion (radians) around the cell phasor via propagation of spatial (x_std, y_std)
+    r_inst = torch.hypot(x_mean, y_mean).clamp(min=1e-6)
+    phase_std = (torch.hypot(x_std, y_std) * (2.0 ** -0.5) / r_inst).clamp(max=float(torch.pi))
+    if nan_for_missing:
+        missing = torch.isnan(x_mean)
+        amp_mean = torch.where(missing, x_mean, amp_mean)
+        amp_std = torch.where(missing, x_std, amp_std)
+        phase_mean = torch.where(missing, x_mean, phase_mean)
+        phase_std = torch.where(missing, x_std, phase_std)
+
+    return {
+        "lock_in": (amp_mean, amp_std),
+        "lock_in_phase": (phase_mean, phase_std),
+    }

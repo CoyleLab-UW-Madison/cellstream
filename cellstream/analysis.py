@@ -8,7 +8,7 @@ import pandas as pd
 import torch
 import re
 
-from .utils import scatter_mean_std
+from .utils import scatter_circular_mean_std, scatter_mean_std
 
 def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     """
@@ -38,7 +38,14 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     def compute_stats(mask_flat, dim_size):
         stats = {}
         for key, val in reshaped_features.items():
-            mean_t, std_t = scatter_mean_std(val, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
+            key_low = str(key).lower()
+            if "phase" in key_low:
+                wrap_mode = "2pi" if "difference" in key_low else "signed"
+                mean_t, std_t = scatter_circular_mean_std(
+                    val, mask_flat, dim=-1, dim_size=dim_size, wrap=wrap_mode
+                )
+            else:
+                mean_t, std_t = scatter_mean_std(val, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
             stats[key] = mean_t
             stats[f"{key}_sd"] = std_t
 
