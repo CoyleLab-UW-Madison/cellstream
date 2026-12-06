@@ -71,6 +71,7 @@ def query_stft_block(
     lock_in_smooth_frames = int(torch_stft_kwargs.pop("lock_in_smooth_frames", 3))
     phase_offset_sec = float(torch_stft_kwargs.pop("phase_offset_sec", 0.0))
     phase_offset_rad = float(torch_stft_kwargs.pop("phase_offset_rad", 0.0))
+    channel_delays_s = torch_stft_kwargs.pop("channel_delays_s", None)
     torch_stft_kwargs.pop("spatial_weight", None)
     if phase_offset_sec != 0.0 and sampling is None:
         raise ValueError("`phase_offset_sec` requires `sampling={'fs': ..., 'N': ...}` to convert seconds to radians.")
@@ -221,15 +222,30 @@ def query_stft_block(
             if "phase" in returns:
                 results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
 
+            rel_delay_s = 0.0
+            if (
+                carrier_channel is not None
+                and channel_delays_s is not None
+                and sampling is not None
+                and 0 <= int(channel) < len(channel_delays_s)
+                and 0 <= int(carrier_channel) < len(channel_delays_s)
+            ):
+                rel_delay_s = float(channel_delays_s[int(channel)]) - float(channel_delays_s[int(carrier_channel)])
+            eff_offset_sec = phase_offset_sec + rel_delay_s
+
             if "phase_difference" in returns:
                 if carrier_channel is None:
                     results[channel]["phase_difference"] = torch.zeros_like(
                         ch_ph[:, :num_filter_banks, :]
                     ).cpu()
                 else:
-                    results[channel]["phase_difference"] = (
-                        ((ch_ph - ch_carrier_phase) % (2 * torch.pi)).abs()
-                    )[:, :num_filter_banks, :].cpu()
+                    dphi_pd = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
+                    if abs(rel_delay_s) > 1e-6:
+                        freq_hz_pd = ch_carrier_freq_converted[:, :num_filter_banks, :]
+                        if str(freq_unit).lower() == "mhz":
+                            freq_hz_pd = freq_hz_pd * 1e-3
+                        dphi_pd = dphi_pd - (2.0 * torch.pi * rel_delay_s) * freq_hz_pd
+                    results[channel]["phase_difference"] = ((dphi_pd % (2 * torch.pi)).abs()).cpu()
 
             if has_lock_in:
                 from ..utils import smooth_temporal_1d
@@ -240,11 +256,11 @@ def query_stft_block(
                     dphi = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
                     if phase_offset_rad != 0.0:
                         dphi = dphi - phase_offset_rad
-                    if phase_offset_sec != 0.0:
+                    if abs(eff_offset_sec) > 1e-9:
                         freq_hz_sel = ch_carrier_freq_converted[:, :num_filter_banks, :]
                         if str(freq_unit).lower() == "mhz":
                             freq_hz_sel = freq_hz_sel * 1e-3
-                        dphi = dphi - (2.0 * torch.pi * phase_offset_sec) * freq_hz_sel
+                        dphi = dphi - (2.0 * torch.pi * eff_offset_sec) * freq_hz_sel
 
                 amp_b = ch_p[:, :num_filter_banks, :]
                 lx = amp_b * torch.cos(dphi)
@@ -384,6 +400,14 @@ def generate_stft_image_cellstreams(
     progress_cb = torch_stft_kwargs.pop("progress_cb", None)
     rich_progress = torch_stft_kwargs.pop("rich_progress", None)
     torch_stft_kwargs.pop("rich_sub_task", None)
+    metadata_arg = torch_stft_kwargs.pop("metadata", None)
+    acq_meta_arg = torch_stft_kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = torch_stft_kwargs.pop("dt_s", None)
+    min_freq_mhz = torch_stft_kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = torch_stft_kwargs.pop("max_freq_mhz", None)
+    z_policy = torch_stft_kwargs.pop("z_policy", "max")
+    compensate_channel_delays = bool(torch_stft_kwargs.pop("compensate_channel_delays", True))
+    explicit_delays = torch_stft_kwargs.pop("channel_delays_s", None)
     hop_len = max(1, int(hop_length))
 
     if channel_outputs is None:
@@ -392,25 +416,71 @@ def generate_stft_image_cellstreams(
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
 
-    if getattr(img, "is_lazy", False) and hasattr(img, "extract_roi"):
-        img = img.extract_roi(
-            downsample_by=downsample_by,
-            keep_dtype=(downsample_by is None and not return_timeseries),
-        )
-        downsample_by = None
+    from ..tensor import attach_metadata, resolve_image_and_metadata, sampling_from_metadata
 
-    use_compact_stft = (downsample_by is None) and (not return_timeseries)
+    raw_img, resolved_meta, already_ds = resolve_image_and_metadata(
+        img,
+        metadata=metadata_arg,
+        acquisition_metadata=acq_meta_arg,
+        downsample_by=downsample_by,
+        z_policy=z_policy,
+        keep_dtype=(downsample_by is None and not return_timeseries),
+    )
+    eff_ds = None if already_ds else downsample_by
+
+    use_compact_stft = (eff_ds is None) and (not return_timeseries)
     if use_compact_stft:
         from ..utils import _normalize_compact_4d, compute_frame_norm_stats
 
-        src = _normalize_compact_4d(img, 1)
+        src = _normalize_compact_4d(raw_img, 1)
     else:
-        src = normalize_dims(img, 1)
+        src = normalize_dims(raw_img, 1, z_policy=z_policy)
         if not src.is_complex() and src.dtype not in (torch.float32, torch.float64):
             src = src.float()
-        if downsample_by is not None:
-            logger.info(f"Downsampling image by {downsample_by} ...")
-            src = downsample(src, downsample_by)
+        if eff_ds is not None:
+            logger.info(f"Downsampling image by {eff_ds} ...")
+            src = downsample(src, eff_ds)
+            if resolved_meta is not None:
+                resolved_meta = resolved_meta.transformed(downsample_by=eff_ds, z_reduced=True)
+
+    sampling = sampling_from_metadata(resolved_meta, int(src.shape[0]), dt_s=dt_s_arg, sampling=sampling)
+    if resolved_meta is not None:
+        resolved_meta.sizes["T"] = int(src.shape[0])
+        resolved_meta.sizes["C"] = int(src.shape[1])
+        resolved_meta.sizes["Y"] = int(src.shape[2])
+        resolved_meta.sizes["X"] = int(src.shape[3])
+
+    if min_freq_mhz is not None or max_freq_mhz is not None:
+        if sampling is None:
+            raise ValueError(
+                "`min_freq_mhz` / `max_freq_mhz` requires timing metadata (from `load_image` / `open_stream`), "
+                "`dt_s`, or `sampling={'fs': ..., 'N': ...}`."
+            )
+        from ..metadata import freq_mhz_to_fft_bins
+
+        lo_b, hi_b = freq_mhz_to_fft_bins(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=sampling["fs"],
+            n_frames=int(n_fft),
+        )
+        if min_freq_mhz is not None and min_bin == 0:
+            min_bin = int(lo_b)
+        if max_freq_mhz is not None and hi_b is not None:
+            max_bin = int(hi_b)
+
+    eff_channel_delays = explicit_delays
+    if eff_channel_delays is None and compensate_channel_delays and resolved_meta is not None and resolved_meta.channel_delays_s:
+        if any(abs(float(d)) > 1e-6 for d in resolved_meta.channel_delays_s):
+            eff_channel_delays = list(resolved_meta.channel_delays_s)
+    if eff_channel_delays is not None:
+        torch_stft_kwargs["channel_delays_s"] = eff_channel_delays
+
+    if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
+        if resolved_meta is not None and len(resolved_meta.channel_names) == int(src.shape[1]):
+            channel_names = list(resolved_meta.channel_names)
+        else:
+            channel_names = None
 
     if not use_compact_stft:
         if normalize_histogram is not False:
@@ -541,7 +611,11 @@ def generate_stft_image_cellstreams(
         result = final
 
     if return_timeseries:
-        result["timeseries"] = preprocessed_timeseries
+        result["timeseries"] = (
+            attach_metadata(preprocessed_timeseries, resolved_meta, copy_metadata=False)
+            if (resolved_meta is not None and isinstance(preprocessed_timeseries, torch.Tensor))
+            else preprocessed_timeseries
+        )
 
     attrs = {
         "n_fft": n_fft,
@@ -564,9 +638,20 @@ def generate_stft_image_cellstreams(
         "sampling": sampling,
         "return_timeseries": return_timeseries,
         "output_T": T_out,
+        "channel_delays_compensated": bool(eff_channel_delays is not None and sampling is not None),
     }
+    if min_freq_mhz is not None:
+        attrs["min_freq_mhz"] = float(min_freq_mhz)
+    if max_freq_mhz is not None:
+        attrs["max_freq_mhz"] = float(max_freq_mhz)
     if sampling is not None and sampling.get("fs"):
+        attrs["fs_hz"] = float(sampling["fs"])
+        attrs["dt_s"] = 1.0 / float(sampling["fs"])
         attrs["effective_dt_s"] = float(hop_len) / float(sampling["fs"])
+    if resolved_meta is not None:
+        out_meta = resolved_meta.transformed(t_stride=hop_len, z_reduced=True) if hop_len > 1 else resolved_meta
+        out_meta.sizes["T"] = int(T_out)
+        attrs["acquisition"] = out_meta.to_dict()
     for k, v in torch_stft_kwargs.items():
         attrs[k] = v
 

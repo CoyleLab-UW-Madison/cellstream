@@ -6,6 +6,34 @@ Fast, PyTorch-accelerated digital signal processing, spectral restoration, and d
 
 ---
 
+## Quick Start (Python API — Just Load & Transform)
+
+`cs.load_image()` returns a `CellStreamTensor`—an ordinary `torch.Tensor` with your microscope's `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`, `channel_names`, and turret/Z-sweep `channel_delays_s`) automatically attached and updated across slicing (`img[50:150]`, `img[::2]`, `img[:, [0, 2]]`) and downsampling. Pass it—or a `cs.open_stream(...)` / plain `torch.Tensor`—straight into any transform:
+
+```python
+import cellstream as cs
+
+# 1. Load once — timing, pixel scale, channels & turret lag travel with the tensor
+img = cs.load_image("experiment.nd2")
+img = cs.register_wave_safe(img)                             # auto-uses dt_s, keeps metadata
+
+# 2. FFT, CWT, STFT, or Vocoder in physical mHz (no manual sampling/scale/lag plumbing)
+fft = cs.fft.generate_fft_features(img, max_freq_mhz=80)
+q   = cs.fft.query_fft_features(fft, min_freq_mhz=10, carrier_index=0)  # Hz/mHz + turret-lag compensated!
+
+cwt = cs.cwt.generate_cwt_image_cellstreams(
+    img, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65,
+    channel_outputs={0: ["amp", "freq"], 1: ["lock_in", "lock_in_phase"]},
+)
+
+# 3. Mask-free FM auto-segmentation (2D or 3D) without Cellpose
+masks = cs.segment_fm_barcodes(img, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65)
+```
+
+*(Working with synthetic or custom arrays? Plain `torch.Tensor` and NumPy arrays pass cleanly into every function with zero boilerplate—metadata is always optional.)*
+
+---
+
 ## Key Capabilities
 
 - **Pixel-to-Tissue Spectral & Wave Analysis**: Map oscillation frequencies, amplitudes, phases, and time-varying wave packets across every pixel, trace wave propagation highways and topological phase defects, and detect downstream signaling responses coupled to a dynamic carrier.
@@ -130,21 +158,17 @@ callable = "./my_metrics.py:score"
 ```python
 import cellstream as cs
 
-# Zero-pixel hardware inspection + bounded-memory streaming
-meta = cs.inspect_file_metadata("path/to/movie.nd2")
-with cs.open_stream("path/to/movie.nd2") as stream:
-    vol = stream.to_tensor(z_policy="max")
+# Stream directly from disk (no manual dt_s / voxel_um unpacking required)
+with cs.open_stream("path/to/spheroid.nd2") as stream:
+    vol = stream.to_tensor(z_policy="keep")                  # 5D CellStreamTensor carrying dt_s & voxel_um
+    vol = cs.shift_channel_lag_fourier(vol)                  # auto-compensates Z-sweep lag & zeroes delays
+    vocoder = cs.generate_vocoder_features(vol, min_freq_mhz=8.0, max_freq_mhz=65.0, z_policy="keep")
 
-# Phase Vocoder FM features & standalone offscreen 3D raycast rendering
-vocoder = cs.generate_vocoder_features(vol, dt_s=meta.dt_s, min_freq_mhz=8.0, max_freq_mhz=65.0)
-voxel_zyx = (
-    (meta.voxel_um["z"], meta.voxel_um["y"], meta.voxel_um["x"])
-    if meta.voxel_um and all(meta.voxel_um.get(k) for k in ("z", "y", "x"))
-    else (2.5, 0.8, 0.8)
-)
+vx = vol.voxel_um
+voxel_zyx = (vx["z"] or 2.5, vx["y"] or 0.8, vx["x"] or 0.8)
 rgb = cs.render_volumetric_raycast(
-    scalar_zyx=vocoder["freq_mhz"],
-    weight_zyx=vocoder["z_score"],
+    scalar_zyx=vocoder["freq_mhz"][0],
+    weight_zyx=vocoder["z_score"][0],
     voxel_um=voxel_zyx,
     mode="cutaway",
 )

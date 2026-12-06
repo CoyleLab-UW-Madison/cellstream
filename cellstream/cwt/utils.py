@@ -93,6 +93,7 @@ def query_cwt_block(
     lock_in_smooth_frames = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
     phase_offset_sec = float(cwt_kwargs.get("phase_offset_sec", 0.0))
     phase_offset_rad = float(cwt_kwargs.get("phase_offset_rad", 0.0))
+    channel_delays_s = cwt_kwargs.get("channel_delays_s", None)
     if phase_offset_sec != 0.0 and sampling is None:
         raise ValueError("`phase_offset_sec` requires `sampling={'fs': ..., 'N': ...}` to convert seconds to radians.")
 
@@ -235,6 +236,17 @@ def query_cwt_block(
             if "phase" in returns:
                 results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
 
+            rel_delay_s = 0.0
+            if (
+                carrier_channel is not None
+                and channel_delays_s is not None
+                and sampling is not None
+                and 0 <= int(channel) < len(channel_delays_s)
+                and 0 <= int(carrier_channel) < len(channel_delays_s)
+            ):
+                rel_delay_s = float(channel_delays_s[int(channel)]) - float(channel_delays_s[int(carrier_channel)])
+            eff_offset_sec = phase_offset_sec + rel_delay_s
+
             if "phase_difference" in returns:
                 if carrier_channel is None:
                     results[channel]["phase_difference"] = torch.zeros_like(
@@ -243,9 +255,13 @@ def query_cwt_block(
                 else:
                     # Wrap phase difference to [0, 2*pi); circular statistics are used automatically
                     # by `extract_cwt_cellstreams(..., circular=True)` when aggregating over masks.
-                    results[channel]["phase_difference"] = (
-                        (ch_ph - ch_carrier_phase) % (2 * torch.pi)
-                    )[:, :num_filter_banks, :].cpu()
+                    dphi_pd = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
+                    if abs(rel_delay_s) > 1e-6:
+                        freq_hz_pd = ch_carrier_freq_converted[:, :num_filter_banks, :]
+                        if str(freq_unit).lower() == "mhz":
+                            freq_hz_pd = freq_hz_pd * 1e-3
+                        dphi_pd = dphi_pd - (2.0 * torch.pi * rel_delay_s) * freq_hz_pd
+                    results[channel]["phase_difference"] = (dphi_pd % (2 * torch.pi)).cpu()
 
             if has_lock_in:
                 from ..utils import smooth_temporal_1d
@@ -256,11 +272,11 @@ def query_cwt_block(
                     dphi = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
                     if phase_offset_rad != 0.0:
                         dphi = dphi - phase_offset_rad
-                    if phase_offset_sec != 0.0:
+                    if abs(eff_offset_sec) > 1e-9:
                         freq_hz_sel = ch_carrier_freq_converted[:, :num_filter_banks, :]
                         if str(freq_unit).lower() == "mhz":
                             freq_hz_sel = freq_hz_sel * 1e-3
-                        dphi = dphi - (2.0 * torch.pi * phase_offset_sec) * freq_hz_sel
+                        dphi = dphi - (2.0 * torch.pi * eff_offset_sec) * freq_hz_sel
 
                 amp_b = ch_p[:, :num_filter_banks, :]
                 lx = amp_b * torch.cos(dphi)
@@ -420,6 +436,14 @@ def generate_cwt_image_cellstreams(
     rich_sub_task = cwt_kwargs.pop("rich_sub_task", None)
     rich_cell_name = cwt_kwargs.pop("rich_cell_name", "cell")
     progress_cb = cwt_kwargs.pop("progress_cb", None)
+    metadata_arg = cwt_kwargs.pop("metadata", None)
+    acq_meta_arg = cwt_kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = cwt_kwargs.pop("dt_s", None)
+    min_freq_mhz = cwt_kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = cwt_kwargs.pop("max_freq_mhz", None)
+    z_policy = cwt_kwargs.pop("z_policy", "max")
+    compensate_channel_delays = bool(cwt_kwargs.pop("compensate_channel_delays", True))
+    explicit_delays = cwt_kwargs.pop("channel_delays_s", None)
     disable_tqdm = rich_progress is not None
     t_stride = max(1, int(temporal_stride))
 
@@ -429,35 +453,90 @@ def generate_cwt_image_cellstreams(
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
 
-    if getattr(img, "is_lazy", False) and hasattr(img, "extract_roi"):
-        img = img.extract_roi(
-            downsample_by=downsample_by,
-            keep_dtype=(downsample_by is None and not return_timeseries),
-        )
-        downsample_by = None
+    from ..tensor import attach_metadata, resolve_image_and_metadata, sampling_from_metadata
 
-    use_compact_cwt = (downsample_by is None) and (not return_timeseries)
+    is_stream_like = (getattr(img, "is_lazy", False) and hasattr(img, "extract_roi")) or (
+        hasattr(img, "to_tensor") and hasattr(img, "metadata") and not isinstance(img, (torch.Tensor, np.ndarray))
+    )
+    raw_img, resolved_meta, already_ds = resolve_image_and_metadata(
+        img,
+        metadata=metadata_arg,
+        acquisition_metadata=acq_meta_arg,
+        downsample_by=downsample_by,
+        t_stride=(t_stride if is_stream_like else 1),
+        z_policy=z_policy,
+        keep_dtype=(downsample_by is None and not return_timeseries),
+    )
+    eff_ds = None if already_ds else downsample_by
+    apply_t_stride = 1 if is_stream_like else t_stride
+
+    use_compact_cwt = (eff_ds is None) and (not return_timeseries)
     if use_compact_cwt:
         from ..utils import _normalize_compact_4d, compute_frame_norm_stats
 
-        src = _normalize_compact_4d(img, 1)
+        src = _normalize_compact_4d(raw_img, 1)
     else:
-        src = normalize_dims(img, 1)
+        src = normalize_dims(raw_img, 1, z_policy=z_policy)
         if not src.is_complex() and src.dtype not in (torch.float32, torch.float64):
             src = src.float()
-        if downsample_by is not None:
-            logger.info(f"Downsampling image by {downsample_by} ...")
-            src = downsample(src, downsample_by)
+        if eff_ds is not None:
+            logger.info(f"Downsampling image by {eff_ds} ...")
+            src = downsample(src, eff_ds)
+            if resolved_meta is not None:
+                resolved_meta = resolved_meta.transformed(downsample_by=eff_ds, z_reduced=True)
 
     if sampling is not None and t_stride > 1:
         sampling = dict(sampling)
         sampling["fs"] = float(sampling["fs"]) / float(t_stride)
 
-    if t_stride > 1:
-        logger.info(f"Applying temporal stride {t_stride} before CWT ...")
-        src = src[::t_stride]
-        if sampling is not None:
-            sampling["N"] = int(src.shape[0])
+    if apply_t_stride > 1:
+        logger.info(f"Applying temporal stride {apply_t_stride} before CWT ...")
+        src = src[::apply_t_stride]
+        if resolved_meta is not None:
+            resolved_meta = resolved_meta.transformed(t_stride=apply_t_stride, z_reduced=True)
+
+    if sampling is not None:
+        sampling = dict(sampling)
+        sampling["N"] = int(src.shape[0])
+    else:
+        eff_dt_for_sampling = (float(dt_s_arg) * float(t_stride)) if (dt_s_arg is not None and float(dt_s_arg) > 0) else None
+        sampling = sampling_from_metadata(resolved_meta, int(src.shape[0]), dt_s=eff_dt_for_sampling)
+
+    if resolved_meta is not None:
+        resolved_meta.sizes["T"] = int(src.shape[0])
+        resolved_meta.sizes["C"] = int(src.shape[1])
+        resolved_meta.sizes["Y"] = int(src.shape[2])
+        resolved_meta.sizes["X"] = int(src.shape[3])
+
+    if min_freq_mhz is not None or max_freq_mhz is not None:
+        if sampling is None:
+            raise ValueError(
+                "`min_freq_mhz` / `max_freq_mhz` requires timing metadata (from `load_image` / `open_stream`), "
+                "`dt_s`, or `sampling={'fs': ..., 'N': ...}`."
+            )
+        from ..metadata import freq_mhz_to_cwt_scales
+
+        min_scale, max_scale = freq_mhz_to_cwt_scales(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=sampling["fs"],
+            n_frames=sampling.get("N", int(src.shape[0])),
+            wavelet=cwt_kwargs.get("wavelet", "gmw"),
+            nv=cwt_kwargs.get("nv", 32),
+        )
+
+    eff_channel_delays = explicit_delays
+    if eff_channel_delays is None and compensate_channel_delays and resolved_meta is not None and resolved_meta.channel_delays_s:
+        if any(abs(float(d)) > 1e-6 for d in resolved_meta.channel_delays_s):
+            eff_channel_delays = list(resolved_meta.channel_delays_s)
+    if eff_channel_delays is not None:
+        cwt_kwargs["channel_delays_s"] = eff_channel_delays
+
+    if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
+        if resolved_meta is not None and len(resolved_meta.channel_names) == int(src.shape[1]):
+            channel_names = list(resolved_meta.channel_names)
+        else:
+            channel_names = None
 
     if not use_compact_cwt:
         if normalize_histogram is not False:
@@ -610,7 +689,11 @@ def generate_cwt_image_cellstreams(
         result = final
 
     if return_timeseries:
-        result["timeseries"] = preprocessed_timeseries
+        result["timeseries"] = (
+            attach_metadata(preprocessed_timeseries, resolved_meta, copy_metadata=False)
+            if (resolved_meta is not None and isinstance(preprocessed_timeseries, torch.Tensor))
+            else preprocessed_timeseries
+        )
 
     attrs = {
         "min_scale": min_scale,
@@ -630,7 +713,17 @@ def generate_cwt_image_cellstreams(
         "return_timeseries": return_timeseries,
         "temporal_stride": t_stride,
         "freq_unit": freq_unit,
+        "channel_delays_compensated": bool(eff_channel_delays is not None and sampling is not None),
     }
+    if min_freq_mhz is not None:
+        attrs["min_freq_mhz"] = float(min_freq_mhz)
+    if max_freq_mhz is not None:
+        attrs["max_freq_mhz"] = float(max_freq_mhz)
+    if sampling is not None and sampling.get("fs"):
+        attrs["fs_hz"] = float(sampling["fs"])
+        attrs["dt_s"] = 1.0 / float(sampling["fs"])
+    if resolved_meta is not None:
+        attrs["acquisition"] = resolved_meta.to_dict()
     for k, v in cwt_kwargs.items():
         attrs[k] = v
 

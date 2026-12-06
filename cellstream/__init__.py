@@ -58,8 +58,18 @@ from .metadata import (
     build_folder_manifest,
     rasterize_dmd_rois,
 )
+from .tensor import (
+    CellStreamTensor,
+    attach_metadata,
+    extract_metadata,
+    resolve_image_and_metadata,
+)
 from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
-from .spectral import generate_vocoder_features, compute_piecewise_coupled_cwt
+from .spectral import (
+    generate_vocoder_features,
+    compute_piecewise_coupled_cwt,
+    shift_channel_lag_fourier,
+)
 from .compartments import (
     extract_fm_maps_from_fft,
     segment_fm_barcodes,
@@ -140,11 +150,16 @@ __all__ = [
     "inspect_file_metadata",
     "build_folder_manifest",
     "rasterize_dmd_rois",
+    "CellStreamTensor",
+    "attach_metadata",
+    "extract_metadata",
+    "resolve_image_and_metadata",
     "register_wave_safe",
     "register_wave_safe_3d",
     "warp_label_masks",
     "generate_vocoder_features",
     "compute_piecewise_coupled_cwt",
+    "shift_channel_lag_fourier",
     "extract_fm_maps_from_fft",
     "segment_fm_barcodes",
     "segment_isofreq_objects",

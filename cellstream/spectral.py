@@ -64,21 +64,38 @@ def _smooth_rms_envelope(y_det: torch.Tensor, window: int) -> torch.Tensor:
 
 def shift_channel_lag_fourier(
     tensor: Union[torch.Tensor, np.ndarray],
-    dt_s: float = 1.0,
+    dt_s: Optional[float] = None,
     channel_delays_s: Optional[Sequence[float]] = None,
     align_to_channel: int = 0,
+    metadata: Optional[Any] = None,
 ) -> torch.Tensor:
     """
     Compensate sub-frame inter-channel acquisition delays (e.g. sequential SPIM
     Z-sweeps or filter-turret switches) in Fourier space along the temporal axis.
 
-    Supports 3D `(N, C, T)`, 4D `(T, C, Y, X)`, and 5D `(T, Z, C, Y, X)` inputs.
-    Channel `c` acquired `+rel_s` seconds after `align_to_channel` is shifted
-    back onto the reference channel's exact sampling grid.
+    Supports 3D `(N, C, T)`, 4D `(T, C, Y, X)`, and 5D `(T, Z, C, Y, X)` inputs
+    (including `CellStreamTensor`, `MovieStream`, and `LazyMovieStream`).
+    When `dt_s` or `channel_delays_s` is omitted, reads them automatically from
+    attached `AcquisitionMetadata`, and zeroes `channel_delays_s` on the returned
+    `CellStreamTensor` so downstream transforms do not double-compensate lag.
     """
-    t_vol = torch.as_tensor(np.asarray(tensor) if not isinstance(tensor, torch.Tensor) else tensor).float()
-    if channel_delays_s is None or dt_s <= 0:
-        return t_vol.clone()
+    from .tensor import attach_metadata, resolve_image_and_metadata
+
+    raw_vol, resolved_meta, _ = resolve_image_and_metadata(
+        tensor, metadata=metadata, z_policy="keep", float_for_dsp=True
+    )
+    t_vol = torch.as_tensor(np.asarray(raw_vol) if not isinstance(raw_vol, torch.Tensor) else raw_vol).float()
+
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
+        float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s and float(resolved_meta.dt_s) > 0) else 1.0
+    )
+    eff_delays = channel_delays_s
+    if eff_delays is None and resolved_meta is not None and resolved_meta.channel_delays_s:
+        eff_delays = list(resolved_meta.channel_delays_s)
+
+    if eff_delays is None or eff_dt <= 0:
+        out_noop = t_vol.clone()
+        return attach_metadata(out_noop, resolved_meta, copy_metadata=True) if resolved_meta is not None else out_noop
 
     ndim = t_vol.dim()
     if ndim == 3:
@@ -100,15 +117,16 @@ def shift_channel_lag_fourier(
         raise ValueError(f"Expected 3D (N, C, T), 4D (T, C, Y, X), or 5D (T, Z, C, Y, X), got {tuple(t_vol.shape)}")
 
     if T < 4:
-        return t_vol.clone()
+        out_short = t_vol.clone()
+        return attach_metadata(out_short, resolved_meta, copy_metadata=True) if resolved_meta is not None else out_short
 
-    delays = [float(d) for d in channel_delays_s]
+    delays = [float(d) for d in eff_delays]
     ref_idx = min(max(0, int(align_to_channel)), C - 1)
     ref_delay = delays[ref_idx] if ref_idx < len(delays) else 0.0
 
     pad = min(T - 1, max(4, T // 4))
     T_pad = T + 2 * pad
-    freqs_hz = torch.fft.rfftfreq(T_pad, d=float(dt_s), device=work.device)
+    freqs_hz = torch.fft.rfftfreq(T_pad, d=float(eff_dt), device=work.device)
     t_grid = torch.arange(T, dtype=torch.float32, device=work.device)
 
     for c in range(min(C, len(delays))):
@@ -129,21 +147,28 @@ def shift_channel_lag_fourier(
         shifted_pad = torch.fft.irfft(torch.fft.rfft(r_pad, dim=-1) * phase_shift, n=T_pad, dim=-1)
         shifted_resid = shifted_pad[:, pad : pad + T].T
 
-        lag_frames = float(rel_s) / float(dt_s)
+        lag_frames = float(rel_s) / float(eff_dt)
         t_shifted = (t_grid - lag_frames).clamp(0.0, float(T - 1))
         base_shifted = x0 + slope * t_shifted.view(T, 1)
         work[:, c] = (shifted_resid + base_shifted).reshape(T, *spatial_shape)
 
     if ndim == 3:
-        return work.permute(2, 1, 0)
-    if ndim == 5:
-        return work.permute(0, 2, 1, 3, 4)
-    return work
+        out_res = work.permute(2, 1, 0)
+    elif ndim == 5:
+        out_res = work.permute(0, 2, 1, 3, 4)
+    else:
+        out_res = work
+
+    if resolved_meta is not None:
+        meta_aligned = resolved_meta.transformed(z_reduced=(ndim < 5))
+        meta_aligned.channel_delays_s = [0.0] * int(C)
+        return attach_metadata(out_res, meta_aligned, copy_metadata=False)
+    return out_res
 
 
 def generate_vocoder_features(
     image: torch.Tensor,
-    dt_s: float = 1.0,
+    dt_s: Optional[float] = None,
     min_freq_mhz: float = 5.0,
     max_freq_mhz: float = 100.0,
     detrend_degree: int = 1,
@@ -158,22 +183,38 @@ def generate_vocoder_features(
     batch_size: Union[int, str] = "auto",
     z_policy: str = "max",
     device: Optional[str] = None,
+    metadata: Optional[Any] = None,
+    compensate_channel_delays: bool = True,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
     Phase Vocoder frequency estimates (`freq_mhz`), physical oscillation amplitude,
     cycle validation, and cross-channel delay-compensated phase coupling (`dphi_deg`).
+
+    Automatically reads `dt_s` and `channel_delays_s` from `CellStreamTensor`,
+    `MovieStream`, `LazyMovieStream`, or explicit `metadata` when omitted.
     """
+    from .tensor import resolve_image_and_metadata
     from .utils import _coerce_tensor
 
-    image = _coerce_tensor(image, float_for_dsp=True)
+    raw_img, resolved_meta, _ = resolve_image_and_metadata(
+        image, metadata=metadata, z_policy=z_policy, float_for_dsp=True
+    )
+    image = _coerce_tensor(raw_img, float_for_dsp=True)
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
+        float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s and float(resolved_meta.dt_s) > 0) else 1.0
+    )
+    eff_delays = channel_delays_s
+    if eff_delays is None and compensate_channel_delays and resolved_meta is not None and resolved_meta.channel_delays_s:
+        if any(abs(float(d)) > 1e-6 for d in resolved_meta.channel_delays_s):
+            eff_delays = list(resolved_meta.channel_delays_s)
 
     if image.dim() == 5 and str(z_policy).lower() == "spectral_3d":
         Z = image.shape[1]
         per_z = [
             generate_vocoder_features(
                 image[:, z],
-                dt_s=dt_s,
+                dt_s=eff_dt,
                 min_freq_mhz=min_freq_mhz,
                 max_freq_mhz=max_freq_mhz,
                 detrend_degree=detrend_degree,
@@ -182,12 +223,14 @@ def generate_vocoder_features(
                 subwindow_frac=subwindow_frac,
                 demodulate_envelope=demodulate_envelope,
                 window_mode=window_mode,
-                channel_delays_s=channel_delays_s,
+                channel_delays_s=eff_delays,
                 carrier_channel=carrier_channel,
                 harmonic_lock_max_bin_diff=harmonic_lock_max_bin_diff,
                 batch_size=batch_size,
                 z_policy="max",
                 device=device,
+                metadata=resolved_meta,
+                compensate_channel_delays=compensate_channel_delays,
             )
             for z in range(Z)
         ]
@@ -207,7 +250,8 @@ def generate_vocoder_features(
         Z_dim = 1
         spatial_shape = (H, W)
         n_pix = H * W
-    dt_val = float(dt_s)
+    dt_val = float(eff_dt)
+    channel_delays_s = eff_delays
     if dt_val <= 0:
         raise ValueError(f"dt_s must be positive, got {dt_s}")
     fs_hz = 1.0 / dt_val
@@ -450,7 +494,10 @@ def generate_vocoder_features(
         "n_band_bins": int(k_max - k_min),
         "carrier_channel": car_idx,
         "z_policy": str(z_policy),
+        "channel_delays_compensated": bool(channel_delays_s is not None and len(channel_delays_s) >= C),
     }
+    if resolved_meta is not None:
+        attrs["acquisition"] = resolved_meta.to_dict()
     if keep_3d:
         attrs["spatial_shape"] = [Z_dim, H, W]
 

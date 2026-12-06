@@ -155,8 +155,9 @@ def generate_phase_features(
             - 'phase_streamlines': (T, 3, Y, X)
     """
     from .analytic import phase_velocity, compute_ftle, generate_streamlines, generate_phase_colored_streamlines
+    from ..tensor import resolve_image_and_metadata
+    from ..utils import _coerce_tensor, empty_device_cache, get_compute_device
 
-    from ..utils import empty_device_cache, get_compute_device
     if device is None:
         device = str(get_compute_device(use_gpu=True))
 
@@ -166,9 +167,14 @@ def generate_phase_features(
     if not use_mask:
         mask = None
 
-    phase = phase.to(device)
+    metadata_arg = kwargs.pop("metadata", None)
+    acq_meta_arg = kwargs.pop("acquisition_metadata", None)
+    raw_phase, resolved_meta, _ = resolve_image_and_metadata(
+        phase, metadata=metadata_arg, acquisition_metadata=acq_meta_arg, float_for_dsp=True
+    )
+    phase = _coerce_tensor(raw_phase, float_for_dsp=True).to(device)
     if mask is not None:
-        mask = mask.to(device)
+        mask = _coerce_tensor(mask, float_for_dsp=False).to(device)
         
     rich_progress = kwargs.get('rich_progress', None)
     rich_sub_task = kwargs.get('rich_sub_task', None)
@@ -245,7 +251,7 @@ def generate_phase_features(
         rich_progress.remove_task(task)
 
     # Store processing parameters for reproducibility
-    features['_attrs'] = {
+    attrs = {
         'smooth_sigma': smooth_sigma,
         'ftle_integration_time': ftle_integration_time,
         'defect_window_size': defect_window_size,
@@ -255,6 +261,13 @@ def generate_phase_features(
         'stream_inject_rate': stream_inject_rate,
         'device': device,
     }
+    if resolved_meta is not None:
+        attrs['acquisition'] = resolved_meta.to_dict()
+        if resolved_meta.dt_s is not None:
+            attrs['dt_s'] = float(resolved_meta.dt_s)
+        if resolved_meta.voxel_um:
+            attrs['voxel_um'] = dict(resolved_meta.voxel_um)
+    features['_attrs'] = attrs
 
     # Free GPU memory if we used it
     empty_device_cache(device)

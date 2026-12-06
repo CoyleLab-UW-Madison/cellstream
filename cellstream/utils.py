@@ -27,10 +27,23 @@ def _promote_unsupported_uint(tensor: torch.Tensor, float_for_dsp: bool = False)
 
 
 def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
-    """Convert LazyMovieStream, numpy/zarr array, or tensor cleanly into a kernel-safe torch.Tensor."""
+    """Convert MovieStream, LazyMovieStream, CellStreamTensor, numpy/zarr array, or tensor into a kernel-safe torch.Tensor."""
+    from .tensor import CellStreamTensor
+
     if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
         tensor = image.extract_roi()
+        if isinstance(tensor, CellStreamTensor):
+            tensor = tensor.as_tensor()
         return _promote_unsupported_uint(tensor, float_for_dsp=float_for_dsp)
+
+    if hasattr(image, "to_tensor") and hasattr(image, "metadata") and not isinstance(image, (torch.Tensor, np.ndarray)):
+        tensor = image.to_tensor()
+        if isinstance(tensor, CellStreamTensor):
+            tensor = tensor.as_tensor()
+        return _promote_unsupported_uint(tensor, float_for_dsp=float_for_dsp)
+
+    if isinstance(image, CellStreamTensor):
+        return _promote_unsupported_uint(image.as_tensor(), float_for_dsp=float_for_dsp)
 
     if isinstance(image, torch.Tensor):
         return _promote_unsupported_uint(image, float_for_dsp=float_for_dsp)
@@ -51,14 +64,21 @@ def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
 
 def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
     """
-    Normalize an input array/tensor into canonical 4D `(T, C, Y, X)` layout
-    (or 5D `(T, Z, C, Y, X)` when `z_policy='keep'`).
+    Normalize an input array/tensor/stream into canonical 4D `(T, C, Y, X)` layout
+    (or 5D `(T, Z, C, Y, X)` when `z_policy='keep'`), preserving attached `AcquisitionMetadata`.
     - 3D `(T, Y, X)` adds a singleton channel dimension at `channel_dim`.
     - 4D `(T, C, Y, X)` is returned unchanged unless `axes` specifies another order.
     - 5D `(T, Z, C, Y, X)` is reduced along `Z` via `z_policy` (default `'max'`).
     - Explicit `axes` (e.g. `'TZCYX'`, `'TZYX'`, `'ZCYX'`, `'TCYX'`, `'TYX'`, `'CYX'`, `'YX'`)
       permutes and normalizes arbitrary axis orderings deterministically.
     """
+    from .tensor import attach_metadata, extract_metadata
+
+    src_meta = extract_metadata(image, copy_obj=False)
+    if hasattr(image, "to_tensor") and hasattr(image, "metadata") and not isinstance(image, (torch.Tensor, np.ndarray)):
+        raw_t, meta_d = image.to_tensor(z_policy=z_policy, return_metadata=True, **z_kwargs)
+        return attach_metadata(raw_t, meta_d, copy_metadata=False)
+
     image = _coerce_tensor(image, float_for_dsp=False)
 
     if axes is not None:
@@ -82,18 +102,32 @@ def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
         from .zstack import reduce_z_stack
 
         if t.shape[1] == 1 and str(z_policy).lower() != "keep":
-            return t.squeeze(1)
-        return reduce_z_stack(t, z_policy=z_policy, **z_kwargs)
+            out = t.squeeze(1)
+        else:
+            out = reduce_z_stack(t, z_policy=z_policy, **z_kwargs)
+        if src_meta is not None:
+            m_out = src_meta.transformed(z_reduced=(out.dim() < 5), z_policy=z_policy)
+            return attach_metadata(out, m_out, copy_metadata=False)
+        return out
 
     if image.dim() == 4:
-        return image
+        return attach_metadata(image, src_meta, copy_metadata=False) if src_meta is not None else image
     elif image.dim() == 3:
         logger.info("Single-channel image detected; adding channel dimension...")
-        return image.unsqueeze(channel_dim)
+        out = image.unsqueeze(channel_dim)
+        if src_meta is not None:
+            m_out = src_meta.transformed(z_reduced=True)
+            m_out.sizes["C"] = 1
+            return attach_metadata(out, m_out, copy_metadata=False)
+        return out
     elif image.dim() == 5:
         from .zstack import reduce_z_stack
 
-        return reduce_z_stack(image, z_policy=z_policy, **z_kwargs)
+        out = reduce_z_stack(image, z_policy=z_policy, **z_kwargs)
+        if src_meta is not None:
+            m_out = src_meta.transformed(z_reduced=(out.dim() < 5), z_policy=z_policy)
+            return attach_metadata(out, m_out, copy_metadata=False)
+        return out
     else:
         raise ValueError(
             f"Expected image with 3, 4, or 5 dimensions (or pass `axes`), got {image.dim()}."
@@ -435,8 +469,12 @@ def traces_from_4d(output, trace_meta):
 
 def downsample(tensor, scale, is_mask=False):
     """
-    Spatially downsample an image or mask tensor.
+    Spatially downsample an image or mask tensor, automatically scaling `voxel_um`
+    when `AcquisitionMetadata` is attached.
     """
+    from .tensor import attach_metadata, extract_metadata
+
+    src_meta = None if is_mask else extract_metadata(tensor, copy_obj=False)
     tensor = _coerce_tensor(tensor, float_for_dsp=not is_mask)
     original_dim = tensor.dim()
     dtype = tensor.dtype
@@ -461,9 +499,15 @@ def downsample(tensor, scale, is_mask=False):
 
     # Restore original shape
     if original_dim == 2:
-        return out.squeeze(0).squeeze(0)
+        out = out.squeeze(0).squeeze(0)
     elif original_dim == 3:
-        return out.squeeze(0)
+        out = out.squeeze(0)
+
+    if src_meta is not None and out.dim() >= 3:
+        m_out = src_meta.transformed(downsample_by=float(scale), z_reduced=(out.dim() < 5))
+        m_out.sizes["Y"] = int(new_H)
+        m_out.sizes["X"] = int(new_W)
+        return attach_metadata(out, m_out, copy_metadata=False)
     return out
 
 def filter_masks_by_area(masks, min_area):
@@ -499,9 +543,15 @@ def filter_masks_by_area(masks, min_area):
     return masks
 
 def _normalize_compact_4d(image, channel_dim: int = 1):
-    """Return a 4D `(T, C, X, Y)` numpy array or Tensor without expanding compact uint16 to float32."""
+    """Return a 4D `(T, C, X, Y)` numpy array or plain Tensor without expanding compact uint16 to float32."""
+    from .tensor import CellStreamTensor
+
     if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
         image = image.extract_roi(keep_dtype=True)
+    elif hasattr(image, "to_tensor") and hasattr(image, "metadata") and not isinstance(image, (torch.Tensor, np.ndarray)):
+        image = image.to_tensor()
+    if isinstance(image, CellStreamTensor):
+        image = image.as_tensor()
     if isinstance(image, np.ndarray):
         arr = image
         if arr.dtype.byteorder not in ("=", "|"):
@@ -511,10 +561,12 @@ def _normalize_compact_4d(image, channel_dim: int = 1):
         if arr.ndim == 3:
             return np.expand_dims(arr, axis=channel_dim)
         # 5D or unusual shapes fall back cleanly to normalize_dims
-        return normalize_dims(arr, channel_dim)
+        out = normalize_dims(arr, channel_dim)
+        return out.as_tensor() if isinstance(out, CellStreamTensor) else out
     if not isinstance(image, torch.Tensor):
         return _normalize_compact_4d(np.asarray(image), channel_dim=channel_dim)
-    return normalize_dims(image, channel_dim)
+    out = normalize_dims(image, channel_dim)
+    return out.as_tensor() if isinstance(out, CellStreamTensor) else out
 
 
 def compute_frame_norm_stats(image, chunk_t: int = 32):
@@ -542,8 +594,12 @@ def compute_frame_norm_stats(image, chunk_t: int = 32):
 
 def normalize_histogram(image):
     """
-    Normalize image intensity per-frame to zero mean and unit variance.
+    Normalize image intensity per-frame to zero mean and unit variance,
+    preserving attached `AcquisitionMetadata`.
     """
+    from .tensor import attach_metadata, extract_metadata
+
+    src_meta = extract_metadata(image, copy_obj=False)
     src = _normalize_compact_4d(image, 1)
     T, C, X, Y = src.shape
     total = int(T * C * X * Y)
@@ -553,7 +609,8 @@ def normalize_histogram(image):
         means = image_flat.mean(axis=2, keepdim=True)
         stds = image_flat.std(axis=2, keepdim=True)
         normed = (image_flat - means) / (stds + 1e-8)
-        return normed.reshape(T, C, X, Y)
+        out_small = normed.reshape(T, C, X, Y)
+        return attach_metadata(out_small, src_meta, copy_metadata=False) if src_meta is not None else out_small
 
     is_t = isinstance(src, torch.Tensor)
     dev = src.device if is_t else torch.device("cpu")
@@ -569,12 +626,15 @@ def normalize_histogram(image):
         means = flat.mean(dim=2, keepdim=True)
         stds = flat.std(dim=2, keepdim=True)
         out[s:e] = ((flat - means) / (stds + 1e-8)).reshape(e - s, C, X, Y)
-    return out
+    return attach_metadata(out, src_meta, copy_metadata=False) if src_meta is not None else out
 
 def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     """
-    Apply a 1D convolution along the time axis (dimension 0).
+    Apply a 1D convolution along the time axis (dimension 0), preserving `AcquisitionMetadata`.
     """
+    from .tensor import attach_metadata, extract_metadata
+
+    src_meta = extract_metadata(video_tensor, copy_obj=False)
     video_tensor = _coerce_tensor(video_tensor, float_for_dsp=True)
     video_tensor = normalize_dims(video_tensor, 1)
     T, C, H, W = video_tensor.shape
@@ -597,7 +657,8 @@ def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     output = torch.cat(output_chunks, dim=0)
     # Reshape back to (T_out, C, H, W)
     T_out = output.shape[-1]
-    return output.reshape(C, H, W, T_out).permute(3, 0, 1, 2)
+    out_4d = output.reshape(C, H, W, T_out).permute(3, 0, 1, 2)
+    return attach_metadata(out_4d, src_meta, copy_metadata=False) if src_meta is not None else out_4d
 
 def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
     """
@@ -633,8 +694,11 @@ def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
 def hann_image_series(img, norm_histogram=False):
     """
     Taper a `(T, C, Y, X)` image time-series along time (`T`) with a Hann window
-    to reduce spectral leakage at recording boundaries.
+    to reduce spectral leakage at recording boundaries, preserving `AcquisitionMetadata`.
     """
+    from .tensor import attach_metadata, extract_metadata
+
+    src_meta = extract_metadata(img, copy_obj=False)
     if norm_histogram:
         img = normalize_histogram(img)
     else:
@@ -642,7 +706,8 @@ def hann_image_series(img, norm_histogram=False):
 
     T = img.shape[0]
     hann = torch.hann_window(T, device=img.device, dtype=img.dtype)
-    return img * hann.view(T, 1, 1, 1)
+    out = img * hann.view(T, 1, 1, 1)
+    return attach_metadata(out, src_meta, copy_metadata=False) if src_meta is not None else out
 
 
 def is_mps_available() -> bool:

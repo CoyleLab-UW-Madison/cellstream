@@ -123,7 +123,9 @@ def process_image_cellstreams(
     save_raw_timeseries = kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = kwargs.pop("save_processed_timeseries", False)
     z_policy = kwargs.pop("z_policy", "max")
+    metadata_arg = kwargs.pop("metadata", None)
     acquisition_metadata = kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = kwargs.pop("dt_s", None)
     min_freq_mhz = kwargs.pop("min_freq_mhz", None)
     max_freq_mhz = kwargs.pop("max_freq_mhz", None)
     sampling = kwargs.pop("sampling", None)
@@ -133,24 +135,36 @@ def process_image_cellstreams(
     kwargs.pop("output", None)
     kwargs.pop("carrier_channel", None)
     from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
+    from ..tensor import extract_metadata, sampling_from_metadata
     auto_seg_kw = pop_auto_segment_kwargs(kwargs)
 
+    explicit_meta = metadata_arg if metadata_arg is not None else acquisition_metadata
     image = normalize_dims(image, 1, z_policy=z_policy)
-
-    T, C, X, Y = image.shape
-
-    if channel_names is None:
-        channel_names = [f"channel_{i}" for i in range(C)]
-    elif len(channel_names) != C:
-        raise ValueError(f"Expected {C} channel names, got {len(channel_names)}")
 
     if downsample_by is not None:
         image = downsample(image, downsample_by)
         if masks is not None:
             masks = downsample(masks, downsample_by, is_mask=True)
 
-    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
-        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+    T, C, X, Y = image.shape
+    resolved_meta = extract_metadata(image, explicit_meta, copy_obj=True)
+    if resolved_meta is not None:
+        if explicit_meta is not None and downsample_by is not None and not hasattr(image, "_metadata"):
+            resolved_meta = resolved_meta.transformed(downsample_by=downsample_by, z_reduced=True)
+        resolved_meta.sizes["T"] = int(T)
+        resolved_meta.sizes["C"] = int(C)
+        resolved_meta.sizes["Y"] = int(X)
+        resolved_meta.sizes["X"] = int(Y)
+        acquisition_metadata = resolved_meta.to_dict()
+
+    if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
+        channel_names = list(resolved_meta.channel_names) if (resolved_meta is not None and len(resolved_meta.channel_names) == C) else None
+    if channel_names is None:
+        channel_names = [f"channel_{i}" for i in range(C)]
+    elif len(channel_names) != C:
+        raise ValueError(f"Expected {C} channel names, got {len(channel_names)}")
+
+    sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_fft_bins
@@ -193,7 +207,12 @@ def process_image_cellstreams(
     logger.info("Generating FFT features...")
     if save_processed_timeseries:
         kwargs["return_timeseries"] = True
-    fft_features = generate_fft_features(image, **kwargs)
+    fft_features = generate_fft_features(
+        image,
+        metadata=resolved_meta,
+        sampling=sampling,
+        **kwargs,
+    )
     if acquisition_metadata is not None and isinstance(fft_features.get("_attrs"), dict):
         fft_features["_attrs"]["acquisition"] = acquisition_metadata
 
@@ -225,6 +244,10 @@ def process_image_cellstreams(
 
     logger.info("making dataframe...")
     df = create_dataframe(results, channel_names, image_filename, masks_filename)
+    if acquisition_metadata is not None:
+        df.attrs["acquisition"] = acquisition_metadata
+    if sampling is not None and sampling.get("fs"):
+        df.attrs["dt_s"] = 1.0 / float(sampling["fs"])
 
     # --- Optional Saving / Cropping ---
     crop_root = None

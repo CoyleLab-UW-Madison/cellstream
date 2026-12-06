@@ -105,9 +105,13 @@ def create_bandpass_filter(low_cutoff, high_cutoff, window_size=101):
 def apply_fir_filter(image, impulse_response, batch_size='auto'):
     """
     Convolve a 1D FIR `impulse_response` along the temporal axis (`dim=0`) of a
-    `(T, C, Y, X)` microscopy movie in memory-bounded pixel batches.
+    `(T, C, Y, X)` microscopy movie in memory-bounded pixel batches, preserving
+    attached `AcquisitionMetadata`.
     """
+    from .tensor import attach_metadata, extract_metadata
     from .utils import get_auto_batch_size
+
+    src_meta = extract_metadata(image, copy_obj=False)
     image = normalize_dims(image, 1)
     if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
         image = image.float()
@@ -144,4 +148,5 @@ def apply_fir_filter(image, impulse_response, batch_size='auto'):
         output = torch.cat(output_chunks, dim=0)
 
     # Reshape back to (T, C, X, Y)
-    return output.reshape(C, X, Y, T).permute(3, 0, 1, 2)
+    out = output.reshape(C, X, Y, T).permute(3, 0, 1, 2)
+    return attach_metadata(out, src_meta, copy_metadata=False) if src_meta is not None else out

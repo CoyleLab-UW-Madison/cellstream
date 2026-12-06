@@ -31,7 +31,10 @@ def hilbert_transform(
     - `'real_imag'`: dict with `'real'` and `'imag'` tensors
     - `'complex'`: complex64 analytic tensor `(T, C, Y, X)`
     """
+    from .tensor import attach_metadata, extract_metadata
     from .utils import get_auto_batch_size
+
+    src_meta = extract_metadata(image, copy_obj=False)
     image = normalize_dims(image, 1)
     if not image.is_complex() and image.dtype not in (torch.float32, torch.float64):
         image = image.float()
@@ -70,11 +73,14 @@ def hilbert_transform(
         ht_image = ht_image.reshape(T, C, X, Y)
     else:
         ht_image = _process_hilbert_batch(image.to(device)).reshape(T, C, X, Y)
-        
+
+    def _wrap(t):
+        return attach_metadata(t, src_meta, copy_metadata=False) if src_meta is not None else t
+
     if return_type == 'amp_phase':
-        return {'amplitude': ht_image.abs(), 'phase': ht_image.angle()}
+        return {'amplitude': _wrap(ht_image.abs()), 'phase': _wrap(ht_image.angle())}
     elif return_type == 'real_imag':
-        return {'real': ht_image.real, 'imag': ht_image.imag}
+        return {'real': _wrap(ht_image.real), 'imag': _wrap(ht_image.imag)}
     else:
         return ht_image
 

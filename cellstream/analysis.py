@@ -18,8 +18,11 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     Note: Label `0` (`cell_id == 0` in `create_dataframe`) represents background
     pixels outside segmented cells (`label >= 1`).
     """
-    # Get spatial dimensions from first feature
-    first_feat = feature_maps[list(feature_maps.keys())[0]]
+    # Get spatial dimensions from first tensor feature (skip metadata keys like '_attrs')
+    tensor_items = [(k, v) for k, v in feature_maps.items() if k != "_attrs" and isinstance(v, torch.Tensor)]
+    if not tensor_items:
+        raise ValueError("feature_maps contains no tensor feature maps to extract.")
+    first_feat = tensor_items[0][1]
     if first_feat.dim() == 4: # (F, C, X, Y)
         F, C, X, Y = first_feat.shape
     elif first_feat.dim() == 3: # (C, X, Y)
@@ -29,7 +32,7 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
 
     # Flatten X, Y
     reshaped_features = {
-        key: val.reshape(-1, X * Y) for key, val in feature_maps.items()
+        key: val.reshape(-1, X * Y) for key, val in tensor_items
     }
 
     if mean_levels_image is not None:

@@ -515,17 +515,20 @@ class MovieStream:
                 )
                 out[s:e] = chunk
 
+        meta_out = self.metadata.transformed(
+            downsample_by=downsample_by,
+            t_stride=t_stride,
+            t_slice=t_slice,
+            channels=channels,
+            z_reduced=(str(z_policy).lower() != "keep"),
+            z_policy=z_policy,
+        )
+        from .tensor import CellStreamTensor
+
+        out_wrapped = CellStreamTensor(out, metadata=meta_out, copy_metadata=False)
         if return_metadata:
-            meta_out = self.metadata.transformed(
-                downsample_by=downsample_by,
-                t_stride=t_stride,
-                t_slice=t_slice,
-                channels=channels,
-                z_reduced=(str(z_policy).lower() != "keep"),
-                z_policy=z_policy,
-            )
-            return out, meta_out.to_dict()
-        return out
+            return out_wrapped, meta_out.to_dict()
+        return out_wrapped
 
     def iter_temporal_windows(
         self,
@@ -1048,6 +1051,20 @@ class LazyMovieStream:
                     progress_cb(min(total, pos + len(sub_t)), total)
         if out_buf is None:
             return np.empty((0,), dtype=self.dtype) if want_compact_np else torch.empty((0,), dtype=torch.float32)
+        if isinstance(out_buf, torch.Tensor) and self.metadata is not None:
+            from .tensor import CellStreamTensor
+
+            roi_meta = self.metadata.transformed(
+                downsample_by=(ds_scale if ds_scale < 0.999 else None),
+                t_slice=slice(ts0, ts1, stride),
+                channels=self.channels,
+                z_reduced=(not self._keep_z),
+                z_policy=self.z_policy,
+            )
+            roi_meta.sizes["T"] = int(out_buf.shape[0])
+            roi_meta.sizes["Y"] = int(out_buf.shape[-2])
+            roi_meta.sizes["X"] = int(out_buf.shape[-1])
+            return CellStreamTensor(out_buf, metadata=roi_meta, copy_metadata=False)
         return out_buf
 
 
@@ -1183,7 +1200,14 @@ class TorchZarrStore:
             if not hasattr(item, "shape"):
                 return TorchZarrStore(item)
 
-            return _safe_torch_from_numpy(np.asarray(item[:]))
+            ten = _safe_torch_from_numpy(np.asarray(item[:]))
+            if key in ("processed", "raw_timeseries", "timeseries") and ten.ndim >= 3:
+                acq = self._z.attrs.get("acquisition")
+                if isinstance(acq, dict):
+                    from .tensor import attach_metadata
+
+                    ten = attach_metadata(ten, acq, copy_metadata=True)
+            return ten
         else:
             if isinstance(key, str):
                 return _safe_torch_from_numpy(np.asarray(self._z[:]))
@@ -1208,9 +1232,15 @@ def load_image(
     **z_kwargs,
 ):
     """
-    Load image from `.tif`, `.tiff`, `.nd2`, or `.zarr` in bounded chunks and return
-    `(T, C, X, Y)` float32 Torch tensor (or `(tensor, metadata_dict)` if `return_metadata=True`).
-    Automatically reduces volumetric Z-stacks according to `z_policy` (default `'max'`).
+    Load image from `.tif`, `.tiff`, `.nd2`, SPIM directory, or `.zarr` in bounded
+    chunks and return a `CellStreamTensor` (`(T, C, Y, X)` float32 `torch.Tensor`
+    subclass carrying `.metadata` automatically).
+
+    Passing the returned tensor directly into `cellstream` transforms (`generate_fft_features`,
+    `generate_cwt_image_cellstreams`, `generate_stft_image_cellstreams`, `generate_vocoder_features`,
+    `segment_fm_barcodes`, `register_wave_safe`, etc.) automatically supplies physical timing
+    (`dt_s`, `fs_hz`), voxel calibration (`voxel_um`), channel names, and channel delays.
+    Setting `return_metadata=True` returns `(tensor, metadata_dict)` for backwards compatibility.
     """
     with open_stream(filename) as stream:
         return stream.to_tensor(

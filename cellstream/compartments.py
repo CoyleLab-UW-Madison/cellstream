@@ -1296,7 +1296,8 @@ def segment_fm_barcodes(
     window_mode: str = "hann",
     register: bool = False,
     fft_features: Optional[Dict[str, Any]] = None,
-    acquisition_metadata: Optional[Dict[str, Any]] = None,
+    metadata: Optional[Any] = None,
+    acquisition_metadata: Optional[Any] = None,
     save_masks_path: Optional[Union[str, Any]] = None,
     device: Optional[str] = None,
     return_features: bool = False,
@@ -1339,10 +1340,20 @@ def segment_fm_barcodes(
         `amp_phys`, `intensity_proj`, and `info`.
     """
     from .spectral import generate_vocoder_features
+    from .tensor import resolve_image_and_metadata
     from .utils import _coerce_tensor, get_compute_device, normalize_dims
 
-    img_t = _coerce_tensor(image, float_for_dsp=True)
-    acq = acquisition_metadata if isinstance(acquisition_metadata, dict) else {}
+    raw_img, resolved_meta, _ = resolve_image_and_metadata(
+        image,
+        metadata=metadata,
+        acquisition_metadata=acquisition_metadata,
+        z_policy=z_policy,
+        float_for_dsp=True,
+    )
+    img_t = _coerce_tensor(raw_img, float_for_dsp=True)
+    acq = resolved_meta.to_dict() if resolved_meta is not None else (
+        dict(acquisition_metadata) if isinstance(acquisition_metadata, dict) else {}
+    )
 
     eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else float(acq.get("dt_s") or 1.0)
     eff_vox = voxel_um if voxel_um is not None else acq.get("voxel_um")
@@ -1502,7 +1513,7 @@ def segment_fm_barcodes(
         info["saved_masks_path"] = str(out_p)
 
     if return_features:
-        return masks, {
+        out_feat = {
             "freq_mhz": f_arr,
             "z_score": z_arr,
             "amp_phys": amp_arr,
@@ -1510,6 +1521,9 @@ def segment_fm_barcodes(
             "vocoder": voc_dict,
             "info": info,
         }
+        if acq:
+            out_feat["_attrs"] = {"acquisition": acq, "dt_s": float(eff_dt)}
+        return masks, out_feat
     return masks
 
 
@@ -1569,7 +1583,12 @@ def resolve_or_auto_segment_masks(
         raise ValueError("masks is None and auto_segment is disabled. Provide masks or set auto_segment='isofreq'.")
 
     method = "isofreq" if (auto_segment is None or auto_segment is True) else str(auto_segment).strip().lower()
-    acq = acquisition_metadata if isinstance(acquisition_metadata, dict) else {}
+    from .tensor import extract_metadata
+
+    resolved_meta = extract_metadata(image, acquisition_metadata, copy_obj=False)
+    acq = resolved_meta.to_dict() if resolved_meta is not None else (
+        dict(acquisition_metadata) if isinstance(acquisition_metadata, dict) else {}
+    )
     dt_s: Optional[float] = None
     if isinstance(sampling, dict) and sampling.get("fs") and float(sampling["fs"]) > 0:
         dt_s = 1.0 / float(sampling["fs"])

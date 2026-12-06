@@ -154,25 +154,69 @@ def generate_fft_features(
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
 
-    if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
-        image = image.extract_roi(
-            downsample_by=downsample_by,
-            keep_dtype=(downsample_by is None and not return_timeseries),
-        )
-        downsample_by = None
+    metadata_arg = kwargs.pop("metadata", None)
+    acq_meta_arg = kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = kwargs.pop("dt_s", None)
+    sampling_arg = kwargs.pop("sampling", None)
+    min_freq_mhz = kwargs.pop("min_freq_mhz", None)
+    max_freq_mhz = kwargs.pop("max_freq_mhz", None)
+    z_policy = kwargs.pop("z_policy", "max")
 
-    use_compact_batch = (downsample_by is None) and (not return_timeseries)
+    from ..tensor import attach_metadata, resolve_image_and_metadata, sampling_from_metadata
+
+    raw_img, resolved_meta, already_ds = resolve_image_and_metadata(
+        image,
+        metadata=metadata_arg,
+        acquisition_metadata=acq_meta_arg,
+        downsample_by=downsample_by,
+        z_policy=z_policy,
+        keep_dtype=(downsample_by is None and not return_timeseries),
+    )
+    eff_ds = None if already_ds else downsample_by
+
+    use_compact_batch = (eff_ds is None) and (not return_timeseries)
     if use_compact_batch:
         from ..utils import _normalize_compact_4d, compute_frame_norm_stats
 
-        src = _normalize_compact_4d(image, 1)
+        src = _normalize_compact_4d(raw_img, 1)
     else:
-        src = normalize_dims(image, 1)
+        src = normalize_dims(raw_img, 1, z_policy=z_policy)
         if not src.is_complex() and src.dtype not in (torch.float32, torch.float64):
             src = src.float()
-        if downsample_by is not None:
-            logger.info(f"Downsampling image by {downsample_by} ...")
-            src = downsample(src, downsample_by)
+        if eff_ds is not None:
+            logger.info(f"Downsampling image by {eff_ds} ...")
+            src = downsample(src, eff_ds)
+            if resolved_meta is not None:
+                resolved_meta = resolved_meta.transformed(downsample_by=eff_ds, z_reduced=True)
+
+    T, C, X, Y = src.shape
+    F = T // 2 + 1
+    if resolved_meta is not None:
+        resolved_meta.sizes["T"] = int(T)
+        resolved_meta.sizes["C"] = int(C)
+        resolved_meta.sizes["Y"] = int(X)
+        resolved_meta.sizes["X"] = int(Y)
+
+    eff_sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling_arg)
+    default_cutoff_bin = None
+    if min_freq_mhz is not None or max_freq_mhz is not None:
+        if eff_sampling is None:
+            raise ValueError(
+                "`min_freq_mhz` / `max_freq_mhz` requires timing metadata (from `load_image` / `open_stream`), "
+                "`dt_s`, or `sampling={'fs': ..., 'N': ...}`."
+            )
+        from ..metadata import freq_mhz_to_fft_bins
+
+        lo_b, hi_b = freq_mhz_to_fft_bins(
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            fs_hz=eff_sampling["fs"],
+            n_frames=eff_sampling.get("N", T),
+        )
+        if min_freq_mhz is not None:
+            default_cutoff_bin = int(lo_b)
+        if max_freq_mhz is not None and max_bin is None and hi_b is not None:
+            max_bin = min(F, int(hi_b))
 
     if batch_size == "auto":
             batch_size = _infer_batch_size(
@@ -182,9 +226,6 @@ def generate_fft_features(
                 max_bin,
             )
             logger.info(f"Automatically determined batch size: {batch_size}")
-
-    T, C, X, Y = src.shape
-    F = T // 2 + 1
 
     if max_bin is None:
         max_bin = F
@@ -308,17 +349,35 @@ def generate_fft_features(
                 rich_progress.remove_task(task)
 
     if return_timeseries:
-        feature_map["timeseries"] = preprocessed_timeseries
+        feature_map["timeseries"] = (
+            attach_metadata(preprocessed_timeseries, resolved_meta, copy_metadata=False)
+            if (resolved_meta is not None and isinstance(preprocessed_timeseries, torch.Tensor))
+            else preprocessed_timeseries
+        )
 
     attrs = {
         "normalize_histogram": normalize_histogram,
         "max_bin": max_bin,
+        "n_frames": int(T),
         "batch_size": batch_size,
         "device": str(device) if device is not None else None,
         "fft_features_to_process": fft_features_to_process,
         "downsample_by": downsample_by,
         "return_timeseries": return_timeseries,
     }
+    if eff_sampling is not None:
+        attrs["sampling"] = dict(eff_sampling)
+        attrs["fs_hz"] = float(eff_sampling["fs"])
+        attrs["dt_s"] = 1.0 / float(eff_sampling["fs"])
+        attrs["df_mhz"] = (1000.0 * float(eff_sampling["fs"])) / float(eff_sampling.get("N", T))
+    if min_freq_mhz is not None:
+        attrs["min_freq_mhz"] = float(min_freq_mhz)
+    if max_freq_mhz is not None:
+        attrs["max_freq_mhz"] = float(max_freq_mhz)
+    if default_cutoff_bin is not None:
+        attrs["default_cutoff_bin"] = int(default_cutoff_bin)
+    if resolved_meta is not None:
+        attrs["acquisition"] = resolved_meta.to_dict()
     for k, v in kwargs.items():
         attrs[k] = v
 
@@ -328,8 +387,8 @@ def generate_fft_features(
 
 def query_fft_features(
     fft_features,
-    cutoff_frequency_bin,
-    carrier_index,
+    cutoff_frequency_bin=None,
+    carrier_index=0,
     sampling=None,
     peak_method="normalized_amplitude",
     fft_features_to_process=None,
@@ -338,28 +397,17 @@ def query_fft_features(
     """
     Identify dominant frequency bins and extract corresponding FFT features.
 
-    Parameters:
-    -----------
-    fft_features : dict
-        Dictionary of FFT feature tensors from `generate_fft_features`.
-    cutoff_frequency_bin : int
-        Index to start searching for peaks to avoid low-frequency bias.
-    carrier_index : int
-        Reference channel index for computing phase differences.
-    sampling : dict or None
-        Optional sampling info: {'fs': float, 'N': int}
-        Used to convert FFT bins into frequency units.
-    peak_method : str
-        Which feature to use for locating the dominant frequency bin.
-    fft_features_to_process : list of str
-        Which features to return at the dominant frequency.
-
-    Returns:
-    --------
-    queried_features : dict
-        Contains queried amplitude, z-score, normalized amplitude, and phase difference
-        at the peak frequency per pixel, along with the raw peak frequency index and optionally Hz.
+    Automatically inherits `sampling`, `acquisition` metadata, and `channel_delays_s`
+    (for turret/Z-sweep phase lag compensation) from `fft_features["_attrs"]` when
+    available. Supports physical `min_freq_mhz` in place of integer `cutoff_frequency_bin`.
     """
+    from ..tensor import extract_metadata, sampling_from_metadata
+
+    metadata_arg = kwargs.pop("metadata", None)
+    acq_meta_arg = kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = kwargs.pop("dt_s", None)
+    min_freq_mhz = kwargs.pop("min_freq_mhz", None)
+    compensate_channel_delays = bool(kwargs.pop("compensate_channel_delays", True))
 
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
@@ -380,6 +428,45 @@ def query_fft_features(
             return {}
         peak_method = fallback
         logger.warning(f"{requested} not in features; defaulting to {peak_method}...")
+
+    src_attrs = fft_features.get("_attrs") if isinstance(fft_features.get("_attrs"), dict) else {}
+    resolved_meta = extract_metadata(
+        fft_features,
+        metadata_arg if metadata_arg is not None else acq_meta_arg,
+        copy_obj=False,
+    )
+    F_avail = int(fft_features[peak_method].shape[0])
+    n_frames_est = int(src_attrs.get("n_frames") or (2 * max(F_avail - 1, 1)))
+    eff_sampling = sampling if sampling is not None else src_attrs.get("sampling")
+    if eff_sampling is None:
+        eff_sampling = sampling_from_metadata(resolved_meta, n_frames_est, dt_s=dt_s_arg)
+    else:
+        eff_sampling = dict(eff_sampling)
+        eff_sampling.setdefault("N", n_frames_est)
+
+    if cutoff_frequency_bin is None:
+        if min_freq_mhz is not None:
+            if eff_sampling is None:
+                raise ValueError(
+                    "`min_freq_mhz` requires timing metadata (carried in `fft_features['_attrs']`), "
+                    "`dt_s`, or `sampling`."
+                )
+            from ..metadata import freq_mhz_to_fft_bins
+
+            lo_b, _ = freq_mhz_to_fft_bins(
+                min_freq_mhz=min_freq_mhz,
+                fs_hz=eff_sampling["fs"],
+                n_frames=eff_sampling.get("N", n_frames_est),
+            )
+            cutoff_frequency_bin = int(lo_b)
+        elif src_attrs.get("default_cutoff_bin") is not None:
+            cutoff_frequency_bin = int(src_attrs["default_cutoff_bin"])
+        else:
+            cutoff_frequency_bin = 0
+    else:
+        cutoff_frequency_bin = int(cutoff_frequency_bin)
+
+    cutoff_frequency_bin = max(0, min(cutoff_frequency_bin, max(0, F_avail - 1)))
 
     num_channels = fft_features[peak_method].shape[1]
     _, argmaxes = torch.max(fft_features[peak_method][cutoff_frequency_bin:], dim=0)
@@ -416,14 +503,28 @@ def query_fft_features(
             fft_features["z_score"], 0, query_image
         ).squeeze(0)
 
+    delays_compensated = False
     if "phase" in fft_features_to_process and "phase" in fft_features:
-        phase_diff = (
-            (
-                fft_features["phase"]
-                - fft_features["phase"][:, carrier_index, :, :].unsqueeze(1)
-            )
-            % (2 * torch.pi)
-        ).abs()
+        phase_raw = fft_features["phase"]
+        phase_diff = phase_raw - phase_raw[:, carrier_index, :, :].unsqueeze(1)
+        if (
+            compensate_channel_delays
+            and resolved_meta is not None
+            and resolved_meta.channel_delays_s
+            and eff_sampling is not None
+            and len(resolved_meta.channel_delays_s) >= num_channels
+            and 0 <= int(carrier_index) < len(resolved_meta.channel_delays_s)
+        ):
+            ref_delay = float(resolved_meta.channel_delays_s[int(carrier_index)])
+            rel_delays = [float(resolved_meta.channel_delays_s[c]) - ref_delay for c in range(num_channels)]
+            if any(abs(d) > 1e-6 for d in rel_delays):
+                freqs_bin = torch.fft.rfftfreq(
+                    int(eff_sampling["N"]), d=1.0 / float(eff_sampling["fs"])
+                )[: phase_raw.shape[0]].to(device=phase_raw.device, dtype=phase_raw.dtype)
+                rel_t = torch.tensor(rel_delays, device=phase_raw.device, dtype=phase_raw.dtype).view(1, num_channels, 1, 1)
+                phase_diff = phase_diff - (2.0 * torch.pi) * freqs_bin.view(-1, 1, 1, 1) * rel_t
+                delays_compensated = True
+        phase_diff = (phase_diff % (2 * torch.pi)).abs()
         queried_features["queried_phase_difference"] = torch.gather(
             phase_diff, 0, query_image
         ).squeeze(0)
@@ -431,10 +532,25 @@ def query_fft_features(
     adjusted_argmaxes = argmaxes + cutoff_frequency_bin
     queried_features["argmaxes"] = adjusted_argmaxes
 
-    if sampling is not None:
-        fs = sampling["fs"]
-        N = sampling["N"]
+    if eff_sampling is not None:
+        fs = float(eff_sampling["fs"])
+        N = int(eff_sampling["N"])
         freqs = torch.fft.rfftfreq(N, d=1.0 / fs).to(adjusted_argmaxes.device)
         queried_features["frequencies"] = freqs[adjusted_argmaxes]
+        queried_features["frequencies_mhz"] = queried_features["frequencies"] * 1000.0
+
+    out_attrs = {
+        "cutoff_frequency_bin": int(cutoff_frequency_bin),
+        "carrier_index": int(carrier_index),
+        "peak_method": peak_method,
+        "channel_delays_compensated": delays_compensated,
+    }
+    if eff_sampling is not None:
+        out_attrs["sampling"] = dict(eff_sampling)
+        out_attrs["fs_hz"] = float(eff_sampling["fs"])
+        out_attrs["dt_s"] = 1.0 / float(eff_sampling["fs"])
+    if resolved_meta is not None:
+        out_attrs["acquisition"] = resolved_meta.to_dict()
+    queried_features["_attrs"] = out_attrs
 
     return queried_features

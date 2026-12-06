@@ -419,7 +419,7 @@ def register_wave_safe(
     img: Union[torch.Tensor, np.ndarray],
     masks: Optional[Union[torch.Tensor, np.ndarray]] = None,
     reg_channel: int = 0,
-    dt_s: float = 1.0,
+    dt_s: Optional[float] = None,
     temporal_block_s: Optional[float] = None,
     dog_sigma: Tuple[float, float] = (2.0, 18.0),
     suppress_col_fpn: bool = True,
@@ -431,15 +431,27 @@ def register_wave_safe(
     return_shifts: bool = False,
     device: Optional[Union[str, torch.device]] = None,
     chunk_frames: int = 32,
+    metadata: Optional[object] = None,
 ):
     """
     Register `(T, C, H, W)` image stack (and optional 2D/3D label masks) using wave-safe
     DoG + FPN-suppressed phase cross-correlation.
+
+    Accepts `CellStreamTensor`, `MovieStream`, `LazyMovieStream`, or plain tensors/arrays,
+    auto-reading `dt_s` from attached metadata when omitted and returning a `CellStreamTensor`
+    with metadata preserved.
     """
+    from .tensor import attach_metadata, resolve_image_and_metadata
+
+    raw_img, resolved_meta, _ = resolve_image_and_metadata(img, metadata=metadata, z_policy="max")
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
+        float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s and float(resolved_meta.dt_s) > 0) else 1.0
+    )
+
     shifts = compute_wave_safe_shifts(
-        img,
+        raw_img,
         reg_channel=reg_channel,
-        dt_s=dt_s,
+        dt_s=eff_dt,
         temporal_block_s=temporal_block_s,
         dog_sigma=dog_sigma,
         suppress_col_fpn=suppress_col_fpn,
@@ -451,11 +463,11 @@ def register_wave_safe(
     )
     max_drift = float(shifts.abs().max().item()) if shifts.numel() > 0 else 0.0
     if max_drift < float(drift_threshold_px):
-        reg_img = img if isinstance(img, torch.Tensor) else _slice_to_float_tensor(img, torch.device("cpu"))
+        reg_img = raw_img if isinstance(raw_img, torch.Tensor) else _slice_to_float_tensor(raw_img, torch.device("cpu"))
         reg_masks = torch.as_tensor(masks) if (masks is not None and not isinstance(masks, torch.Tensor)) else masks
     else:
         reg_img, _ = apply_shifts_to_image(
-            img,
+            raw_img,
             shifts,
             mode=mode,
             padding_mode=padding_mode,
@@ -467,6 +479,9 @@ def register_wave_safe(
             m_t = torch.as_tensor(masks) if not isinstance(masks, torch.Tensor) else masks
             # Static 2D masks are anchored in reference frame 0; only 3D (T, Y, X) tracked masks warp per-frame
             reg_masks = warp_label_masks(m_t, shifts) if m_t.dim() == 3 else m_t.clone()
+
+    if resolved_meta is not None and isinstance(reg_img, torch.Tensor):
+        reg_img = attach_metadata(reg_img, resolved_meta, copy_metadata=False)
 
     if masks is not None and return_shifts:
         return reg_img, reg_masks, shifts
@@ -1062,7 +1077,7 @@ def register_wave_safe_3d(
     vol: torch.Tensor,
     masks: Optional[Union[torch.Tensor, np.ndarray]] = None,
     reg_channel: int = 0,
-    dt_s: float = 1.0,
+    dt_s: Optional[float] = None,
     temporal_block_s: Optional[float] = 30.0,
     smooth_sigma_frames: float = 2.0,
     dog_sigma_zyx: Tuple[float, float, float] = (0.8, 2.0, 2.0),
@@ -1072,15 +1087,26 @@ def register_wave_safe_3d(
     drift_threshold_vox: float = 0.0,
     padding_mode: str = "border",
     return_shifts: bool = False,
+    metadata: Optional[object] = None,
 ):
     """
     Register a 5D `(T, Z, C, Y, X)` (or 4D `(T, Z, Y, X)`) volume using wave-averaged
     3D DoG + FPN-suppressed phase cross-correlation `(dZ, dY, dX)`.
+    Accepts `CellStreamTensor` / `MovieStream` and preserves attached metadata.
     """
+    from .tensor import attach_metadata, resolve_image_and_metadata
+
+    raw_vol, resolved_meta, _ = resolve_image_and_metadata(vol, metadata=metadata, z_policy="keep", float_for_dsp=True)
+    if not isinstance(raw_vol, torch.Tensor):
+        raw_vol = torch.as_tensor(np.asarray(raw_vol), dtype=torch.float32)
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
+        float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s and float(resolved_meta.dt_s) > 0) else 1.0
+    )
+
     shifts, raw_shifts = compute_wave_safe_shifts_3d(
-        vol,
+        raw_vol,
         reg_channel=reg_channel,
-        dt_s=dt_s,
+        dt_s=eff_dt,
         temporal_block_s=temporal_block_s,
         smooth_sigma_frames=smooth_sigma_frames,
         dog_sigma_zyx=dog_sigma_zyx,
@@ -1092,15 +1118,18 @@ def register_wave_safe_3d(
     )
     max_drift = float(shifts.abs().max().item()) if shifts.numel() > 0 else 0.0
     if max_drift < float(drift_threshold_vox):
-        reg_vol = vol
+        reg_vol = raw_vol
         reg_masks = torch.as_tensor(masks) if (masks is not None and not isinstance(masks, torch.Tensor)) else masks
     else:
-        reg_vol, _ = apply_shifts_to_volume_3d(vol, shifts, mode="bilinear", padding_mode=padding_mode)
+        reg_vol, _ = apply_shifts_to_volume_3d(raw_vol, shifts, mode="bilinear", padding_mode=padding_mode)
         if masks is None:
             reg_masks = None
         else:
             m_t = torch.as_tensor(masks) if not isinstance(masks, torch.Tensor) else masks
             reg_masks = warp_label_masks_3d(m_t, shifts) if m_t.dim() == 4 else m_t.clone()
+
+    if resolved_meta is not None and isinstance(reg_vol, torch.Tensor):
+        reg_vol = attach_metadata(reg_vol, resolved_meta, copy_metadata=False)
 
     if masks is not None and return_shifts:
         return reg_vol, reg_masks, shifts

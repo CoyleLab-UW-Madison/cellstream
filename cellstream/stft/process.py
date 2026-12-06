@@ -58,7 +58,9 @@ def process_stft_image_cellstreams(
     min_area = torch_stft_kwargs.pop("min_area", None)
     dataframe_output_path = torch_stft_kwargs.pop("dataframe_output_path", None)
     z_policy = torch_stft_kwargs.pop("z_policy", "max")
+    metadata_arg = torch_stft_kwargs.pop("metadata", None)
     acquisition_metadata = torch_stft_kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = torch_stft_kwargs.pop("dt_s", None)
     min_freq_mhz = torch_stft_kwargs.pop("min_freq_mhz", None)
     max_freq_mhz = torch_stft_kwargs.pop("max_freq_mhz", None)
     auto_segment = torch_stft_kwargs.pop("auto_segment", None)
@@ -66,8 +68,10 @@ def process_stft_image_cellstreams(
     return_masks = bool(torch_stft_kwargs.pop("return_masks", False))
     torch_stft_kwargs.pop("output", None)
     from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
+    from ..tensor import extract_metadata, sampling_from_metadata
     auto_seg_kw = pop_auto_segment_kwargs(torch_stft_kwargs)
 
+    explicit_meta = metadata_arg if metadata_arg is not None else acquisition_metadata
     image = normalize_dims(image, 1, z_policy=z_policy)
 
     if downsample_by is not None:
@@ -76,8 +80,21 @@ def process_stft_image_cellstreams(
             masks = downsample(masks, downsample_by, is_mask=True)
 
     T = image.shape[0]
-    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
-        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+    C_in = image.shape[1]
+    resolved_meta = extract_metadata(image, explicit_meta, copy_obj=True)
+    if resolved_meta is not None:
+        if explicit_meta is not None and downsample_by is not None and not hasattr(image, "_metadata"):
+            resolved_meta = resolved_meta.transformed(downsample_by=downsample_by, z_reduced=True)
+        resolved_meta.sizes["T"] = int(T)
+        resolved_meta.sizes["C"] = int(C_in)
+        resolved_meta.sizes["Y"] = int(image.shape[2])
+        resolved_meta.sizes["X"] = int(image.shape[3])
+        acquisition_metadata = resolved_meta.to_dict()
+
+    if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
+        channel_names = list(resolved_meta.channel_names) if (resolved_meta is not None and len(resolved_meta.channel_names) == C_in) else None
+
+    sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_fft_bins
@@ -150,6 +167,7 @@ def process_stft_image_cellstreams(
         channel_names=channel_names,
         channel_outputs=exec_co,
         sampling=sampling,
+        metadata=resolved_meta,
         **torch_stft_kwargs,
     )
     if acquisition_metadata is not None and isinstance(stft_features.get("_attrs"), dict):
@@ -192,15 +210,21 @@ def process_stft_image_cellstreams(
                 indexing='ij'
             )
 
-            df_part = pd.DataFrame({
+            df_cols = {
                 "cell_id": cell_ids.ravel(),
                 "frame": frames.ravel(),
+            }
+            eff_dt_stft = (stft_features.get("_attrs") or {}).get("effective_dt_s") or (stft_features.get("_attrs") or {}).get("dt_s")
+            if eff_dt_stft is not None and float(eff_dt_stft) > 0:
+                df_cols["time_s"] = frames.ravel().astype(np.float64) * float(eff_dt_stft)
+            df_cols.update({
                 "channel": ch_key,
                 "feature": feat_key,
                 "filter_bank": bank_indices.ravel(),
                 "mean": means_np.ravel(),
                 "std": stds_np.ravel(),
             })
+            df_part = pd.DataFrame(df_cols)
             if image_filename is not None:
                 df_part["image_filename"] = image_filename
             if masks_filename is not None:
@@ -214,6 +238,11 @@ def process_stft_image_cellstreams(
         df = pd.DataFrame()
     else:
         df = pd.concat(dfs, ignore_index=True)
+    if acquisition_metadata is not None:
+        df.attrs["acquisition"] = acquisition_metadata
+    eff_dt_attr = (stft_features.get("_attrs") or {}).get("effective_dt_s") or (stft_features.get("_attrs") or {}).get("dt_s")
+    if eff_dt_attr is not None:
+        df.attrs["dt_s"] = float(eff_dt_attr)
         
     # --- Optional Saving / Cropping ---
     crop_root = None

@@ -196,7 +196,9 @@ def process_cwt_image_cellstreams(
     save_processed_timeseries = cwt_kwargs.pop("save_processed_timeseries", False)
     rich_progress = cwt_kwargs.get("rich_progress", None)
     z_policy = cwt_kwargs.pop("z_policy", "max")
+    metadata_arg = cwt_kwargs.pop("metadata", None)
     acquisition_metadata = cwt_kwargs.pop("acquisition_metadata", None)
+    dt_s_arg = cwt_kwargs.pop("dt_s", None)
     min_freq_mhz = cwt_kwargs.pop("min_freq_mhz", None)
     max_freq_mhz = cwt_kwargs.pop("max_freq_mhz", None)
     auto_segment = cwt_kwargs.pop("auto_segment", None)
@@ -204,8 +206,10 @@ def process_cwt_image_cellstreams(
     return_masks = bool(cwt_kwargs.pop("return_masks", False))
     cwt_kwargs.pop("output", None)
     from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
+    from ..tensor import extract_metadata, sampling_from_metadata
     auto_seg_kw = pop_auto_segment_kwargs(cwt_kwargs)
 
+    explicit_meta = metadata_arg if metadata_arg is not None else acquisition_metadata
     image = normalize_dims(image, 1, z_policy=z_policy)
 
     if channel_outputs is None:
@@ -217,8 +221,21 @@ def process_cwt_image_cellstreams(
             masks = downsample(masks, downsample_by, is_mask=True)
 
     T = image.shape[0]
-    if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
-        sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
+    C_in = image.shape[1]
+    resolved_meta = extract_metadata(image, explicit_meta, copy_obj=True)
+    if resolved_meta is not None:
+        if explicit_meta is not None and downsample_by is not None and not hasattr(image, "_metadata"):
+            resolved_meta = resolved_meta.transformed(downsample_by=downsample_by, z_reduced=True)
+        resolved_meta.sizes["T"] = int(T)
+        resolved_meta.sizes["C"] = int(C_in)
+        resolved_meta.sizes["Y"] = int(image.shape[2])
+        resolved_meta.sizes["X"] = int(image.shape[3])
+        acquisition_metadata = resolved_meta.to_dict()
+
+    if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
+        channel_names = list(resolved_meta.channel_names) if (resolved_meta is not None and len(resolved_meta.channel_names) == C_in) else None
+
+    sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_cwt_scales
@@ -280,6 +297,7 @@ def process_cwt_image_cellstreams(
         channel_names=channel_names,
         channel_outputs=exec_co,
         sampling=sampling,
+        metadata=resolved_meta,
         **cwt_kwargs,
     )
     if acquisition_metadata is not None and isinstance(cwt_features.get("_attrs"), dict):
@@ -332,15 +350,21 @@ def process_cwt_image_cellstreams(
                 indexing='ij'
             )
 
-            df_part = pd.DataFrame({
+            df_cols = {
                 "cell_id": cell_ids.ravel(),
                 "frame": frames.ravel(),
+            }
+            eff_dt_cwt = (cwt_features.get("_attrs") or {}).get("dt_s")
+            if eff_dt_cwt is not None and float(eff_dt_cwt) > 0:
+                df_cols["time_s"] = frames.ravel().astype(np.float64) * float(eff_dt_cwt)
+            df_cols.update({
                 "channel": ch_key,
                 "feature": feat_key,
                 "filter_bank": bank_indices.ravel(),
                 "mean": means_np.ravel(),
                 "std": stds_np.ravel(),
             })
+            df_part = pd.DataFrame(df_cols)
             if image_filename is not None:
                 df_part["image_filename"] = image_filename
             if masks_filename is not None:
@@ -354,6 +378,10 @@ def process_cwt_image_cellstreams(
         df = pd.DataFrame()
     else:
         df = pd.concat(dfs, ignore_index=True)
+    if acquisition_metadata is not None:
+        df.attrs["acquisition"] = acquisition_metadata
+    if (cwt_features.get("_attrs") or {}).get("dt_s") is not None:
+        df.attrs["dt_s"] = float(cwt_features["_attrs"]["dt_s"])
 
     # --- Optional Saving / Cropping ---
     crop_root = None
