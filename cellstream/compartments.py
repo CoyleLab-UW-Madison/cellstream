@@ -252,67 +252,493 @@ def _annulus_2d(
     return nuc_2d.copy(), cyto
 
 
+def _rayleigh_cfar_z(n_band_bins: int, alpha_pixel: float = 0.025) -> float:
+    """
+    Theoretical Constant-False-Alarm-Rate (CFAR) spectral Z threshold for the maximum
+    of `n_band_bins` Rayleigh-distributed noise amplitude bins:
+      P(max_k R_k > r) ~= 1 - exp(-K * exp(-r^2 / 2)) ~= alpha_pixel.
+    Maps exact Rayleigh threshold `r` to standardized `(R - mu_R) / sigma_R`.
+    """
+    k_eff = max(8, int(n_band_bins))
+    r_thr = math.sqrt(2.0 * math.log(float(k_eff) / max(float(alpha_pixel), 1e-6)))
+    mu_r = math.sqrt(math.pi / 2.0)
+    sd_r = math.sqrt(2.0 - math.pi / 2.0)
+    return (r_thr - mu_r) / sd_r
+
+
+def _resolve_auto_z_thresh(
+    z_map: np.ndarray,
+    z_thresh: Union[float, str],
+    n_band_bins: int = 80,
+    alpha_pixel: float = 0.025,
+) -> float:
+    """Resolve explicit numeric `z_thresh` or Rayleigh CFAR + empirical background `'auto'`."""
+    if not (isinstance(z_thresh, str) and z_thresh.strip().lower() == "auto"):
+        return float(z_thresh)
+    z_cfar = _rayleigh_cfar_z(n_band_bins, alpha_pixel=alpha_pixel)
+    fin_z = z_map[np.isfinite(z_map) & (z_map > 0)]
+    if len(fin_z):
+        q25, q50 = np.percentile(fin_z, [25.0, 50.0])
+        bg_mad_lo = max((q50 - q25) / 0.6745, 0.30)
+        z_emp = float(q50 + 2.8 * bg_mad_lo)
+        return float(np.clip(max(z_cfar, min(z_emp, z_cfar + 0.8)), 4.0, 5.6))
+    return float(np.clip(z_cfar, 4.0, 5.6))
+
+
+def _rag_merge_isofreq_2d(
+    lbl: np.ndarray,
+    f_map: np.ndarray,
+    z_map: np.ndarray,
+    merge_cliff: float,
+    intensity_proj: Optional[np.ndarray] = None,
+    node_gap_px: int = 0,
+    merge_harmonics: bool = True,
+) -> np.ndarray:
+    """
+    Post-watershed Region Adjacency Graph (RAG) healing for 2D FM-barcode masks:
+      1. Merges touching iso-frequency regions (`|f_A - f_B| < merge_cliff`) unless
+         separated by a clear dark membrane valley in `intensity_proj`.
+      2. When `node_gap_px >= 2`, checks non-touching same-frequency stripes separated by
+         a standing-wave node (`<= node_gap_px`) inside a bright fluorescence body.
+      3. Merges small enclosed 2x/0.5x harmonic pockets back into their parent cell.
+    """
+    max_id = int(lbl.max())
+    if max_id <= 1:
+        return lbl
+
+    areas = np.bincount(lbl.ravel(), minlength=max_id + 1)
+    active_ids = np.where(areas > 0)[0]
+    active_ids = active_ids[active_ids > 0]
+    if len(active_ids) <= 1:
+        return lbl
+
+    f_med = np.full(max_id + 1, np.nan, dtype=np.float64)
+    i_med = np.full(max_id + 1, np.nan, dtype=np.float64)
+    slices = ndi.find_objects(lbl)
+    has_int = intensity_proj is not None
+    i_arr = np.asarray(intensity_proj, dtype=np.float64) if has_int else None
+    if has_int and i_arr.ndim == 3:
+        i_arr = i_arr[0]
+    if has_int and i_arr.shape != lbl.shape:
+        has_int = False
+        i_arr = None
+
+    for cid in active_ids.tolist():
+        slc = slices[cid - 1]
+        if slc is None:
+            continue
+        m = lbl[slc] == cid
+        fv = f_map[slc][m]
+        zv = z_map[slc][m]
+        fin = np.isfinite(fv) & np.isfinite(zv)
+        if np.any(fin):
+            zf = zv[fin]
+            ff = fv[fin]
+            z_cut = np.percentile(zf, 40.0) if len(zf) >= 5 else -np.inf
+            f_med[cid] = float(np.median(ff[zf >= z_cut]))
+        if has_int and i_arr is not None:
+            iv = i_arr[slc][m]
+            if np.any(np.isfinite(iv)):
+                i_med[cid] = float(np.nanmedian(iv))
+
+    bg_int = (
+        float(np.nanpercentile(i_arr[lbl == 0], 40.0))
+        if (has_int and i_arr is not None and np.any(lbl == 0))
+        else (float(np.nanpercentile(i_arr, 10.0)) if (has_int and i_arr is not None) else 0.0)
+    )
+
+    def _collect_pairs(label_img: np.ndarray):
+        eh = (label_img[:, 1:] != label_img[:, :-1]) & (label_img[:, 1:] > 0) & (label_img[:, :-1] > 0)
+        ev = (label_img[1:, :] != label_img[:-1, :]) & (label_img[1:, :] > 0) & (label_img[:-1, :] > 0)
+        pa = np.concatenate([label_img[:, :-1][eh], label_img[:-1, :][ev]])
+        pb = np.concatenate([label_img[:, 1:][eh], label_img[1:, :][ev]])
+        if len(pa) == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), None
+        u = np.minimum(pa, pb)
+        v = np.maximum(pa, pb)
+        keys = u.astype(np.int64) * (max_id + 1) + v.astype(np.int64)
+        uk, inv, cnts = np.unique(keys, return_inverse=True, return_counts=True)
+        bi = None
+        if has_int and i_arr is not None:
+            bi_all = np.concatenate([
+                0.5 * (i_arr[:, :-1][eh] + i_arr[:, 1:][eh]),
+                0.5 * (i_arr[:-1, :][ev] + i_arr[1:, :][ev]),
+            ])
+            bi = np.bincount(inv, weights=bi_all, minlength=len(uk)) / np.maximum(cnts.astype(np.float64), 1.0)
+        return uk, cnts, bi
+
+    uk_dir, cnt_dir, bi_dir = _collect_pairs(lbl)
+
+    perim = np.zeros(max_id + 1, dtype=np.int64)
+    for dm, l1, l2 in [
+        (lbl[:, 1:] != lbl[:, :-1], lbl[:, :-1], lbl[:, 1:]),
+        (lbl[1:, :] != lbl[:-1, :], lbl[:-1, :], lbl[1:, :]),
+    ]:
+        p1, p2 = l1[dm], l2[dm]
+        np.add.at(perim, p1[p1 > 0], 1)
+        np.add.at(perim, p2[p2 > 0], 1)
+
+    candidates: List[Tuple[float, int, int, bool]] = []
+    seen_keys = set()
+    for idx_e in range(len(uk_dir)):
+        k_e = int(uk_dir[idx_e])
+        seen_keys.add(k_e)
+        r1 = k_e // (max_id + 1)
+        r2 = k_e % (max_id + 1)
+        f1, f2 = f_med[r1], f_med[r2]
+        if not (np.isfinite(f1) and np.isfinite(f2)):
+            continue
+        df = abs(f1 - f2)
+        cnt = int(cnt_dir[idx_e])
+
+        dark_valley = False
+        if has_int and bi_dir is not None and np.isfinite(i_med[r1]) and np.isfinite(i_med[r2]):
+            lo_cell = min(i_med[r1], i_med[r2]) - bg_int
+            bnd_above = float(bi_dir[idx_e]) - bg_int
+            if lo_cell > 1e-6 and (bnd_above / lo_cell) < 0.55:
+                dark_valley = True
+
+        if df < merge_cliff and not dark_valley:
+            candidates.append((df, r1, r2, False))
+        elif merge_harmonics and not dark_valley:
+            df_h = min(abs(f1 - 2.0 * f2), abs(2.0 * f1 - f2))
+            if df_h < 1.25 * merge_cliff:
+                small = r1 if areas[r1] <= areas[r2] else r2
+                big = r2 if small == r1 else r1
+                encl = cnt / max(float(perim[small]), 1.0)
+                if encl >= 0.35 and areas[small] < 0.65 * areas[big]:
+                    candidates.append((df_h + merge_cliff, r1, r2, True))
+
+    if int(node_gap_px) >= 2:
+        exp_lbl = sk_seg.expand_labels(lbl, distance=int(node_gap_px))
+        uk_gap, cnt_gap, bi_gap = _collect_pairs(exp_lbl)
+        for idx_e in range(len(uk_gap)):
+            k_e = int(uk_gap[idx_e])
+            if k_e in seen_keys:
+                continue
+            r1 = k_e // (max_id + 1)
+            r2 = k_e % (max_id + 1)
+            f1, f2 = f_med[r1], f_med[r2]
+            if not (np.isfinite(f1) and np.isfinite(f2)):
+                continue
+            df = abs(f1 - f2)
+            if df < 0.85 * merge_cliff and int(cnt_gap[idx_e]) >= 3:
+                bridge_ok = True
+                if has_int and bi_gap is not None and np.isfinite(i_med[r1]) and np.isfinite(i_med[r2]):
+                    lo_cell = min(i_med[r1], i_med[r2]) - bg_int
+                    bnd_above = float(bi_gap[idx_e]) - bg_int
+                    if lo_cell > 1e-6 and (bnd_above / lo_cell) < 0.42:
+                        bridge_ok = False
+                if bridge_ok:
+                    candidates.append((df + 0.25 * merge_cliff, r1, r2, False))
+
+    if not candidates:
+        return lbl
+
+    candidates.sort(key=lambda x: x[0])
+
+    parent = np.arange(max_id + 1, dtype=np.int32)
+    comp_area = areas.astype(np.float64).copy()
+    comp_freq = f_med.copy()
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = int(parent[x])
+        return x
+
+    for _, r1, r2, is_harm in candidates:
+        p1, p2 = find(r1), find(r2)
+        if p1 == p2:
+            continue
+        f1c, f2c = comp_freq[p1], comp_freq[p2]
+        if is_harm:
+            ok = min(abs(f1c - 2.0 * f2c), abs(2.0 * f1c - f2c)) < 1.35 * merge_cliff
+        else:
+            ok = abs(f1c - f2c) < 1.15 * merge_cliff
+        if not ok:
+            continue
+        if comp_area[p1] < comp_area[p2]:
+            p1, p2 = p2, p1
+        parent[p2] = p1
+        if not is_harm:
+            tot = comp_area[p1] + comp_area[p2]
+            comp_freq[p1] = (comp_freq[p1] * comp_area[p1] + comp_freq[p2] * comp_area[p2]) / max(tot, 1.0)
+        comp_area[p1] += comp_area[p2]
+
+    lut = np.zeros(max_id + 1, dtype=np.int32)
+    for cid in range(1, max_id + 1):
+        lut[cid] = find(cid)
+    merged = lut[lbl]
+
+    if int(node_gap_px) >= 2:
+        slices_m = ndi.find_objects(merged)
+        for cid_idx, slc in enumerate(slices_m, start=1):
+            if slc is None:
+                continue
+            sub_m = merged[slc]
+            cm = sub_m == cid_idx
+            _, n_cc = ndi.label(cm)
+            if n_cc > 1:
+                pad_slc = tuple(
+                    slice(max(0, s.start - int(node_gap_px)), min(dim, s.stop + int(node_gap_px)))
+                    for s, dim in zip(slc, merged.shape)
+                )
+                sub_p = merged[pad_slc]
+                cm_p = sub_p == cid_idx
+                closed_p = ndi.binary_closing(cm_p, iterations=int(node_gap_px))
+                add_px = closed_p & (~cm_p) & (sub_p == 0)
+                sub_p[add_px] = cid_idx
+    return merged
+
+
 def segment_isofreq_objects(
     freq_mhz: Union[np.ndarray, torch.Tensor],
     z_score: Union[np.ndarray, torch.Tensor],
     intensity_proj: Optional[Union[np.ndarray, torch.Tensor]] = None,
-    z_thresh: float = 5.0,
-    freq_cliff_mhz: float = 2.25,
-    node_bridge_px: int = 2,
-    min_area_px: int = 16,
-) -> np.ndarray:
+    z_thresh: Union[float, str] = "auto",
+    freq_cliff_mhz: Union[float, str] = "auto",
+    node_bridge_px: Union[int, str] = "auto",
+    min_area_px: Union[int, str] = "auto",
+    *,
+    df_step_mhz: Optional[float] = None,
+    n_band_bins: int = 80,
+    pixel_um: Optional[float] = None,
+    max_domain_radius_px: Optional[float] = None,
+    min_object_radius_px: float = 0.0,
+    fill_holes: bool = True,
+    rag_merge: bool = True,
+    merge_harmonics: bool = True,
+    return_info: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """
-    Segment coherent single-cell objects directly from oscillatory frequency and Z-score
-    maps: bridges standing-wave amplitude nodes inside constant-frequency domains while
-    cutting across intercellular frequency cliffs (`3x3` span >= `freq_cliff_mhz`).
-    """
-    f_map = freq_mhz.detach().cpu().numpy() if isinstance(freq_mhz, torch.Tensor) else np.asarray(freq_mhz)
-    z_map = z_score.detach().cpu().numpy() if isinstance(z_score, torch.Tensor) else np.asarray(z_score)
-    if f_map.ndim == 3:
-        f_map = f_map[0]
-    if z_map.ndim == 3:
-        z_map = z_map[0]
-    f_map = f_map.astype(np.float32, copy=False)
-    z_map = z_map.astype(np.float32, copy=False)
+    Scale-adaptive 2D FM-barcode segmentation from oscillatory frequency and spectral
+    SNR (`z_score`) maps.
 
-    active = np.isfinite(f_map) & np.isfinite(z_map) & (z_map >= float(z_thresh))
+    Automatically adapts across downsampled widefield movies, high-magnification zoomed
+    cells, and full-resolution tissues via Rayleigh CFAR SNR gating, spectral-resolution
+    cliff scaling, intrinsic cliff-separated object radius (`r_char`), frequency-gradient
+    watershed cliff-pixel recovery, Region Adjacency Graph (RAG) standing-wave & harmonic
+    healing, and enclosed hollow-nucleus filling.
+
+    All four primary thresholds (`z_thresh`, `freq_cliff_mhz`, `node_bridge_px`,
+    `min_area_px`) accept either `"auto"` or explicit numeric values.
+    """
+    f_raw = freq_mhz.detach().cpu().numpy() if isinstance(freq_mhz, torch.Tensor) else np.asarray(freq_mhz)
+    z_raw = z_score.detach().cpu().numpy() if isinstance(z_score, torch.Tensor) else np.asarray(z_score)
+    if f_raw.ndim == 3:
+        f_raw = f_raw[0]
+    if z_raw.ndim == 3:
+        z_raw = z_raw[0]
+    f_raw = f_raw.astype(np.float32, copy=False)
+    z_raw = z_raw.astype(np.float32, copy=False)
+    H, W = f_raw.shape
+
+    int_np: Optional[np.ndarray] = None
+    if intensity_proj is not None:
+        int_np = (
+            intensity_proj.detach().cpu().numpy()
+            if isinstance(intensity_proj, torch.Tensor)
+            else np.asarray(intensity_proj)
+        )
+        if int_np.ndim == 3:
+            int_np = int_np[0]
+        int_np = int_np.astype(np.float32, copy=False)
+
+    z_thr = _resolve_auto_z_thresh(z_raw, z_thresh=z_thresh, n_band_bins=n_band_bins)
+    active = np.isfinite(f_raw) & np.isfinite(z_raw) & (z_raw >= z_thr)
     if not np.any(active):
-        return np.zeros(f_map.shape, dtype=np.int32)
+        empty = np.zeros((H, W), dtype=np.int32)
+        info = {"z_thresh": z_thr, "r_char_px": 0.0, "node_bridge_px": 0, "min_area_px": 0, "freq_cliff_mhz": 0.0, "n_objects": 0}
+        return (empty, info) if return_info else empty
 
-    # Interpolate inactive holes briefly to evaluate frequency continuity
-    f_fill = np.where(active, f_map, 0.0)
-    k_avg = ndi.uniform_filter(f_fill, size=3, mode="nearest") / np.maximum(
-        ndi.uniform_filter(active.astype(np.float32), size=3, mode="nearest"), 1e-6
+    # Spectral-resolution-aware frequency cliff
+    if isinstance(freq_cliff_mhz, str) and freq_cliff_mhz.strip().lower() == "auto":
+        if df_step_mhz is not None and float(df_step_mhz) > 0:
+            f_cliff = max(1.85, 0.72 * float(df_step_mhz))
+        else:
+            f_cliff = 2.0
+    else:
+        f_cliff = float(freq_cliff_mhz)
+
+    # Edge-preserving 3x3 active-pixel median denoising + gradient / span
+    f_fill = np.where(active, f_raw, 0.0)
+    act_f = active.astype(np.float32)
+    f_local = ndi.uniform_filter(f_fill, size=3, mode="nearest") / np.maximum(
+        ndi.uniform_filter(act_f, size=3, mode="nearest"), 1e-6
     )
-    f_work = np.where(active, f_map, k_avg)
+    f_med = ndi.median_filter(np.where(active, f_raw, f_local), size=3, mode="nearest")
+    f_work = np.where(active, f_med, f_local)
 
-    f_max = ndi.maximum_filter(f_work, size=3, mode="nearest")
-    f_min = ndi.minimum_filter(f_work, size=3, mode="nearest")
-    f_span = f_max - f_min
-    cliff = f_span >= float(freq_cliff_mhz)
+    f_span = ndi.maximum_filter(f_work, size=3, mode="nearest") - ndi.minimum_filter(f_work, size=3, mode="nearest")
+    gy = np.zeros_like(f_work)
+    gx = np.zeros_like(f_work)
+    gy[1:, :] = np.abs(f_work[1:, :] - f_work[:-1, :])
+    gx[:, 1:] = np.abs(f_work[:, 1:] - f_work[:, :-1])
+    f_grad = np.maximum(
+        np.maximum(gy, np.vstack([gy[1:, :], np.zeros((1, W), dtype=np.float32)])),
+        np.maximum(gx, np.hstack([gx[:, 1:], np.zeros((H, 1), dtype=np.float32)])),
+    )
 
-    if int(node_bridge_px) > 0:
-        closed = ndi.binary_closing(active, iterations=int(node_bridge_px))
-        # Allow closing only across smooth constant-frequency nodes
-        bridged = active | (closed & (f_span < 1.5))
+    # Intrinsic object radius from cliff-separated cores (resistant to confluent monolayers & neurites)
+    cores_init = active & (f_span < f_cliff)
+    scale_src = cores_init if int(cores_init.sum()) >= 20 else active
+    dist_cores = ndi.distance_transform_edt(scale_src)
+    d_vals = dist_cores[scale_src]
+    r_char = float(np.percentile(d_vals, 95.0)) if len(d_vals) >= 20 else 2.5
+
+    if pixel_um is not None and float(pixel_um) > 0:
+        px_um = float(pixel_um)
+        auto_bridge = int(np.clip(round(max(1.6 / px_um, 0.25 * r_char)), 1, 5))
+        auto_min_area = max(12, int(round(26.0 / (px_um * px_um))))
+    else:
+        auto_bridge = int(np.clip(round(0.32 * r_char), 1, 5))
+        auto_min_area = int(np.clip(round(0.75 * math.pi * (max(r_char, 2.2) ** 1.45)), 12, 160))
+
+    nb_px = (
+        auto_bridge
+        if (isinstance(node_bridge_px, str) and node_bridge_px.strip().lower() == "auto")
+        else max(0, int(node_bridge_px))
+    )
+    min_a = (
+        auto_min_area
+        if (isinstance(min_area_px, str) and min_area_px.strip().lower() == "auto")
+        else max(1, int(min_area_px))
+    )
+
+    # Local standing-wave node bridging (larger gaps handled by fluorescence-guarded RAG)
+    close_it = min(nb_px, 2)
+    if close_it > 0:
+        closed = ndi.binary_closing(active, iterations=close_it)
+        bridged = active | (closed & (f_span < 0.75 * f_cliff))
     else:
         bridged = active
 
-    separated = bridged & (~cliff)
-    # Keep high-Z cliff edge interiors when needed
-    lbl, _ = ndi.label(separated)
-    if not np.any(lbl > 0):
-        lbl, _ = ndi.label(bridged)
+    if min_a >= 16:
+        bridged_clean = ndi.binary_opening(bridged, structure=np.ones((2, 2)))
+        bridged_cand = bridged_clean | (active & (z_raw >= z_thr + 2.0))
+        if np.any(bridged_cand):
+            bridged = bridged_cand
 
-    out = np.zeros_like(lbl, dtype=np.int32)
+    # Cut intercellular frequency cliffs -> pure seed cores -> watershed cliff-pixel recovery
+    cliff = f_span >= f_cliff
+    cores = bridged & (~cliff)
+    markers, n_mark = ndi.label(cores)
+    if n_mark == 0:
+        markers, _ = ndi.label(bridged)
+
+    seed_min = max(1, min(4, min_a // 2)) if min_a < 16 else max(4, min(min_a // 4, 16))
+    if markers.max() > 0:
+        ids_m, cnts_m = np.unique(markers[markers > 0], return_counts=True)
+        keep_m = np.zeros(int(markers.max()) + 1, dtype=bool)
+        for mid, cnt in zip(ids_m.tolist(), cnts_m.tolist()):
+            if cnt >= seed_min:
+                keep_m[mid] = True
+        if np.any(keep_m):
+            markers = np.where(keep_m[markers], markers, 0).astype(np.int32)
+
+    if np.any(markers > 0):
+        # Recover exact intercellular cliff rims (up to 2 px at normal SNR, 1 px at low z_thresh)
+        # without flooding out across chaotic neurite webs or random-frequency noise halos.
+        rim_it = 2 if z_thr >= 3.5 else 1
+        ws_mask = bridged & ndi.binary_dilation(markers > 0, iterations=rim_it)
+        lbl = sk_seg.watershed(f_grad, markers=markers, mask=ws_mask)
+        unassigned = cores & (lbl == 0)
+        if np.any(unassigned):
+            u_lbl, _ = ndi.label(unassigned)
+            u_ids, u_cnts = np.unique(u_lbl[u_lbl > 0], return_counts=True)
+            next_u = int(lbl.max()) + 1
+            for uid, ucnt in zip(u_ids.tolist(), u_cnts.tolist()):
+                if ucnt >= min_a:
+                    lbl[u_lbl == uid] = next_u
+                    next_u += 1
+    else:
+        lbl = markers
+
+    # Post-watershed RAG healing (iso-frequency + standing-wave nodes + enclosed harmonics)
+    if rag_merge and lbl.max() > 1:
+        gap_px = max(0, nb_px + (1 if r_char >= 8.0 else 0)) if nb_px > 0 else 0
+        lbl = _rag_merge_isofreq_2d(
+            lbl,
+            f_work,
+            z_raw,
+            merge_cliff=0.88 * f_cliff,
+            intensity_proj=int_np,
+            node_gap_px=gap_px,
+            merge_harmonics=merge_harmonics,
+        )
+
+    # Optional splitting of oversized touching equal-frequency domains
+    if max_domain_radius_px is not None and float(max_domain_radius_px) > 0 and lbl.max() > 0:
+        r_max = float(max_domain_radius_px)
+        max_a = max(min_a * 2, int(round(math.pi * r_max * r_max * 2.2)))
+        fp_sz = max(3, int(round(0.75 * r_max)) * 2 + 1)
+        refined = lbl.copy()
+        next_new = int(lbl.max()) + 1
+        for cid in [int(x) for x in np.unique(lbl) if int(x) > 0]:
+            cmask = lbl == cid
+            if int(cmask.sum()) <= max_a:
+                continue
+            filled_c = ndi.binary_fill_holes(cmask)
+            dist = ndi.distance_transform_edt(filled_c)
+            lmax = (dist == ndi.maximum_filter(dist, size=fp_sz)) & filled_c & (dist >= 2.0)
+            sub_m, n_sub = ndi.label(lmax)
+            if n_sub > 1:
+                ws = sk_seg.watershed(-dist, markers=sub_m, mask=cmask)
+                refined[cmask] = 0
+                for sid in [int(s) for s in np.unique(ws) if int(s) > 0]:
+                    refined[ws == sid] = next_new
+                    next_new += 1
+        lbl = refined
+
+    # Per-object enclosed hollow-nucleus filling (before final min_area_px filter!)
+    if fill_holes and lbl.max() > 0:
+        slices = ndi.find_objects(lbl)
+        hole_min_a = max(6, min_a // 3)
+        for cid_idx, slc in enumerate(slices, start=1):
+            if slc is None:
+                continue
+            sub_l = lbl[slc]
+            cm = sub_l == cid_idx
+            a_c = int(cm.sum())
+            if a_c < hole_min_a:
+                continue
+            filled_c = ndi.binary_fill_holes(cm)
+            holes = filled_c & (~cm) & (sub_l == 0)
+            n_h = int(holes.sum())
+            if 0 < n_h <= int(0.85 * a_c):
+                sub_l[holes] = cid_idx
+
+    # Final area + optional minimum-radius filter and contiguous 1..K relabeling
+    out = np.zeros((H, W), dtype=np.int32)
+    ids_f, cnts_f = np.unique(lbl[lbl > 0], return_counts=True)
+    r_min_req = float(min_object_radius_px) if (min_object_radius_px and float(min_object_radius_px) > 0) else 0.0
+    slices_f = ndi.find_objects(lbl) if r_min_req > 0 else None
     next_id = 1
-    for cid in np.unique(lbl):
-        if cid == 0:
+    for cid, cnt in zip(ids_f.tolist(), cnts_f.tolist()):
+        if cnt < min_a:
             continue
-        m = lbl == cid
-        if int(m.sum()) >= int(min_area_px):
-            out[m] = next_id
-            next_id += 1
+        if r_min_req > 0 and slices_f is not None:
+            slc = slices_f[cid - 1]
+            if slc is None:
+                continue
+            sub_bin = np.pad(lbl[slc] == cid, 1, mode="constant", constant_values=False)
+            max_r = float(ndi.distance_transform_edt(sub_bin).max())
+            if max_r < r_min_req:
+                continue
+        out[lbl == cid] = next_id
+        next_id += 1
+
+    if return_info:
+        info = {
+            "z_thresh": round(float(z_thr), 3),
+            "r_char_px": round(float(r_char), 2),
+            "node_bridge_px": int(nb_px),
+            "min_area_px": int(min_a),
+            "freq_cliff_mhz": round(float(f_cliff), 3),
+            "n_objects": int(next_id - 1),
+        }
+        return out, info
     return out
 
 
@@ -437,16 +863,21 @@ def segment_isofreq_objects_3d(
     z_score: Union[np.ndarray, torch.Tensor],
     carrier_channel: int = 0,
     voxel_um: Tuple[float, float, float] = (2.5, 0.8, 0.8),
-    z_thresh: float = 5.0,
-    freq_cliff_mhz: float = 2.25,
-    node_bridge_um: float = 1.8,
-    min_voxels: int = 20,
+    z_thresh: Union[float, str] = "auto",
+    freq_cliff_mhz: Union[float, str] = "auto",
+    node_bridge_um: Union[float, str] = 1.8,
+    min_voxels: Union[int, str] = 20,
     max_domain_radius_um: Optional[float] = 16.0,
-) -> np.ndarray:
+    *,
+    df_step_mhz: Optional[float] = None,
+    n_band_bins: int = 80,
+    return_info: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """
     Anisotropic 3D `(Z, Y, X)` iso-frequency domain segmentation: separates adjacent or
-    axially stacked oscillatory domains across frequency cliffs (`freq_cliff_mhz`) while
-    preserving hollow-nucleus perinuclear rings and bridging standing-wave nodes in XY.
+    axially stacked oscillatory domains across frequency cliffs (`freq_cliff_mhz`) with
+    watershed boundary recovery while preserving hollow-nucleus perinuclear rings and
+    bridging standing-wave nodes in XY.
     """
     f_arr = freq_mhz.detach().cpu().numpy() if isinstance(freq_mhz, torch.Tensor) else np.asarray(freq_mhz)
     z_arr = z_score.detach().cpu().numpy() if isinstance(z_score, torch.Tensor) else np.asarray(z_score)
@@ -459,12 +890,27 @@ def segment_isofreq_objects_3d(
 
     f_map = f_arr.astype(np.float32, copy=False)
     z_map = z_arr.astype(np.float32, copy=False)
-    Z, _, _ = f_map.shape
+    Z, H, W = f_map.shape
     dz, dy, dx = [max(float(v), 1e-3) for v in voxel_um]
 
-    active = np.isfinite(f_map) & np.isfinite(z_map) & (z_map >= float(z_thresh))
+    z_thr = _resolve_auto_z_thresh(z_map, z_thresh=z_thresh, n_band_bins=n_band_bins)
+    active = np.isfinite(f_map) & np.isfinite(z_map) & (z_map >= z_thr)
     if not np.any(active):
-        return np.zeros(f_map.shape, dtype=np.int32)
+        empty = np.zeros(f_map.shape, dtype=np.int32)
+        info = {"z_thresh": z_thr, "freq_cliff_mhz": 0.0, "node_bridge_um": 0.0, "min_voxels": 0, "n_objects": 0}
+        return (empty, info) if return_info else empty
+
+    if isinstance(freq_cliff_mhz, str) and freq_cliff_mhz.strip().lower() == "auto":
+        f_cliff = min(3.25, max(2.0, 0.75 * float(df_step_mhz))) if (df_step_mhz is not None and float(df_step_mhz) > 0) else 2.25
+    else:
+        f_cliff = float(freq_cliff_mhz)
+
+    nb_um = 1.8 if (isinstance(node_bridge_um, str) and node_bridge_um.strip().lower() == "auto") else float(node_bridge_um)
+    if isinstance(min_voxels, str) and min_voxels.strip().lower() == "auto":
+        vox_vol = dz * dy * dx
+        min_vox = max(15, int(round(32.0 / max(vox_vol, 0.1))))
+    else:
+        min_vox = max(1, int(min_voxels))
 
     kz = 3 if Z >= 3 else 1
     win_size = (kz, 3, 3)
@@ -479,27 +925,42 @@ def segment_isofreq_objects_3d(
         f_work, size=win_size, mode="nearest"
     )
 
-    it_xy = max(0, min(4, int(round(float(node_bridge_um) / max(dy, dx)))))
+    it_xy = max(0, min(4, int(round(nb_um / max(dy, dx)))))
     if it_xy > 0:
         if dz > 1.5 * max(dy, dx):
             # Per-slice XY closing avoids artificially bridging distant cells across coarse Z spacing
             closed = np.stack([ndi.binary_closing(active[z], iterations=it_xy) for z in range(Z)], axis=0)
         else:
             closed = ndi.binary_closing(active, iterations=it_xy)
-        bridged = active | (closed & (f_span < 0.75 * float(freq_cliff_mhz)))
+        bridged = active | (closed & (f_span < 0.75 * f_cliff))
     else:
         bridged = active
 
-    separated = bridged & (f_span < float(freq_cliff_mhz))
-    lbl, _ = ndi.label(separated)
-    if not np.any(lbl > 0):
+    separated = bridged & (f_span < f_cliff)
+    markers, n_mark = ndi.label(separated)
+    if n_mark == 0:
         lbl, _ = ndi.label(bridged)
+    else:
+        # Recover exact 1-voxel cliff rims without flooding into noisy random-frequency halos
+        gz = np.zeros_like(f_work)
+        gy = np.zeros_like(f_work)
+        gx = np.zeros_like(f_work)
+        if Z > 1:
+            gz[1:, :, :] = np.abs(f_work[1:, :, :] - f_work[:-1, :, :])
+            gz[:-1, :, :] = np.maximum(gz[:-1, :, :], gz[1:, :, :])
+        gy[:, 1:, :] = np.abs(f_work[:, 1:, :] - f_work[:, :-1, :])
+        gy[:, :-1, :] = np.maximum(gy[:, :-1, :], gy[:, 1:, :])
+        gx[:, :, 1:] = np.abs(f_work[:, :, 1:] - f_work[:, :, :-1])
+        gx[:, :, :-1] = np.maximum(gx[:, :, :-1], gx[:, :, 1:])
+        f_grad = np.maximum(gz, np.maximum(gy, gx))
+        ws_mask = bridged & ndi.binary_dilation(markers > 0, iterations=1)
+        lbl = sk_seg.watershed(f_grad, markers=markers, mask=ws_mask)
 
     # Gently split oversized touching equal-frequency domains while keeping hollow-nucleus rings intact
     if max_domain_radius_um is not None and float(max_domain_radius_um) > 0:
         r_max = float(max_domain_radius_um)
         voxel_vol = dz * dy * dx
-        max_vox = max(int(min_voxels) * 2, int(round((4.0 / 3.0 * math.pi * (r_max**3) * 2.5) / voxel_vol)))
+        max_vox = max(min_vox * 2, int(round((4.0 / 3.0 * math.pi * (r_max**3) * 2.5) / voxel_vol)))
         min_peak_um = max(3.0, 0.7 * r_max)
         fp_size = (
             max(1, min(Z, int(round(min_peak_um / dz)) * 2 + 1)),
@@ -516,9 +977,9 @@ def segment_isofreq_objects_3d(
             filled = np.stack([ndi.binary_fill_holes(cmask[z]) for z in range(Z)], axis=0)
             dist = ndi.distance_transform_edt(filled, sampling=(dz, dy, dx))
             lmax = (dist == ndi.maximum_filter(dist, size=fp_size)) & filled & (dist >= min(dz, max(dy, dx)))
-            markers, n_mark = ndi.label(lmax)
-            if n_mark > 1:
-                ws = sk_seg.watershed(-dist, markers=markers, mask=cmask)
+            markers_sub, n_sub = ndi.label(lmax)
+            if n_sub > 1:
+                ws = sk_seg.watershed(-dist, markers=markers_sub, mask=cmask)
                 refined[cmask] = 0
                 for sub_id in [int(s) for s in np.unique(ws) if int(s) > 0]:
                     refined[ws == sub_id] = next_new_id
@@ -529,9 +990,19 @@ def segment_isofreq_objects_3d(
     next_id = 1
     for cid in [int(x) for x in np.unique(lbl) if int(x) > 0]:
         m = lbl == cid
-        if int(m.sum()) >= int(min_voxels):
+        if int(m.sum()) >= min_vox:
             out[m] = next_id
             next_id += 1
+
+    if return_info:
+        info = {
+            "z_thresh": round(float(z_thr), 3),
+            "freq_cliff_mhz": round(float(f_cliff), 3),
+            "node_bridge_um": round(float(nb_um), 3),
+            "min_voxels": int(min_vox),
+            "n_objects": int(next_id - 1),
+        }
+        return out, info
     return out
 
 
@@ -695,3 +1166,455 @@ def track_isofreq_domains_4d(
         )
 
     return relabeled, pd.DataFrame(rows)
+
+
+def extract_fm_maps_from_fft(
+    fft_features: Dict[str, Any],
+    carrier_index: int = 0,
+    cutoff_frequency_bin: int = 3,
+    max_bin: Optional[int] = None,
+    dt_s: Optional[float] = None,
+    n_frames: Optional[int] = None,
+    main_lobe_exclusion_bins: int = 2,
+) -> Dict[str, Any]:
+    """
+    Extract sub-bin log-parabolic frequency maps and main-lobe/sub-band-excluded
+    spectral SNR (`z_score`) directly from a `generate_fft_features(...)` dictionary.
+    """
+    amp_key = "full_amplitude" if "full_amplitude" in fft_features else "normalized_amplitude"
+    if amp_key not in fft_features:
+        raise ValueError("fft_features must contain 'full_amplitude' or 'normalized_amplitude'.")
+
+    amp_t = fft_features[amp_key]
+    if not isinstance(amp_t, torch.Tensor):
+        amp_t = torch.as_tensor(np.asarray(amp_t))
+    if amp_t.dim() == 4:
+        c_idx = min(max(0, int(carrier_index)), int(amp_t.shape[1]) - 1)
+        amp = amp_t[:, c_idx].detach().cpu().float()  # (F, H, W)
+    elif amp_t.dim() == 3:
+        amp = amp_t.detach().cpu().float()
+    else:
+        raise ValueError(f"Expected 3D or 4D FFT amplitude tensor, got shape {tuple(amp_t.shape)}")
+
+    F_tot, H, W = amp.shape
+    lo = max(1, min(int(cutoff_frequency_bin), F_tot - 2))
+    hi = F_tot if max_bin is None else max(lo + 2, min(int(max_bin), F_tot))
+    sub = amp[lo:hi]  # (K, H, W)
+    K = int(sub.shape[0])
+
+    # Suppress monotonic 1/f edge ramps by preferring interior local spectral maxima when possible
+    if K >= 3:
+        is_loc = torch.zeros_like(sub, dtype=torch.bool)
+        is_loc[1:-1] = (sub[1:-1] >= sub[:-2]) & (sub[1:-1] >= sub[2:])
+        scored = torch.where(is_loc, sub, torch.full_like(sub, -1.0))
+        has_loc = is_loc.any(dim=0)
+        rel_loc = scored.argmax(dim=0)
+        rel_raw = sub.argmax(dim=0)
+        rel_k = torch.where(has_loc, rel_loc, rel_raw)
+    else:
+        rel_k = sub.argmax(dim=0)
+
+    pk_bin = lo + rel_k
+    pk_mag = amp.gather(0, pk_bin.unsqueeze(0)).squeeze(0)
+
+    # 3-point log-parabolic sub-bin interpolation
+    kp = (pk_bin - 1).clamp(1, F_tot - 1).unsqueeze(0)
+    kn = (pk_bin + 1).clamp(1, F_tot - 1).unsqueeze(0)
+    a = torch.log(amp.gather(0, kp).squeeze(0).clamp(min=1e-12))
+    b = torch.log(pk_mag.clamp(min=1e-12))
+    g = torch.log(amp.gather(0, kn).squeeze(0).clamp(min=1e-12))
+    den = a - 2.0 * b + g
+    can_i = (pk_bin > 1) & (pk_bin < (F_tot - 1)) & (den.abs() > 1e-12)
+    dp = torch.where(can_i, 0.5 * (a - g) / den, torch.zeros_like(den)).clamp(-0.5, 0.5)
+    subbin = pk_bin.float() + dp
+
+    # Main-lobe & sub-band-excluded noise floor over [lo .. F_tot-1]
+    bg_start = lo if (F_tot - lo) >= 8 else 1
+    pos_mag = amp[bg_start:]
+    bins_p = torch.arange(bg_start, F_tot).view(-1, 1, 1)
+    bm = (
+        ((bins_p - pk_bin.unsqueeze(0)).abs() > int(main_lobe_exclusion_bins))
+        & ((bins_p - 2 * pk_bin.unsqueeze(0)).abs() > 1)
+    )
+    cnt = bm.float().sum(dim=0)
+    bm = torch.where(cnt.unsqueeze(0) >= 2.0, bm, bins_p != pk_bin.unsqueeze(0))
+    cnt = bm.float().sum(dim=0).clamp(min=1.0)
+    mu = (pos_mag * bm.float()).sum(dim=0) / cnt
+    sd = torch.sqrt((((pos_mag - mu.unsqueeze(0)) ** 2) * bm.float()).sum(dim=0) / cnt.clamp(min=2.0))
+    z_map = ((pk_mag - mu) / (sd + 1e-8)).numpy().astype(np.float32)
+
+    # Resolve dt_s / n_frames from fft_features["_attrs"] if available
+    attrs = fft_features.get("_attrs") if isinstance(fft_features.get("_attrs"), dict) else {}
+    acq = attrs.get("acquisition") if isinstance(attrs.get("acquisition"), dict) else {}
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (float(acq["dt_s"]) if acq.get("dt_s") else None)
+    eff_n = int(n_frames) if n_frames is not None else (int((acq.get("sizes") or {}).get("T", 0)) or (2 * (F_tot - 1)))
+
+    if eff_dt is not None and eff_dt > 0 and eff_n > 0:
+        df_mhz = 1000.0 / (float(eff_n) * eff_dt)
+        freq_map = (subbin * df_mhz).numpy().astype(np.float32)
+        units = "mHz"
+    else:
+        df_mhz = 1.0
+        freq_map = subbin.numpy().astype(np.float32)
+        units = "bins"
+
+    return {
+        "freq_mhz": freq_map,
+        "z_score": z_map,
+        "amp_peak": pk_mag.numpy().astype(np.float32),
+        "df_step_mhz": float(df_mhz),
+        "n_band_bins": int(K),
+        "units": units,
+    }
+
+
+def segment_fm_barcodes(
+    image: Union[torch.Tensor, np.ndarray],
+    *,
+    carrier_channel: int = 0,
+    dt_s: Optional[float] = None,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    cutoff_frequency_bin: Optional[int] = None,
+    max_bin: Optional[int] = None,
+    z_policy: str = "max",
+    voxel_um: Optional[Union[Dict[str, Optional[float]], Sequence[float]]] = None,
+    pixel_um: Optional[float] = None,
+    z_thresh: Union[float, str] = "auto",
+    freq_cliff_mhz: Union[float, str] = "auto",
+    node_bridge_px: Union[int, str] = "auto",
+    min_area_px: Union[int, str] = "auto",
+    max_domain_radius_px: Optional[float] = None,
+    min_object_radius_px: float = 0.0,
+    fill_holes: bool = True,
+    rag_merge: bool = True,
+    merge_harmonics: bool = True,
+    node_bridge_um: Union[float, str] = 1.8,
+    min_voxels: Union[int, str] = 20,
+    max_domain_radius_um: Optional[float] = 16.0,
+    detrend_degree: int = 1,
+    window_mode: str = "hann",
+    register: bool = False,
+    fft_features: Optional[Dict[str, Any]] = None,
+    acquisition_metadata: Optional[Dict[str, Any]] = None,
+    save_masks_path: Optional[Union[str, Any]] = None,
+    device: Optional[str] = None,
+    return_features: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
+    """
+    General-purpose, mask-free 2D or 3D FM-barcode auto-segmentation.
+
+    Automatically detects and segments oscillating cells directly from a time-series
+    movie (`(T, Y, X)`, `(T, C, Y, X)`, or 5D `(T, Z, C, Y, X)`) without requiring
+    Cellpose or pre-existing masks. Uses the sub-bin Phase Vocoder (or precomputed
+    `fft_features`) followed by scale-adaptive `segment_isofreq_objects` (2D) or
+    `segment_isofreq_objects_3d` (3D when 5D with `z_policy="keep"`).
+
+    Parameters
+    ----------
+    image : torch.Tensor or np.ndarray
+        Input microscopy movie `(T, Y, X)`, `(T, C, Y, X)`, or `(T, Z, C, Y, X)`.
+    carrier_channel : int, default 0
+        Oscillatory carrier channel index (e.g., MinD).
+    dt_s : float, optional
+        Frame interval in seconds (auto-read from `acquisition_metadata` when omitted;
+        defaults to `1.0`).
+    min_freq_mhz, max_freq_mhz : float, optional
+        Physical carrier search band in mHz. When omitted, derived from
+        `cutoff_frequency_bin` / `max_bin` or a drift-safe default band.
+    z_policy : str, default "max"
+        For 5D Z-stacks: `"keep"` produces 3D `(Z, Y, X)` masks via
+        `segment_isofreq_objects_3d`; `"max"` or `"spectral_3d"` produces 2D `(Y, X)` masks.
+    z_thresh, freq_cliff_mhz, node_bridge_px, min_area_px : float/int or "auto"
+        Segmentation thresholds; `"auto"` adapts across resolutions and frame counts.
+    min_object_radius_px : float, default 0.0
+        Optional minimum inscribed object radius in pixels (e.g., `3.0` to keep somata
+        and suppress thin neurites).
+    register : bool, default False
+        If `True`, runs wave-safe rigid registration prior to FM-barcode extraction.
+    save_masks_path : str or Path, optional
+        If provided, saves the resulting integer label mask as a TIFF file.
+    return_features : bool, default False
+        If `True`, returns `(masks, features_dict)` containing `freq_mhz`, `z_score`,
+        `amp_phys`, `intensity_proj`, and `info`.
+    """
+    from .spectral import generate_vocoder_features
+    from .utils import _coerce_tensor, get_compute_device, normalize_dims
+
+    img_t = _coerce_tensor(image, float_for_dsp=True)
+    acq = acquisition_metadata if isinstance(acquisition_metadata, dict) else {}
+
+    eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else float(acq.get("dt_s") or 1.0)
+    eff_vox = voxel_um if voxel_um is not None else acq.get("voxel_um")
+    eff_px_um = float(pixel_um) if (pixel_um is not None and float(pixel_um) > 0) else None
+    if eff_px_um is None and isinstance(eff_vox, dict) and eff_vox.get("x"):
+        eff_px_um = float(eff_vox["x"])
+    elif eff_px_um is None and isinstance(eff_vox, (list, tuple)) and len(eff_vox) >= 2 and eff_vox[-1]:
+        eff_px_um = float(eff_vox[-1])
+
+    is_5d = img_t.dim() == 5
+    keep_3d = is_5d and str(z_policy).lower() == "keep"
+
+    if keep_3d:
+        T, Z_dim, C, H, W = img_t.shape
+        car_idx = min(max(0, int(carrier_channel)), C - 1)
+        work = img_t
+        if register and T >= 3:
+            from .registration import register_wave_safe_3d
+
+            work = register_wave_safe_3d(work, reg_channel=car_idx, dt_s=eff_dt)
+        int_proj = work[:, :, car_idx].float().mean(dim=0).detach().cpu().numpy()  # (Z, H, W)
+        car_slice = work[:, :, car_idx : car_idx + 1]
+    else:
+        if is_5d and str(z_policy).lower() == "spectral_3d":
+            T, _, C, H, W = img_t.shape
+            car_idx = min(max(0, int(carrier_channel)), C - 1)
+            work = img_t
+            int_proj = work[:, :, car_idx].float().max(dim=1).values.mean(dim=0).detach().cpu().numpy()
+            car_slice = work[:, :, car_idx : car_idx + 1]
+        else:
+            work = normalize_dims(img_t, 1, z_policy=z_policy)
+            T, C, H, W = work.shape
+            car_idx = min(max(0, int(carrier_channel)), C - 1)
+            if register and T >= 3:
+                from .registration import register_wave_safe
+
+                work = register_wave_safe(work, reg_channel=car_idx, dt_s=eff_dt)
+            int_proj = work[:, car_idx].float().mean(dim=0).detach().cpu().numpy()  # (H, W)
+            car_slice = work[:, car_idx : car_idx + 1]
+
+    df_mhz = 1000.0 / (float(max(T, 1)) * eff_dt)
+    nyq_mhz = 500.0 / eff_dt
+
+    # Resolve carrier search frequency band [f_min, f_max] in mHz
+    if min_freq_mhz is not None and float(min_freq_mhz) > 0:
+        f_min = float(min_freq_mhz)
+    elif cutoff_frequency_bin is not None and int(cutoff_frequency_bin) > 0:
+        f_min = max(1.0, float(cutoff_frequency_bin) * df_mhz)
+    else:
+        lo_bin = max(3, min(10, int(round(0.015 * T))))
+        f_min = max(4.0, lo_bin * df_mhz)
+
+    if max_freq_mhz is not None and float(max_freq_mhz) > f_min:
+        f_max = min(nyq_mhz * 0.98, float(max_freq_mhz))
+    elif max_bin is not None and int(max_bin) > 1:
+        f_max = min(nyq_mhz * 0.98, float(max_bin) * df_mhz)
+    else:
+        f_max = max(f_min + 2.0 * df_mhz, nyq_mhz * 0.95)
+
+    dev_str = str(device) if device is not None else str(get_compute_device(use_gpu=True))
+
+    voc_dict: Optional[Dict[str, Any]] = None
+    if fft_features is not None and not keep_3d:
+        lo_b = int(cutoff_frequency_bin) if (cutoff_frequency_bin is not None and int(cutoff_frequency_bin) > 0) else max(2, int(round(f_min / df_mhz)))
+        hi_b = int(max_bin) if (max_bin is not None and int(max_bin) > lo_b) else min(T // 2 + 1, int(math.ceil(f_max / df_mhz)) + 1)
+        fm_ext = extract_fm_maps_from_fft(
+            fft_features,
+            carrier_index=car_idx,
+            cutoff_frequency_bin=lo_b,
+            max_bin=hi_b,
+            dt_s=eff_dt,
+            n_frames=T,
+        )
+        f_arr = fm_ext["freq_mhz"]
+        z_arr = fm_ext["z_score"]
+        amp_arr = fm_ext["amp_peak"]
+        df_step = float(fm_ext["df_step_mhz"])
+        n_band_bins = int(fm_ext["n_band_bins"])
+    else:
+        voc_dict = generate_vocoder_features(
+            car_slice,
+            dt_s=eff_dt,
+            min_freq_mhz=f_min,
+            max_freq_mhz=f_max,
+            detrend_degree=detrend_degree,
+            window_mode=window_mode,
+            carrier_channel=0,
+            z_policy="keep" if keep_3d else ("spectral_3d" if (is_5d and str(z_policy).lower() == "spectral_3d") else "max"),
+            device=dev_str,
+        )
+        f_arr = voc_dict["freq_mhz"][0].detach().cpu().numpy()
+        z_arr = voc_dict["z_score"][0].detach().cpu().numpy()
+        amp_arr = voc_dict["amp_phys"][0].detach().cpu().numpy()
+        v_attrs = voc_dict.get("_attrs") or {}
+        df_step = float(v_attrs.get("df_mhz") or df_mhz)
+        n_band_bins = int(v_attrs.get("n_band_bins") or max(8, int(round((f_max - f_min) / max(df_step, 1e-6)))))
+
+    if keep_3d:
+        if isinstance(eff_vox, dict):
+            vox_zyx = (
+                float(eff_vox.get("z") or 2.5),
+                float(eff_vox.get("y") or eff_px_um or 0.8),
+                float(eff_vox.get("x") or eff_px_um or 0.8),
+            )
+        elif isinstance(eff_vox, (list, tuple)) and len(eff_vox) == 3:
+            vox_zyx = (float(eff_vox[0]), float(eff_vox[1]), float(eff_vox[2]))
+        else:
+            px_fb = eff_px_um or 0.8
+            vox_zyx = (2.5, px_fb, px_fb)
+        masks, info = segment_isofreq_objects_3d(
+            f_arr,
+            z_arr,
+            voxel_um=vox_zyx,
+            z_thresh=z_thresh,
+            freq_cliff_mhz=freq_cliff_mhz,
+            node_bridge_um=node_bridge_um,
+            min_voxels=min_voxels,
+            max_domain_radius_um=max_domain_radius_um,
+            df_step_mhz=df_step,
+            n_band_bins=n_band_bins,
+            return_info=True,
+        )
+    else:
+        masks, info = segment_isofreq_objects(
+            f_arr,
+            z_arr,
+            intensity_proj=int_proj,
+            z_thresh=z_thresh,
+            freq_cliff_mhz=freq_cliff_mhz,
+            node_bridge_px=node_bridge_px,
+            min_area_px=min_area_px,
+            df_step_mhz=df_step,
+            n_band_bins=n_band_bins,
+            pixel_um=eff_px_um,
+            max_domain_radius_px=max_domain_radius_px,
+            min_object_radius_px=min_object_radius_px,
+            fill_holes=fill_holes,
+            rag_merge=rag_merge,
+            merge_harmonics=merge_harmonics,
+            return_info=True,
+        )
+
+    info["min_freq_mhz"] = round(float(f_min), 3)
+    info["max_freq_mhz"] = round(float(f_max), 3)
+    info["dt_s"] = float(eff_dt)
+    info["carrier_channel"] = int(car_idx)
+    info["is_3d"] = bool(keep_3d)
+
+    if save_masks_path is not None:
+        from pathlib import Path
+        import tifffile
+
+        out_p = Path(save_masks_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        save_dtype = np.uint16 if int(masks.max()) < 65535 else np.int32
+        tifffile.imwrite(str(out_p), masks.astype(save_dtype))
+        info["saved_masks_path"] = str(out_p)
+
+    if return_features:
+        return masks, {
+            "freq_mhz": f_arr,
+            "z_score": z_arr,
+            "amp_phys": amp_arr,
+            "intensity_proj": int_proj,
+            "vocoder": voc_dict,
+            "info": info,
+        }
+    return masks
+
+
+_FM_AUTO_SEG_KEYS = (
+    "z_thresh",
+    "freq_cliff_mhz",
+    "node_bridge_px",
+    "min_area_px",
+    "max_domain_radius_px",
+    "min_object_radius_px",
+    "fill_holes",
+    "rag_merge",
+    "merge_harmonics",
+    "pixel_um",
+    "detrend_degree",
+    "window_mode",
+    "register",
+)
+
+
+def pop_auto_segment_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract optional FM auto-segmentation keyword arguments from a pipeline kwargs dict."""
+    out: Dict[str, Any] = {}
+    nested = kwargs.pop("auto_segment_kwargs", None)
+    if isinstance(nested, dict):
+        out.update(nested)
+    for k in _FM_AUTO_SEG_KEYS:
+        if k in kwargs:
+            out[k] = kwargs.pop(k)
+    return out
+
+
+def resolve_or_auto_segment_masks(
+    image: torch.Tensor,
+    masks: Any,
+    *,
+    carrier_channel: int = 0,
+    auto_segment: Any = None,
+    auto_segment_kwargs: Optional[Dict[str, Any]] = None,
+    sampling: Optional[Dict[str, Any]] = None,
+    acquisition_metadata: Optional[Dict[str, Any]] = None,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    cutoff_frequency_bin: Optional[int] = None,
+    max_bin: Optional[int] = None,
+    save_masks_path: Optional[Union[str, Any]] = None,
+    device: Optional[str] = None,
+) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
+    """
+    Return existing `masks` unchanged or auto-generate 2D masks from `image` via
+    FM-barcode segmentation (`segment_fm_barcodes`) or oscillatory foreground fallback.
+    """
+    if masks is not None:
+        return masks, None
+
+    if auto_segment is False or (isinstance(auto_segment, str) and auto_segment.strip().lower() in ("none", "false", "off")):
+        raise ValueError("masks is None and auto_segment is disabled. Provide masks or set auto_segment='isofreq'.")
+
+    method = "isofreq" if (auto_segment is None or auto_segment is True) else str(auto_segment).strip().lower()
+    acq = acquisition_metadata if isinstance(acquisition_metadata, dict) else {}
+    dt_s: Optional[float] = None
+    if isinstance(sampling, dict) and sampling.get("fs") and float(sampling["fs"]) > 0:
+        dt_s = 1.0 / float(sampling["fs"])
+    elif acq.get("dt_s"):
+        dt_s = float(acq["dt_s"])
+
+    seg_kw = dict(auto_segment_kwargs or {})
+
+    if method in ("foreground", "otsu"):
+        min_a = seg_kw.get("min_area_px", 20)
+        min_a_int = 20 if isinstance(min_a, str) else int(min_a)
+        lbl_np = segment_oscillatory_foreground(image, dt_s=float(dt_s or 1.0), min_area_px=min_a_int)
+        info: Dict[str, Any] = {"method": "foreground", "n_objects": int(lbl_np.max())}
+        if save_masks_path is not None:
+            from pathlib import Path
+            import tifffile
+
+            out_p = Path(save_masks_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            tifffile.imwrite(str(out_p), lbl_np.astype(np.uint16 if int(lbl_np.max()) < 65535 else np.int32))
+            info["saved_masks_path"] = str(out_p)
+        return torch.from_numpy(lbl_np.astype(np.int64)), info
+
+    lbl_np, feat = segment_fm_barcodes(
+        image,
+        carrier_channel=int(carrier_channel or 0),
+        dt_s=dt_s,
+        min_freq_mhz=min_freq_mhz,
+        max_freq_mhz=max_freq_mhz,
+        cutoff_frequency_bin=cutoff_frequency_bin,
+        max_bin=max_bin,
+        acquisition_metadata=acq,
+        save_masks_path=save_masks_path,
+        device=device,
+        return_features=True,
+        **seg_kw,
+    )
+    info = dict(feat.get("info") or {})
+    info["method"] = "isofreq"
+    logger.info(
+        "Auto-segmented %d oscillating cell(s) via FM barcodes (carrier ch=%d, z_thresh=%s, freq_cliff=%s mHz, min_area=%s px).",
+        info.get("n_objects", int(lbl_np.max())),
+        int(carrier_channel or 0),
+        info.get("z_thresh"),
+        info.get("freq_cliff_mhz"),
+        info.get("min_area_px"),
+    )
+    return torch.from_numpy(lbl_np.astype(np.int64)), info

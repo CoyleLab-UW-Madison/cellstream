@@ -59,7 +59,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset name (glp1r_coupling, opto_dmd_triage, stemcell_vocoder, nls_wave_navigator, zstack_3d_waves, volumetric_3d)."},
+                "preset": {"type": "string", "description": "Preset name (fm_segment, glp1r_coupling, opto_dmd_triage, stemcell_vocoder, nls_wave_navigator, zstack_3d_waves, volumetric_3d)."},
                 "images": {"type": "string", "description": "Images file or directory path."},
                 "output": {"type": "string", "description": "Output directory path."},
                 "masks": {"type": "string", "description": "Optional masks file or directory path."},

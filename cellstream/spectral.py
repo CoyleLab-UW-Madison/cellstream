@@ -148,6 +148,7 @@ def generate_vocoder_features(
     max_freq_mhz: float = 100.0,
     detrend_degree: int = 1,
     main_lobe_exclusion_bins: int = 2,
+    exclude_subband_from_bg: bool = True,
     subwindow_frac: float = 0.75,
     demodulate_envelope: bool = False,
     window_mode: str = "hann",
@@ -177,6 +178,7 @@ def generate_vocoder_features(
                 max_freq_mhz=max_freq_mhz,
                 detrend_degree=detrend_degree,
                 main_lobe_exclusion_bins=main_lobe_exclusion_bins,
+                exclude_subband_from_bg=exclude_subband_from_bg,
                 subwindow_frac=subwindow_frac,
                 demodulate_envelope=demodulate_envelope,
                 window_mode=window_mode,
@@ -255,6 +257,7 @@ def generate_vocoder_features(
 
     flat = img4.reshape(T, C, n_pix)
     n_f = T // 2 + 1
+    use_subband_excl = bool(exclude_subband_from_bg) and ((n_f - k_min) >= 8) and (k_min > 1)
     bins_pos = torch.arange(1, n_f, device=dev).view(-1, 1, 1)  # (n_f - 1, 1, 1)
 
     freq_mhz = torch.zeros((C, n_pix), dtype=torch.float32)
@@ -300,15 +303,34 @@ def generate_vocoder_features(
         pk_ph = torch.angle(pk_cpx)
         a_phys = (2.0 * pk_mag) / (float(T) * win_mean)
 
-        # Main-lobe-excluded background stats over bins 1..(n_f - 1)
+        # Main-lobe, 2nd-harmonic, and sub-band drift excluded background stats.
+        # For pixels pinned on a monotonic 1/f left shoulder at k_min (mag[pk-1] > mag[pk]),
+        # keep sub-band bins (< k_min) in the background so drift tails self-suppress!
         pos_mag = mag_full[1:]  # (n_f - 1, C, B)
-        bg_mask = (bins_pos - pk_bin.unsqueeze(0)).abs() > int(main_lobe_exclusion_bins)
-        if int(bg_mask.sum().item()) == 0:
-            bg_mask = bins_pos != pk_bin.unsqueeze(0)
+        k_prev_chk = (pk_bin - 1).clamp(min=1, max=n_f - 1).unsqueeze(0)
+        mag_prev_chk = torch.gather(mag_full, 0, k_prev_chk).squeeze(0)
+        is_left_shoulder = (pk_bin <= (k_min + 1)) & (mag_prev_chk > pk_mag)
+        if use_subband_excl:
+            in_band_or_shoulder = (bins_pos >= k_min) | is_left_shoulder.unsqueeze(0)
+        else:
+            in_band_or_shoulder = torch.ones_like(bins_pos, dtype=torch.bool)
+
+        not_main_lobe = (
+            ((bins_pos - pk_bin.unsqueeze(0)).abs() > int(main_lobe_exclusion_bins))
+            | (is_left_shoulder.unsqueeze(0) & (bins_pos < pk_bin.unsqueeze(0)))
+        )
+        bg_mask = (
+            in_band_or_shoulder
+            & not_main_lobe
+            & ((bins_pos - 2 * pk_bin.unsqueeze(0)).abs() > 1)
+        )
         # Fallback row-wise guard
         bg_cnt = bg_mask.float().sum(dim=0)
-        fallback_mask = bins_pos != pk_bin.unsqueeze(0)
+        fallback_mask = in_band_or_shoulder & not_main_lobe
         bg_mask = torch.where(bg_cnt.unsqueeze(0) >= 2.0, bg_mask, fallback_mask)
+        bg_cnt = bg_mask.float().sum(dim=0)
+        fallback_mask2 = bins_pos != pk_bin.unsqueeze(0)
+        bg_mask = torch.where(bg_cnt.unsqueeze(0) >= 2.0, bg_mask, fallback_mask2)
         bg_cnt = bg_mask.float().sum(dim=0).clamp(min=1.0)
 
         bg_m_f = bg_mask.float()
@@ -358,7 +380,13 @@ def generate_vocoder_features(
             def _sub_z(mag_sub: torch.Tensor) -> torch.Tensor:
                 pm = mag_sub[1:]
                 pk_m = torch.gather(mag_sub, 0, gather_idx).squeeze(0)
-                bm = (bins_pos - pk_bin.unsqueeze(0)).abs() > int(main_lobe_exclusion_bins)
+                bm = (
+                    in_band_or_shoulder
+                    & ((bins_pos - pk_bin.unsqueeze(0)).abs() > int(main_lobe_exclusion_bins))
+                    & ((bins_pos - 2 * pk_bin.unsqueeze(0)).abs() > 1)
+                )
+                bc = bm.float().sum(dim=0)
+                bm = torch.where(bc.unsqueeze(0) >= 2.0, bm, bins_pos != pk_bin.unsqueeze(0))
                 bc = bm.float().sum(dim=0).clamp(min=1.0)
                 bmean = (pm * bm.float()).sum(dim=0) / bc
                 bvar = (((pm - bmean.unsqueeze(0)) ** 2) * bm.float()).sum(dim=0) / bc.clamp(min=2.0)
@@ -417,6 +445,9 @@ def generate_vocoder_features(
         "df_mhz": df_mhz,
         "min_freq_mhz": float(min_freq_mhz),
         "max_freq_mhz": float(max_freq_mhz),
+        "k_min": int(k_min),
+        "k_max": int(k_max),
+        "n_band_bins": int(k_max - k_min),
         "carrier_channel": car_idx,
         "z_policy": str(z_policy),
     }

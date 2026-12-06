@@ -75,6 +75,7 @@ cellstream run pipeline.toml
 
 | Preset (`.toml` workflow) | Example Config | Purpose |
 |---|---|---|
+| `fm_segment` *(aliases: `fft_auto_segment`, `auto_fm`, `fm_barcodes`)* | [fm_auto_segment.toml](examples/workflows/fm_auto_segment.toml) | Mask-free 2D/3D FM-barcode auto-segmentation and single-cell FFT/Vocoder profiling without Cellpose |
 | `glp1r_coupling` | [glp1r_coupling.toml](examples/workflows/glp1r_coupling.toml) | Identify downstream cellular signaling responses coupled to a dynamic oscillatory carrier |
 | `opto_dmd_triage` | [opto_dmd_triage.toml](examples/workflows/opto_dmd_triage.toml) | Partition optogenetic DMD stimulation regions, screen out focal drift, and classify pre/on/post responses |
 | `stemcell_vocoder` | [stemcell_vocoder.toml](examples/workflows/stemcell_vocoder.toml) | Profile dual-channel oscillators, segment spatial frequency domains, map stoichiometry-to-frequency relationships, and measure neighborhood coherence |
@@ -149,7 +150,27 @@ rgb = cs.render_volumetric_raycast(
 )
 ```
 
-Complete runnable scripts and sample data live under `examples/` (`examples/fft/`, `examples/cwt/`, `examples/stft/`, `examples/phase/`, `examples/pixels/`, `examples/spatial/`, `examples/tomls/`, and `examples/workflows/`).
+### Mask-Free FM Segmentation vs. Cellpose
+
+When your cells carry a frequency-modulated oscillatory carrier (e.g., polyclonal MinDE circuits, Ca²⁺/ERK/PKA oscillators), `cellstream` can segment oscillating cells directly from their frequency barcodes in 2D or 3D—no Cellpose model, nuclear stain, or hand-drawn mask directory required:
+
+| Use Case | Recommended Mode |
+|---|---|
+| **Oscillating cells only** (dense monolayers, touching cells, hollow-nucleus neurons, multi-resolution or downsampled movies, 3D spheroids) | **Mask-Free FM Segmentation** (`cs.segment_fm_barcodes`, `masks=None` in FFT/CWT/STFT, `fm_segment` `.toml` preset, or `FM Auto-Segment (2D)` / `3D FM Barcode` in `napari-cellstream`). Scale-adaptive (`"auto"` thresholds) with frequency-cliff splitting, standing-wave node bridging, hollow-nucleus filling, and optional `min_object_radius_px` neurite filtering. |
+| **Counting silent/non-oscillating cells** (responder-fraction denominators, tracking cells before waves turn on, or morphology-only compartments) | **Cellpose / External Masks** (pass `masks=...` / `masks_directory=...` as usual). You can also inspect and touch up auto-generated `FM_Auto_Masks` directly as an editable `Labels` layer in `napari-cellstream`. |
+
+```python
+import cellstream as cs
+
+# One-call 2D or 3D mask-free FM auto-segmentation (no Cellpose needed)
+masks_2d, feat = cs.segment_fm_barcodes(movie_tcyx, carrier_channel=1, dt_s=2.0, return_features=True)
+masks_3d = cs.segment_fm_barcodes(movie_tzcyx, carrier_channel=0, dt_s=2.0, z_policy="keep")
+
+# Or omit `masks` directly in FFT, CWT (including Lock-In), and STFT pipelines
+df, auto_masks = cs.fft.process_image_cellstreams(movie_tcyx, masks=None, carrier_index=1, return_masks=True)
+```
+
+Complete runnable scripts and sample data live under `examples/` (`examples/fft/`, `examples/cwt/`, `examples/stft/`, `examples/phase/`, `examples/pixels/`, `examples/spatial/`, `examples/tomls/`, and `examples/workflows/`), including [cellstream_fft_example___auto_fm_segmentation.py](examples/fft/cellstream_fft_example___auto_fm_segmentation.py).
 
 An interactive Google Colab notebook demonstrating core `cellstream` DSP features with example data is available [here](https://colab.research.google.com/drive/1IKTQLDbRJS1Yl-Au3Fsxp6Y7WZNqAvjs?usp=sharing).
 

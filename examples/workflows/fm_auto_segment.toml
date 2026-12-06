@@ -1,0 +1,26 @@
+# Mask-Free 2D/3D FM-Barcode Auto-Segmentation & Single-Cell FFT Profiling
+# No Cellpose or external mask directory required — oscillating cells are
+# automatically segmented from their carrier frequency barcodes and saved to
+# `<output>/auto_masks/*_fm_masks.tif`.
+#
+# Run dry-run: cellstream run examples/workflows/fm_auto_segment.toml --dry-run
+# Run job:     cellstream run examples/workflows/fm_auto_segment.toml
+# Or scaffold: cellstream init fm_segment --images ./images --results-dir ./results -o pipeline.toml
+
+[defaults]
+images = "./images"
+output = "./results_fm_auto"
+carrier_channel = 0
+auto_segment = "isofreq"
+z_thresh = "auto"
+freq_cliff_mhz = "auto"
+min_area_px = "auto"
+fill_holes = true
+save_auto_masks = true
+z_policy = "max"
+
+[[jobs]]
+type = "manifest"
+
+[[jobs]]
+type = "fft"

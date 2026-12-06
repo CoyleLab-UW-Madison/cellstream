@@ -60,6 +60,14 @@ from .metadata import (
 )
 from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
 from .spectral import generate_vocoder_features, compute_piecewise_coupled_cwt
+from .compartments import (
+    extract_fm_maps_from_fft,
+    segment_fm_barcodes,
+    segment_isofreq_objects,
+    segment_isofreq_objects_3d,
+    segment_oscillatory_foreground,
+    track_isofreq_domains_4d,
+)
 from .runner import run_pipeline
 from .stages import list_pipeline_stages
 from .workflows import list_workflow_templates, write_workflow_template
@@ -137,6 +145,12 @@ __all__ = [
     "warp_label_masks",
     "generate_vocoder_features",
     "compute_piecewise_coupled_cwt",
+    "extract_fm_maps_from_fft",
+    "segment_fm_barcodes",
+    "segment_isofreq_objects",
+    "segment_isofreq_objects_3d",
+    "segment_oscillatory_foreground",
+    "track_isofreq_domains_4d",
     "run_pipeline",
     "list_pipeline_stages",
     "list_workflow_templates",

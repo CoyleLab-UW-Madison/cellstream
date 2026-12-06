@@ -45,7 +45,7 @@ from .utils import generate_fft_features, query_fft_features
 
 def process_image_cellstreams(
     image,
-    masks,
+    masks=None,
     cutoff_frequency_bin=0,
     carrier_index=0,
     channel_names=None,
@@ -62,10 +62,15 @@ def process_image_cellstreams(
     **kwargs,
 ):
     """
-    Full FFT-based processing pipeline for a single image and mask set.
+    Full FFT-based processing pipeline for a single image and optional mask set.
+
+    When `masks` is `None`, automatically generates oscillating-cell masks directly
+    from the carrier channel's FM barcodes (`cellstream.segment_fm_barcodes`) using
+    `auto_segment="isofreq"` (or `"foreground"`).
 
     Steps:
     - Optional downsampling
+    - Optional mask-free FM-barcode auto-segmentation (when `masks=None`)
     - FFT feature extraction
     - Peak frequency querying
     - Thresholding to create additional masks
@@ -76,8 +81,8 @@ def process_image_cellstreams(
     -----------
     image : torch.Tensor
         Time-resolved input image, shape (T, C, X, Y).
-    masks : torch.Tensor or dict
-        Either a single mask (X, Y) or a dictionary of masks.
+    masks : torch.Tensor, dict, or None
+        Single mask (X, Y), dictionary of masks, or `None` for automatic FM segmentation.
     cutoff_frequency_bin : int
         Ignore frequencies below this bin when locating peaks.
     carrier_index : int
@@ -97,7 +102,10 @@ def process_image_cellstreams(
     min_area : int, optional
         If set, filter masks smaller than this area.
     kwargs : dict
-        Additional arguments passed to `generate_fft_features` and `query_fft_features`.
+        Additional arguments passed to `generate_fft_features`, `query_fft_features`,
+        and (when `masks=None`) `segment_fm_barcodes` (`auto_segment`, `z_thresh`,
+        `freq_cliff_mhz`, `min_area_px`, `min_object_radius_px`, `save_masks_path`,
+        `return_masks`).
 
     Returns:
     --------
@@ -107,6 +115,8 @@ def process_image_cellstreams(
         Raw FFT features dictionary (if ``return_fft_features=True``).
     crop_root : zarr.Group (optional)
         The root zarr group of the cropped store (if ``crop_zarrs=True``).
+    masks : torch.Tensor (optional)
+        Primary label mask tensor (if ``return_masks=True``).
     """
 
     save_full_field = kwargs.pop("save_full_field", False)
@@ -117,11 +127,15 @@ def process_image_cellstreams(
     min_freq_mhz = kwargs.pop("min_freq_mhz", None)
     max_freq_mhz = kwargs.pop("max_freq_mhz", None)
     sampling = kwargs.pop("sampling", None)
+    auto_segment = kwargs.pop("auto_segment", None)
+    save_masks_path = kwargs.pop("save_masks_path", None)
+    return_masks = bool(kwargs.pop("return_masks", False))
+    kwargs.pop("output", None)
+    kwargs.pop("carrier_channel", None)
+    from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
+    auto_seg_kw = pop_auto_segment_kwargs(kwargs)
 
     image = normalize_dims(image, 1, z_policy=z_policy)
-    
-    if min_area is not None:
-        masks = filter_masks_by_area(masks, min_area)
 
     T, C, X, Y = image.shape
 
@@ -132,7 +146,8 @@ def process_image_cellstreams(
 
     if downsample_by is not None:
         image = downsample(image, downsample_by)
-        masks = downsample(masks, downsample_by, is_mask=True)
+        if masks is not None:
+            masks = downsample(masks, downsample_by, is_mask=True)
 
     if sampling is None and isinstance(acquisition_metadata, dict) and acquisition_metadata.get("fs_hz"):
         sampling = {"fs": float(acquisition_metadata["fs_hz"]), "N": T}
@@ -150,6 +165,28 @@ def process_image_cellstreams(
             cutoff_frequency_bin = lo_bin
         if max_freq_mhz is not None and kwargs.get("max_bin") is None:
             kwargs["max_bin"] = hi_bin
+
+    if masks is None:
+        masks, _ = resolve_or_auto_segment_masks(
+            image,
+            masks=None,
+            carrier_channel=carrier_index,
+            auto_segment=auto_segment,
+            auto_segment_kwargs=auto_seg_kw,
+            sampling=sampling,
+            acquisition_metadata=acquisition_metadata,
+            min_freq_mhz=min_freq_mhz,
+            max_freq_mhz=max_freq_mhz,
+            cutoff_frequency_bin=cutoff_frequency_bin if cutoff_frequency_bin > 0 else None,
+            max_bin=kwargs.get("max_bin"),
+            save_masks_path=save_masks_path,
+            device=kwargs.get("device"),
+        )
+        if masks_filename is None:
+            masks_filename = os.path.basename(str(save_masks_path)) if save_masks_path else "auto_fm_masks"
+
+    if min_area is not None:
+        masks = filter_masks_by_area(masks, min_area)
 
     mean_image = image.mean(axis=0)
 
@@ -298,19 +335,32 @@ def process_image_cellstreams(
         out.append(fft_features)
     if crop_zarrs:
         out.append(crop_root)
+    if return_masks:
+        out.append(masks_dict.get("all", next(iter(masks_dict.values()))))
     return out[0] if len(out) == 1 else tuple(out)
 
 
-def process_folder_cellstreams(images_directory, masks_directory, dataframe_output_path=None, min_area=None, **kwargs):
+def process_folder_cellstreams(
+    images_directory,
+    masks_directory=None,
+    dataframe_output_path=None,
+    min_area=None,
+    **kwargs,
+):
     """
-    Batch process all images and masks in a folder using FFT feature extraction.
+    Batch process all images (and optional masks) in a folder or single file using FFT
+    feature extraction.
+
+    When `masks_directory` is `None` (or a movie lacks a matching mask and `auto_segment`
+    is enabled), oscillating-cell masks are automatically generated via FM-barcode
+    segmentation (`cellstream.segment_fm_barcodes`) and optionally saved to disk.
 
     Parameters:
     -----------
     images_directory : str
-        Path to directory containing input image files (.tif, .nd2).
-    masks_directory : str
-        Path to directory containing corresponding mask files.
+        Path to a directory containing input image files (.tif, .nd2), or a single image file.
+    masks_directory : str or None, optional
+        Path to directory containing corresponding mask files, or `None` for auto FM masks.
 
     kwargs : dict
         Passed to `process_image_cellstreams`.
@@ -326,7 +376,23 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
         if min_area is None:
             min_area = val
 
-    images = sorted(os.listdir(images_directory))
+    out_dir_opt = kwargs.pop("output", None)
+    save_auto_masks = bool(kwargs.pop("save_auto_masks", True))
+    save_auto_masks_dir = kwargs.pop("save_auto_masks_dir", None)
+    if save_auto_masks and save_auto_masks_dir is None:
+        if out_dir_opt:
+            save_auto_masks_dir = os.path.join(str(out_dir_opt), "auto_masks")
+        elif kwargs.get("crop_output_dir"):
+            save_auto_masks_dir = os.path.join(str(kwargs["crop_output_dir"]), "auto_masks")
+        elif dataframe_output_path:
+            save_auto_masks_dir = os.path.join(os.path.dirname(os.path.abspath(str(dataframe_output_path))), "auto_masks")
+
+    if os.path.isfile(images_directory):
+        base_dir = os.path.dirname(os.path.abspath(images_directory))
+        images = [os.path.basename(images_directory)]
+    else:
+        base_dir = images_directory
+        images = sorted(os.listdir(images_directory))
 
     data = []
     
@@ -370,21 +436,30 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
             ext = ext.lower().lstrip(".")
     
             if ext in ["nd2", "tif", "tiff"]:
-                masks_filename = f"{name}_masks.tif"
-                image_path = os.path.join(images_directory, image_filename)
-                mask_path = os.path.join(masks_directory, masks_filename)
-                
-                if not os.path.exists(mask_path):
-                    masks_filename_alt = f"{name}_masks.tiff"
-                    mask_path_alt = os.path.join(masks_directory, masks_filename_alt)
-                    if os.path.exists(mask_path_alt):
-                        mask_path = mask_path_alt
-                        masks_filename = masks_filename_alt
-    
-                if not os.path.exists(mask_path):
-                    logger.warning(f" Mask file not found: {mask_path}. Skipping.")
-                    continue
-    
+                image_path = os.path.join(base_dir, image_filename)
+                mask_path = None
+                masks_filename = None
+
+                if masks_directory is not None:
+                    if os.path.isfile(masks_directory):
+                        mask_path = masks_directory
+                        masks_filename = os.path.basename(masks_directory)
+                    else:
+                        masks_filename = f"{name}_masks.tif"
+                        cand = os.path.join(masks_directory, masks_filename)
+                        if os.path.exists(cand):
+                            mask_path = cand
+                        else:
+                            masks_filename_alt = f"{name}_masks.tiff"
+                            cand_alt = os.path.join(masks_directory, masks_filename_alt)
+                            if os.path.exists(cand_alt):
+                                mask_path = cand_alt
+                                masks_filename = masks_filename_alt
+
+                    if mask_path is None and not kwargs.get("auto_segment"):
+                        logger.warning(f" Mask file not found for {image_filename} in {masks_directory}. Skipping.")
+                        continue
+
                 z_policy = kwargs.get("z_policy", "max")
                 ds_by = kwargs.get("downsample_by", None)
                 image, acq_meta = load_image(
@@ -393,13 +468,15 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
                     z_policy=z_policy,
                     return_metadata=True,
                 )
-                masks = load_masks(mask_path, downsample_by=ds_by, z_policy=z_policy)
+                masks = load_masks(mask_path, downsample_by=ds_by, z_policy=z_policy) if mask_path is not None else None
     
                 img_kwargs = kwargs.copy()
                 img_kwargs["downsample_by"] = None
                 img_kwargs["acquisition_metadata"] = acq_meta
+                if masks is None and save_auto_masks and save_auto_masks_dir and "save_masks_path" not in img_kwargs:
+                    img_kwargs["save_masks_path"] = os.path.join(save_auto_masks_dir, f"{name}_fm_masks.tif")
                 if img_kwargs.get("crop_zarrs") and "crop_output_path" not in img_kwargs:
-                    crop_dir = img_kwargs.pop("crop_output_dir", images_directory)
+                    crop_dir = img_kwargs.pop("crop_output_dir", out_dir_opt or base_dir)
                     img_kwargs["crop_output_path"] = os.path.join(crop_dir, f"{name}_crops.zarr")
                 else:
                     img_kwargs.pop("crop_output_dir", None)
@@ -414,7 +491,8 @@ def process_folder_cellstreams(images_directory, masks_directory, dataframe_outp
                         **img_kwargs,
                     )
                     df_part = pos_data_for_image[0] if isinstance(pos_data_for_image, tuple) else pos_data_for_image
-                    data.append(df_part)
+                    if not df_part.empty:
+                        data.append(df_part)
     
                 except Exception as e:
                     logger.error(f"Error processing {image_filename}: {e}")

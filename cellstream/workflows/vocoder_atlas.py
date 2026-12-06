@@ -114,20 +114,28 @@ def run_vocoder_atlas_workflow(
         dphi_e = voc["dphi_deg"][e_ch].numpy() if has_e else np.zeros_like(f_d)
 
         raw_mask = load_masks_optional(mask_fp, downsample_by=downsample_by)
+        voc_attrs = voc.get("_attrs") or {}
+        eff_px_um = float(meta.voxel_um["x"]) if (meta.voxel_um and meta.voxel_um.get("x")) else None
         if raw_mask is not None:
             lbl = raw_mask[0].numpy() if raw_mask.dim() == 3 else raw_mask.numpy()
         elif segment_isofreq:
             lbl = segment_isofreq_objects(
                 f_d,
                 z_d,
+                intensity_proj=img_for_seg[:, d_ch].float().mean(dim=0).numpy(),
                 z_thresh=z_thresh,
                 freq_cliff_mhz=freq_cliff_mhz,
                 min_area_px=min_area_px,
+                df_step_mhz=voc_attrs.get("df_mhz"),
+                n_band_bins=int(voc_attrs.get("n_band_bins") or 80),
+                pixel_um=eff_px_um,
             )
             if not np.any(lbl > 0):
-                lbl = segment_oscillatory_foreground(img_for_seg, dt_s=dt_s, min_area_px=min_area_px)
+                min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
+                lbl = segment_oscillatory_foreground(img_for_seg, dt_s=dt_s, min_area_px=min_a_fb)
         else:
-            lbl = segment_oscillatory_foreground(img_for_seg, dt_s=dt_s, min_area_px=min_area_px)
+            min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
+            lbl = segment_oscillatory_foreground(img_for_seg, dt_s=dt_s, min_area_px=min_a_fb)
 
         mean_int = img_for_seg.float().mean(dim=0).numpy()  # (C, H, W)
         d_int = mean_int[d_ch]

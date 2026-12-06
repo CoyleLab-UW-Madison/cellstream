@@ -143,6 +143,9 @@ JOB_DISPATCH = {
 OPTIONAL_MASKS_JOBS = {
     "manifest",
     "ingest",
+    "fft",
+    "cwt",
+    "stft",
     "pixels",
     "coupling",
     "opto_triage",
@@ -417,6 +420,13 @@ def run_job(
     wc_masks_dir = fn_kwargs.pop("whole_cell_masks", None) or fn_kwargs.pop("whole_cell_masks_directory", None)
     out_dir = fn_kwargs.pop("output", None)
     fn_kwargs.pop("input", None)
+    fn_kwargs.pop("name", None)
+    if job_type == "fft" and "use_gpu" in fn_kwargs:
+        use_gpu_flag = bool(fn_kwargs.pop("use_gpu"))
+        if "device" not in fn_kwargs:
+            from .utils import get_compute_device
+
+            fn_kwargs["device"] = str(get_compute_device(use_gpu=use_gpu_flag))
 
     if mode == "folder":
         if images_dir and not Path(images_dir).exists():

@@ -977,13 +977,18 @@ def run_segment_domains_stage(
     carrier_channel: int = 0,
     d_channel: Optional[int] = None,
     e_channel: Optional[int] = 1,
-    z_thresh: float = 4.5,
-    freq_cliff_mhz: float = 2.25,
-    min_area_px: int = 16,
-    min_voxels: int = 20,
-    node_bridge_px: int = 2,
-    node_bridge_um: float = 1.8,
+    z_thresh: Union[float, str] = "auto",
+    freq_cliff_mhz: Union[float, str] = "auto",
+    min_area_px: Union[int, str] = "auto",
+    min_voxels: Union[int, str] = 20,
+    node_bridge_px: Union[int, str] = "auto",
+    node_bridge_um: Union[float, str] = 1.8,
+    max_domain_radius_px: Optional[float] = None,
     max_domain_radius_um: Optional[float] = 16.0,
+    min_object_radius_px: float = 0.0,
+    fill_holes: bool = True,
+    rag_merge: bool = True,
+    save_masks_tif: bool = False,
     fallback_foreground: bool = True,
 ) -> Dict[str, Any]:
     """Segment 2D or 3D iso-frequency oscillatory domains (or foreground) in Zarr store(s)."""
@@ -996,8 +1001,12 @@ def run_segment_domains_stage(
         dt_s = float(meta.dt_s or 1.0)
         vx = meta.voxel_um or {}
         voxel_zyx = (float(vx.get("z") or 2.5), float(vx.get("y") or 0.8), float(vx.get("x") or 0.8))
+        px_um_opt = float(vx["x"]) if vx.get("x") else None
         C = int(ts.shape[2] if ts.dim() == 5 else ts.shape[1])
         car_ch = min(max(0, int(d_channel if d_channel is not None else carrier_channel)), C - 1)
+        voc_attrs = dict(root["vocoder"].attrs) if "vocoder" in root else {}
+        df_step_mhz = voc_attrs.get("df_mhz") or (1000.0 / (float(max(int(ts.shape[0]), 1)) * dt_s))
+        n_band_bins = int(voc_attrs.get("n_band_bins") or 80)
 
         has_voc = "freq_mhz" in root and "z_score" in root
         lbl: np.ndarray
@@ -1014,26 +1023,48 @@ def run_segment_domains_stage(
                     node_bridge_um=node_bridge_um,
                     min_voxels=min_voxels,
                     max_domain_radius_um=max_domain_radius_um,
+                    df_step_mhz=float(df_step_mhz),
+                    n_band_bins=n_band_bins,
                 )
             else:
+                ts_2d = ts.max(dim=1).values if ts.dim() == 5 else ts
+                int_proj = ts_2d[:, car_ch].float().mean(dim=0).detach().cpu().numpy()
                 lbl = segment_isofreq_objects(
                     f_arr,
                     z_arr,
+                    intensity_proj=int_proj,
                     z_thresh=z_thresh,
                     freq_cliff_mhz=freq_cliff_mhz,
                     node_bridge_px=node_bridge_px,
                     min_area_px=min_area_px,
+                    df_step_mhz=float(df_step_mhz),
+                    n_band_bins=n_band_bins,
+                    pixel_um=px_um_opt,
+                    max_domain_radius_px=max_domain_radius_px,
+                    min_object_radius_px=min_object_radius_px,
+                    fill_holes=fill_holes,
+                    rag_merge=rag_merge,
                 )
                 if not np.any(lbl > 0) and fallback_foreground:
-                    ts_seg = ts.max(dim=1).values if ts.dim() == 5 else ts
-                    lbl = segment_oscillatory_foreground(ts_seg, dt_s=dt_s, min_area_px=min_area_px)
+                    min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
+                    lbl = segment_oscillatory_foreground(ts_2d, dt_s=dt_s, min_area_px=min_a_fb)
         else:
             ts_seg = ts.max(dim=1).values if ts.dim() == 5 else ts
-            lbl = segment_oscillatory_foreground(ts_seg, dt_s=dt_s, min_area_px=min_area_px)
+            min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
+            lbl = segment_oscillatory_foreground(ts_seg, dt_s=dt_s, min_area_px=min_a_fb)
 
         _write_zarr_array(root, "masks", lbl)
         if lbl.ndim == 3:
             _write_zarr_array(root, "masks_3d", lbl)
+
+        if save_masks_tif:
+            import tifffile
+
+            out_dir = _resolve_output_dir(sp, output)
+            stem = _clean_stem(sp)
+            tif_p = out_dir / f"{stem}_fm_masks.tif"
+            tifffile.imwrite(str(tif_p), lbl.astype(np.uint16 if int(lbl.max()) < 65535 else np.int32))
+            root.attrs["masks_tif"] = str(tif_p)
 
         _build_and_save_domain_table(
             sp,

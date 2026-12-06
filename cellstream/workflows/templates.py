@@ -11,6 +11,23 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
+    "fm_segment": {
+        "description": "Mask-free 2D/3D FM-barcode auto-segmentation and single-cell FFT/Vocoder profiling (no Cellpose required).",
+        "defaults": {
+            "carrier_channel": 0,
+            "auto_segment": "isofreq",
+            "z_thresh": "auto",
+            "freq_cliff_mhz": "auto",
+            "min_area_px": "auto",
+            "fill_holes": True,
+            "save_auto_masks": True,
+            "z_policy": "max",
+        },
+        "jobs": [
+            {"type": "manifest"},
+            {"type": "fft"},
+        ],
+    },
     "glp1r_coupling": {
         "description": "Carrier-coupled split Morlet CWT responder pipeline for multi-channel signaling assays.",
         "defaults": {
@@ -124,11 +141,20 @@ WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 PRESET_ALIASES = {
+    "fft_auto_segment": "fm_segment",
+    "auto_fm": "fm_segment",
+    "fm_barcodes": "fm_segment",
     "spheroid_3d": "volumetric_3d",
     "lightsheet_3d": "volumetric_3d",
 }
 
 COMPOSABLE_PRESET_JOBS: Dict[str, List[Dict[str, Any]]] = {
+    "fm_segment": [
+        {"type": "manifest"},
+        {"type": "ingest"},
+        {"type": "vocoder"},
+        {"type": "segment_domains", "save_masks_tif": True},
+    ],
     "glp1r_coupling": [
         {"type": "manifest"},
         {"type": "ingest"},
