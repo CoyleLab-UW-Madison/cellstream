@@ -40,7 +40,42 @@ except ImportError:
 from ..io import load_image, load_masks, _sanitize_metadata, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from ..analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
-from .utils import generate_fft_features, query_fft_features
+from .utils import _vocoder_to_queried_fft_features, generate_fft_features, query_fft_features
+
+
+def _collapse_mask_for_static_fft(mask_t):
+    """Ensure mask is 2D `(Y, X)` for static FFT aggregation (middle frame if `(T, Y, X)`)."""
+    if mask_t is None:
+        return None
+    if not isinstance(mask_t, torch.Tensor):
+        mask_t = torch.as_tensor(np.asarray(mask_t))
+    if mask_t.dim() == 3:
+        return mask_t[mask_t.shape[0] // 2]
+    return mask_t
+
+
+def _resolve_epoch_masks(masks, epoch_items, z_policy="max"):
+    """Resolve masks for a dict of `{epoch_name: movie}` segments."""
+    if masks is None:
+        return {name: None for name, _ in epoch_items}
+    ep_names = [name for name, _ in epoch_items]
+    if isinstance(masks, dict) and set(ep_names).issubset(set(masks.keys())):
+        return {name: masks[name] for name in ep_names}
+    if isinstance(masks, dict):
+        # Mask-type dict like {"all": ..., "nuc": ...} -> reuse across all epochs
+        return {name: masks for name in ep_names}
+
+    m_t = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(np.asarray(masks))
+    if m_t.dim() >= 3:
+        seg_lens = [int(normalize_dims(seg, 1, z_policy=z_policy).shape[0]) for _, seg in epoch_items]
+        if int(m_t.shape[0]) == sum(seg_lens):
+            out = {}
+            cur = 0
+            for (name, _), t_len in zip(epoch_items, seg_lens):
+                out[name] = m_t[cur : cur + t_len]
+                cur += t_len
+            return out
+    return {name: m_t for name in ep_names}
 
 
 def process_image_cellstreams(
@@ -59,65 +94,88 @@ def process_image_cellstreams(
     crop_kwargs=None,
     dataframe_output_path=None,
     min_area=None,
+    vocoder=False,
     **kwargs,
 ):
     """
-    Full FFT-based processing pipeline for a single image and optional mask set.
+    Full FFT-based processing pipeline for a single image (or `{epoch: image}` mapping)
+    and optional mask set.
 
     When `masks` is `None`, automatically generates oscillating-cell masks directly
     from the carrier channel's FM barcodes (`cellstream.segment_fm_barcodes`) using
     `auto_segment="isofreq"` (or `"foreground"`).
 
-    Steps:
-    - Optional downsampling
-    - Optional mask-free FM-barcode auto-segmentation (when `masks=None`)
-    - FFT feature extraction
-    - Peak frequency querying
-    - Thresholding to create additional masks
-    - Per-cell feature extraction
-    - DataFrame generation
-
     Parameters:
     -----------
-    image : torch.Tensor
-        Time-resolved input image, shape (T, C, X, Y).
-    masks : torch.Tensor, dict, or None
-        Single mask (X, Y), dictionary of masks, or `None` for automatic FM segmentation.
-    cutoff_frequency_bin : int
-        Ignore frequencies below this bin when locating peaks.
-    carrier_index : int
-        Reference channel for phase comparisons and peak sharing.
-    channel_names : list of str
-        Optional names for the image channels.
-    threshold_cutoffs : dict, optional
-        Mapping of {feature_name: threshold_value} to generate new thresholded masks.
-    return_fft_features : bool
-        Whether to return the raw FFT feature tensors as well.
-    image_filename : str, optional
-        Name of source image file (for record keeping).
-    masks_filename : str, optional
-        Name of masks file.
-    downsample_by : float or None
-        If set, spatially downsample image and masks by this factor.
-    min_area : int, optional
-        If set, filter masks smaller than this area.
-    kwargs : dict
-        Additional arguments passed to `generate_fft_features`, `query_fft_features`,
-        and (when `masks=None`) `segment_fm_barcodes` (`auto_segment`, `z_thresh`,
-        `freq_cliff_mhz`, `min_area_px`, `min_object_radius_px`, `save_masks_path`,
-        `return_masks`).
-
-    Returns:
-    --------
-    df : pandas.DataFrame
-        Table of per-cell FFT-derived features.
-    fft_features : dict (optional)
-        Raw FFT features dictionary (if ``return_fft_features=True``).
-    crop_root : zarr.Group (optional)
-        The root zarr group of the cropped store (if ``crop_zarrs=True``).
-    masks : torch.Tensor (optional)
-        Primary label mask tensor (if ``return_masks=True``).
+    image : torch.Tensor, CellStreamTensor, or dict[str, torch.Tensor]
+        Time-resolved input image of shape `(T, C, Y, X)`, or an ordered dict of
+        named segments such as `{"pre": pre_img, "post": post_img}`. When a dict is
+        passed, each segment is transformed independently and combined into a single
+        DataFrame with an `'epoch'` column.
+    vocoder : bool, default False
+        If True, uses the 2-subwindow Hann Phase Vocoder (`generate_vocoder_features`)
+        for sub-bin frequency estimation (`frequencies_mhz`), main-lobe/sub-band excluded
+        CFAR `queried_z_score`, physical oscillation amplitude, and automatic turret-delay
+        phase compensation.
     """
+    if isinstance(image, dict):
+        if len(image) == 0:
+            return pd.DataFrame()
+        ep_items = list(image.items())
+        z_pol = kwargs.get("z_policy", "max")
+        ep_masks = _resolve_epoch_masks(masks, ep_items, z_policy=z_pol)
+        ret_masks_outer = bool(kwargs.pop("return_masks", False))
+        shared_auto_mask = None
+        dfs = []
+        feat_by_ep = {}
+        for idx_ep, (ep_name, ep_img) in enumerate(ep_items):
+            ep_m = ep_masks[ep_name]
+            if ep_m is None and shared_auto_mask is not None:
+                ep_m = shared_auto_mask
+            ep_kw = dict(kwargs)
+            ep_kw["return_masks"] = (ep_m is None) or ret_masks_outer
+            res = process_image_cellstreams(
+                ep_img,
+                masks=ep_m,
+                cutoff_frequency_bin=cutoff_frequency_bin,
+                carrier_index=carrier_index,
+                channel_names=channel_names,
+                threshold_cutoffs=threshold_cutoffs,
+                return_fft_features=return_fft_features,
+                image_filename=image_filename or str(ep_name),
+                masks_filename=masks_filename,
+                downsample_by=downsample_by,
+                crop_zarrs=False,
+                dataframe_output_path=None,
+                min_area=min_area,
+                vocoder=vocoder,
+                **ep_kw,
+            )
+            if isinstance(res, tuple):
+                df_ep = res[0]
+                cursor_r = 1
+                if return_fft_features:
+                    feat_by_ep[ep_name] = res[cursor_r]
+                    cursor_r += 1
+                if ep_kw["return_masks"] and cursor_r < len(res):
+                    if shared_auto_mask is None:
+                        shared_auto_mask = res[cursor_r]
+            else:
+                df_ep = res
+            df_ep = df_ep.copy()
+            df_ep.insert(0, "epoch", str(ep_name))
+            dfs.append(df_ep)
+        df_all = pd.concat(dfs, ignore_index=True)
+        if dataframe_output_path is not None:
+            ext = os.path.splitext(dataframe_output_path)[1].lower()
+            target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+            save_dataframe_safely(df_all, target_path)
+        out = [df_all]
+        if return_fft_features:
+            out.append(feat_by_ep)
+        if ret_masks_outer:
+            out.append(shared_auto_mask if shared_auto_mask is not None else ep_masks[ep_items[0][0]])
+        return out[0] if len(out) == 1 else tuple(out)
 
     save_full_field = kwargs.pop("save_full_field", False)
     save_raw_timeseries = kwargs.pop("save_raw_timeseries", False)
@@ -202,24 +260,87 @@ def process_image_cellstreams(
     if min_area is not None:
         masks = filter_masks_by_area(masks, min_area)
 
+    if isinstance(masks, dict):
+        masks = {k: _collapse_mask_for_static_fft(v) for k, v in masks.items()}
+    else:
+        masks = _collapse_mask_for_static_fft(masks)
+
     mean_image = image.mean(axis=0)
 
-    logger.info("Generating FFT features...")
-    if save_processed_timeseries:
-        kwargs["return_timeseries"] = True
-    fft_features = generate_fft_features(
-        image,
-        metadata=resolved_meta,
-        sampling=sampling,
-        **kwargs,
+    need_full_fft = bool(
+        (not vocoder)
+        or return_fft_features
+        or crop_zarrs
+        or save_full_field
+        or save_raw_timeseries
+        or save_processed_timeseries
     )
-    if acquisition_metadata is not None and isinstance(fft_features.get("_attrs"), dict):
-        fft_features["_attrs"]["acquisition"] = acquisition_metadata
 
-    logger.info(f"Querying FFT features using channel {carrier_index} as carrier...")
-    queried_fft_features = query_fft_features(
-        fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs
-    )
+    fft_features = None
+    if need_full_fft:
+        logger.info("Generating FFT features...")
+        if save_processed_timeseries:
+            kwargs["return_timeseries"] = True
+        fft_features = generate_fft_features(
+            image,
+            metadata=resolved_meta,
+            sampling=sampling,
+            **kwargs,
+        )
+        if acquisition_metadata is not None and isinstance(fft_features.get("_attrs"), dict):
+            fft_features["_attrs"]["acquisition"] = acquisition_metadata
+
+    if vocoder:
+        from ..spectral import generate_vocoder_features
+
+        logger.info(f"Running Phase Vocoder peak extraction using channel {carrier_index} as carrier...")
+        eff_dt = (1.0 / float(sampling["fs"])) if (sampling is not None and sampling.get("fs")) else (
+            float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s) else 1.0
+        )
+        df_mhz = 1000.0 / (float(max(1, T)) * eff_dt)
+        nyq_mhz = 500.0 / eff_dt
+        f_min_v = float(min_freq_mhz) if min_freq_mhz is not None else max(df_mhz, float(max(1, cutoff_frequency_bin)) * df_mhz)
+        if max_freq_mhz is not None:
+            f_max_v = float(max_freq_mhz)
+        elif kwargs.get("max_bin") is not None:
+            f_max_v = min(nyq_mhz * 0.98, float(kwargs["max_bin"]) * df_mhz)
+        else:
+            f_max_v = nyq_mhz * 0.95
+        eff_detrend = kwargs.get("detrend_degree", auto_seg_kw.get("detrend_degree"))
+        eff_win_mode = kwargs.get("window_mode", auto_seg_kw.get("window_mode", "hann"))
+        voc_out = generate_vocoder_features(
+            image,
+            dt_s=eff_dt,
+            min_freq_mhz=f_min_v,
+            max_freq_mhz=max(f_min_v + df_mhz, f_max_v),
+            detrend_degree=int(eff_detrend if eff_detrend is not None else 1),
+            main_lobe_exclusion_bins=int(kwargs.get("main_lobe_exclusion_bins", 2)),
+            subwindow_frac=float(kwargs.get("subwindow_frac", 0.75)),
+            demodulate_envelope=bool(kwargs.get("demodulate_envelope", False)),
+            window_mode=eff_win_mode,
+            carrier_channel=int(carrier_index),
+            batch_size=kwargs.get("batch_size", "auto"),
+            device=kwargs.get("device"),
+            metadata=resolved_meta,
+            compensate_channel_delays=bool(kwargs.get("compensate_channel_delays", True)),
+            carrier_lock_outputs=True,
+        )
+        req_feats = kwargs.get("fft_features_to_process") or ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+        queried_fft_features = _vocoder_to_queried_fft_features(
+            voc_out,
+            fft_features_to_process=req_feats,
+            cutoff_frequency_bin=cutoff_frequency_bin,
+            carrier_index=int(carrier_index),
+            eff_sampling=sampling,
+            resolved_meta=resolved_meta,
+        )
+        if fft_features is not None and isinstance(fft_features.get("_attrs"), dict):
+            fft_features["_attrs"]["vocoder"] = True
+    else:
+        logger.info(f"Querying FFT features using channel {carrier_index} as carrier...")
+        queried_fft_features = query_fft_features(
+            fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs
+        )
 
     # --- Normalize input mask(s) to a dictionary ---
     if isinstance(masks, dict):

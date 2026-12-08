@@ -21,16 +21,14 @@ import numpy as np
 import pandas as pd
 
 from ..compartments import (
-    compute_spatial_coherence_and_geometry,
     segment_isofreq_objects,
     segment_oscillatory_foreground,
 )
-from ..io import load_image, save_dataframe_safely
+from ..io import discover_image_and_mask_pairs, load_image, load_masks_optional, save_dataframe_safely
 from ..manifolds import apply_manifold_demodulation, fit_reference_manifold
 from ..metadata import AcquisitionMetadata
 from ..registration import register_wave_safe
 from ..spectral import generate_vocoder_features
-from ._common import discover_image_and_mask_pairs, load_masks_optional
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +177,8 @@ def run_vocoder_atlas_workflow(
 
         fov_df = pd.DataFrame(fov_rows)
         if not fov_df.empty:
+            from .stemcell_manifold import compute_spatial_coherence_and_geometry
+
             fov_df = compute_spatial_coherence_and_geometry(
                 fov_df,
                 masks=lbl,

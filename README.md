@@ -8,7 +8,16 @@ Fast, PyTorch-accelerated digital signal processing, spectral restoration, and d
 
 ## Quick Start (Python API — Just Load & Transform)
 
-`cs.load_image()` returns a `CellStreamTensor`—an ordinary `torch.Tensor` with your microscope's `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`, `channel_names`, and turret/Z-sweep `channel_delays_s`) automatically attached and updated across slicing (`img[50:150]`, `img[::2]`, `img[:, [0, 2]]`) and downsampling. Pass it—or a `cs.open_stream(...)` / plain `torch.Tensor`—straight into any transform:
+`cs.load_image()` returns a `CellStreamTensor`—an ordinary `torch.Tensor` with your microscope's `AcquisitionMetadata` (`dt_s`, `fs_hz`, `voxel_um`, `channel_names`, and turret/Z-sweep `channel_delays_s`) automatically attached and updated across slicing (`img[:150]`, `img[150:]`, `img[::2]`, `img[:, [0, 2]]`) and downsampling.
+
+### The 4-Tool Student Compass
+
+| Tool | Best For | 1-Line Entry Point |
+| :--- | :--- | :--- |
+| **`cs.fft`** | Steady-state FM barcodes, sub-bin Phase Vocoder (`vocoder=True`), `(D, E)` stoichiometry profiling | `df = cs.fft.process_image_cellstreams(img, masks=None, vocoder=True)` |
+| **`cs.cwt`** | Fast stimulus-coupled signaling transients, Carrier-Weighted Spatial Lock-In, seam-safe `split_at` / pre-post dicts | `df = cs.cwt.process_cwt_image_cellstreams({"pre": pre, "post": post}, masks=tracks, carrier_channel=0, channel_outputs={0:["amp","freq"], 1:["lock_in"]})` |
+| **`cs.stft`** | Multi-hour sliding-window spectrograms & slow frequency drift | `df = cs.stft.process_stft_image_cellstreams(img, masks=tracks, n_fft=180, hop_length=30)` |
+| **`cs.phase`** | Intracellular wave velocity, topological phase defects, & FTLE streamlines | `vel = cs.phase.phase_velocity(cwt[0]["phase"])` |
 
 ```python
 import cellstream as cs
@@ -17,20 +26,26 @@ import cellstream as cs
 img = cs.load_image("experiment.nd2")
 img = cs.register_wave_safe(img)                             # auto-uses dt_s, keeps metadata
 
-# 2. FFT, CWT, STFT, or Vocoder in physical mHz (no manual sampling/scale/lag plumbing)
-fft = cs.fft.generate_fft_features(img, max_freq_mhz=80)
-q   = cs.fft.query_fft_features(fft, min_freq_mhz=10, carrier_index=0)  # Hz/mHz + turret-lag compensated!
+# 2. Sub-bin Phase Vocoder FFT (or classic CUDA batched FFT when vocoder=False)
+df_fft = cs.fft.process_image_cellstreams(img, masks=None, carrier_index=0, min_freq_mhz=10, max_freq_mhz=80, vocoder=True)
 
-cwt = cs.cwt.generate_cwt_image_cellstreams(
-    img, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65,
+# 3. Seam-safe stimulus-coupled CWT with Spatial Lock-In (no cross-jump wavelet bleed!)
+#    Use `split_at=150` (or `split_at="auto"`) for one movie, or `{"pre": pre, "post": post}` for separate files:
+df_cwt = cs.cwt.process_cwt_image_cellstreams(
+    img, masks=masks, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65,
     channel_outputs={0: ["amp", "freq"], 1: ["lock_in", "lock_in_phase"]},
+    split_at=150,
 )
+cs.plot_trace_kymograph(df_cwt, channel=1, feature="lock_in", split_at_s=150 * img.dt_s)
 
-# 3. Mask-free FM auto-segmentation (2D or 3D) without Cellpose
-masks = cs.segment_fm_barcodes(img, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65)
+# 4. Dynamic FM masks over time + lightweight 2D+T / 3D+T in-house FM tracking (custom masks/tracks always supported!)
+win_masks, win_info = cs.segment_fm_barcodes_timeseries(img, window_s=600, step_s=300)
+tracks, tracks_df   = cs.track_fm_barcodes(win_masks, win_info, expand_to_frames=len(img))
 ```
 
-*(Working with synthetic or custom arrays? Plain `torch.Tensor` and NumPy arrays pass cleanly into every function with zero boilerplate—metadata is always optional.)*
+*(Working with synthetic or custom arrays? Plain `torch.Tensor` and NumPy arrays pass cleanly into every function with zero boilerplate—metadata is always optional. External masks/tracks from Cellpose, Ultrack, or TrackMate are 100% first-class everywhere.)*
+
+> **Interactive Tutorials:** Ready-to-run executed Jupyter notebooks (with embedded plots on real 2D, pre/post signaling, 3D SPIM spheroid, and 22-hour live-cell datasets) live in [`TUTORIALS/`](TUTORIALS/README.md).
 
 ---
 

@@ -127,3 +127,347 @@ def map_data_onto_mask(mask, df, column):
     lut = torch.zeros(max_id + 1, dtype=values.dtype)
     lut[cell_ids] = values
     return lut[mask_cpu]
+
+
+def plot_fm_barcode(
+    freq_map,
+    z_map=None,
+    masks=None,
+    *,
+    z_thresh: float = 3.5,
+    carrier_channel: int = 0,
+    vmin=None,
+    vmax=None,
+    cmap: str = "turbo",
+    pixel_um=None,
+    scalebar_um=None,
+    title: str = "FM Barcode Map",
+    colorbar_label: str = "Frequency (mHz)",
+    contour_color: str = "white",
+    ax=None,
+    figsize=(6.5, 5.5),
+):
+    """
+    Render a 2D SNR-gated spatial FM-barcode map with optional cell-mask contours
+    and physical micron scale bar. Returns `(fig, ax)`.
+
+    Accepts either a 2D array/tensor `freq_map`, or a dictionary returned by
+    `segment_fm_barcodes(..., return_features=True)`, `generate_vocoder_features`,
+    or `query_fft_features`.
+    """
+    import numpy as np
+
+    if isinstance(freq_map, dict):
+        d = freq_map
+        f_raw = d.get("freq_mhz", d.get("frequencies_mhz"))
+        if f_raw is None:
+            raise ValueError("Input dict must contain 'freq_mhz' or 'frequencies_mhz'.")
+        if z_map is None:
+            z_map = d.get("z_score", d.get("queried_z_score"))
+        if pixel_um is None:
+            acq = (d.get("_attrs") or {}).get("acquisition") if isinstance(d.get("_attrs"), dict) else None
+            if isinstance(acq, dict) and isinstance(acq.get("voxel_um"), dict) and acq["voxel_um"].get("x"):
+                pixel_um = float(acq["voxel_um"]["x"])
+        freq_map = f_raw
+
+    f_arr = freq_map.detach().cpu().numpy() if isinstance(freq_map, torch.Tensor) else np.asarray(freq_map)
+    if f_arr.ndim == 3:
+        f_arr = f_arr[min(int(carrier_channel), f_arr.shape[0] - 1)]
+    f_arr = f_arr.astype(np.float32, copy=True)
+
+    if z_map is not None:
+        z_arr = z_map.detach().cpu().numpy() if isinstance(z_map, torch.Tensor) else np.asarray(z_map)
+        if z_arr.ndim == 3:
+            z_arr = z_arr[min(int(carrier_channel), z_arr.shape[0] - 1)]
+        f_arr[z_arr < float(z_thresh)] = np.nan
+
+    valid = np.isfinite(f_arr)
+    if vmin is None:
+        vmin = float(np.nanpercentile(f_arr[valid], 2.0)) if np.any(valid) else 0.0
+    if vmax is None:
+        vmax = float(np.nanpercentile(f_arr[valid], 98.0)) if np.any(valid) else 1.0
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.get_figure()
+
+    cm = plt.get_cmap(cmap).copy()
+    cm.set_bad(color="#14161a")
+    im = ax.imshow(f_arr, cmap=cm, vmin=vmin, vmax=vmax, interpolation="nearest")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=colorbar_label)
+
+    if masks is not None:
+        from skimage.segmentation import find_boundaries
+
+        m_arr = masks.detach().cpu().numpy() if isinstance(masks, torch.Tensor) else np.asarray(masks)
+        if m_arr.ndim == 3:
+            m_arr = m_arr[0]
+        bnd = find_boundaries(m_arr.astype(np.int32), mode="inner")
+        if np.any(bnd):
+            overlay = np.zeros((*bnd.shape, 4), dtype=np.float32)
+            from matplotlib.colors import to_rgba
+
+            rgba = to_rgba(contour_color, alpha=0.85)
+            overlay[bnd] = rgba
+            ax.imshow(overlay, interpolation="nearest")
+
+    if pixel_um is not None and float(pixel_um) > 0:
+        H, W = f_arr.shape
+        px_u = float(pixel_um)
+        fov_um = W * px_u
+        if scalebar_um is None:
+            for cand in (5, 10, 20, 25, 50, 100, 200, 500):
+                if cand <= 0.25 * fov_um:
+                    scalebar_um = cand
+            if scalebar_um is None:
+                scalebar_um = max(1.0, round(0.2 * fov_um))
+        bar_px = float(scalebar_um) / px_u
+        x1 = W - max(6.0, 0.05 * W)
+        x0 = max(4.0, x1 - bar_px)
+        y0 = H - max(6.0, 0.05 * H)
+        ax.plot([x0, x1], [y0, y0], color="white", lw=3.0, solid_capstyle="butt")
+        ax.text(
+            0.5 * (x0 + x1),
+            y0 - max(3.0, 0.025 * H),
+            f"{int(scalebar_um) if float(scalebar_um).is_integer() else scalebar_um} µm",
+            color="white",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+            fontweight="bold",
+        )
+
+    ax.set_title(title)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    return fig, ax
+
+
+def plot_trace_kymograph(
+    data,
+    time_s=None,
+    *,
+    channel=None,
+    feature=None,
+    value_col: str = "mean",
+    cell_col: str = "cell_id",
+    time_col=None,
+    exclude_background: bool = True,
+    sort_by: str = "post_mean",
+    split_at_s=None,
+    vmin=None,
+    vmax=None,
+    cmap: str = "magma",
+    title=None,
+    ylabel=None,
+    trace_color: str = "#1f77b4",
+    figsize=(8.0, 5.6),
+    axes=None,
+):
+    """
+    Plot a stacked single-cell kymograph heatmap (top) and population median +/- IQR
+    trace (bottom) from either a tidy `pandas.DataFrame` (from `cs.cwt` / `cs.stft` /
+    `extract_roi_timeseries`) or a 2D `(N_cells, T)` matrix. Returns `(fig, (ax_kymo, ax_trace))`.
+    """
+    import numpy as np
+    import pandas as pd
+
+    if isinstance(data, pd.DataFrame):
+        sub = data.copy()
+        if channel is not None and "channel" in sub.columns:
+            sub = sub[sub["channel"] == channel]
+        if feature is not None and "feature" in sub.columns:
+            sub = sub[sub["feature"] == feature]
+        if "filter_bank" in sub.columns and sub["filter_bank"].nunique() > 1:
+            sub = sub[sub["filter_bank"] == sub["filter_bank"].min()]
+        if exclude_background and cell_col in sub.columns and (sub[cell_col] == 0).any() and (sub[cell_col] > 0).any():
+            sub = sub[sub[cell_col] > 0]
+        if time_col is None:
+            time_col = "time_s" if "time_s" in sub.columns else "frame"
+        piv = sub.pivot_table(index=cell_col, columns=time_col, values=value_col, aggfunc="mean")
+        mat = piv.to_numpy(dtype=np.float64)
+        t_axis = piv.columns.to_numpy(dtype=np.float64) if time_s is None else np.asarray(time_s, dtype=np.float64)
+        x_label = "Time (s)" if (time_col == "time_s" or time_s is not None) else "Frame"
+        if ylabel is None:
+            ylabel = str(feature) if feature is not None else str(value_col)
+    else:
+        mat = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data, dtype=np.float64)
+        if mat.ndim == 1:
+            mat = mat[None, :]
+        T_len = mat.shape[1]
+        t_axis = np.arange(T_len, dtype=np.float64) if time_s is None else np.asarray(time_s, dtype=np.float64)
+        x_label = "Time (s)" if time_s is not None else "Frame"
+        if ylabel is None:
+            ylabel = "Amplitude"
+
+    n_cells, n_t = mat.shape
+    if n_cells > 1 and sort_by and str(sort_by).lower() not in ("none", "cell_id"):
+        sb = str(sort_by).lower()
+        with np.errstate(all="ignore"):
+            if sb == "post_mean" and split_at_s is not None:
+                post_m = t_axis >= float(split_at_s)
+                score = np.nanmean(mat[:, post_m], axis=1) if np.any(post_m) else np.nanmean(mat, axis=1)
+            elif sb == "post_mean":
+                score = np.nanmean(mat[:, n_t // 2 :], axis=1)
+            elif sb == "peak":
+                score = np.nanmax(mat, axis=1)
+            else:
+                score = np.nanmean(mat, axis=1)
+        order = np.argsort(np.nan_to_num(score, nan=-1e12))[::-1]
+        mat = mat[order]
+
+    if axes is None:
+        fig, (ax_k, ax_t) = plt.subplots(
+            2, 1, figsize=figsize, sharex=True, gridspec_kw={"height_ratios": [1.8, 1.0], "hspace": 0.08}
+        )
+    else:
+        ax_k, ax_t = axes
+        fig = ax_k.get_figure()
+
+    fin = mat[np.isfinite(mat)]
+    if vmin is None:
+        vmin = float(np.percentile(fin, 2.0)) if fin.size > 0 else 0.0
+    if vmax is None:
+        vmax = float(np.percentile(fin, 98.0)) if fin.size > 0 else 1.0
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+
+    cm = plt.get_cmap(cmap).copy()
+    cm.set_bad(color="#202226")
+    t0 = float(t_axis[0]) if len(t_axis) > 0 else 0.0
+    t1 = float(t_axis[-1]) if len(t_axis) > 0 else float(n_t)
+    im = ax_k.imshow(
+        mat,
+        aspect="auto",
+        cmap=cm,
+        vmin=vmin,
+        vmax=vmax,
+        extent=[t0, t1, n_cells, 0],
+        interpolation="nearest",
+    )
+    fig.colorbar(im, ax=[ax_k, ax_t], fraction=0.03, pad=0.02, label=ylabel)
+    ax_k.set_ylabel(f"Cells (n={n_cells})")
+    if title:
+        ax_k.set_title(title)
+
+    with np.errstate(all="ignore"):
+        med = np.nanmedian(mat, axis=0)
+        q25 = np.nanpercentile(mat, 25.0, axis=0)
+        q75 = np.nanpercentile(mat, 75.0, axis=0)
+
+    if n_cells <= 16:
+        for i in range(n_cells):
+            ax_t.plot(t_axis, mat[i], color=trace_color, alpha=0.22, lw=0.8)
+    ax_t.fill_between(t_axis, q25, q75, color=trace_color, alpha=0.28, label="IQR (25-75%)")
+    ax_t.plot(t_axis, med, color=trace_color, lw=2.0, label="Median")
+    ax_t.set_ylabel(ylabel)
+    ax_t.set_xlabel(x_label)
+    ax_t.grid(True, alpha=0.25)
+    ax_t.legend(loc="upper left", frameon=False, fontsize=8.5)
+
+    if split_at_s is not None:
+        for a in (ax_k, ax_t):
+            a.axvline(float(split_at_s), color="white" if a is ax_k else "#d62728", ls="--", lw=1.4, alpha=0.9)
+
+    return fig, (ax_k, ax_t)
+
+
+def plot_manifold_portrait(
+    df,
+    manifold=None,
+    *,
+    x_col=None,
+    y_col=None,
+    color_col=None,
+    cmap: str = "turbo",
+    vmin=None,
+    vmax=None,
+    show_contours: bool = True,
+    title=None,
+    xlabel=None,
+    ylabel=None,
+    colorbar_label=None,
+    point_size: float = 36.0,
+    ax=None,
+    figsize=(6.5, 5.4),
+):
+    """
+    Plot a 2D empirical reference manifold `(x_col, y_col) -> target` (when `manifold`
+    from `cs.manifolds.fit_reference_manifold` is provided) with single-cell scatter
+    overlay, or a 2D `(x_col, y_col)` phase/stoichiometry scatter portrait.
+    Returns `(fig, ax)`.
+    """
+    import numpy as np
+
+    if x_col is None:
+        x_col = manifold["x_col"] if isinstance(manifold, dict) and "x_col" in manifold else "D_mean"
+    if y_col is None:
+        y_col = manifold["y_col"] if isinstance(manifold, dict) and "y_col" in manifold else "E_mean"
+    if color_col is None:
+        color_col = manifold["target_col"] if isinstance(manifold, dict) and "target_col" in manifold else "freq_mhz_mean"
+
+    sub = df[[x_col, y_col, color_col]].dropna()
+    xv = sub[x_col].to_numpy(dtype=np.float64)
+    yv = sub[y_col].to_numpy(dtype=np.float64)
+    cv = sub[color_col].to_numpy(dtype=np.float64)
+
+    all_vals = [cv]
+    if isinstance(manifold, dict) and "grid" in manifold:
+        all_vals.append(np.asarray(manifold["grid"], dtype=np.float64).ravel())
+    cat = np.concatenate([v[np.isfinite(v)] for v in all_vals]) if any(len(v) > 0 for v in all_vals) else np.array([0.0, 1.0])
+    if vmin is None:
+        vmin = float(np.percentile(cat, 2.0)) if cat.size > 0 else 0.0
+    if vmax is None:
+        vmax = float(np.percentile(cat, 98.0)) if cat.size > 0 else 1.0
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize)
+    else:
+        fig = ax.get_figure()
+
+    mappable = None
+    if isinstance(manifold, dict) and "grid" in manifold:
+        grid = np.asarray(manifold["grid"], dtype=np.float64)
+        x0, x1 = manifold["x_bounds"]
+        y0, y1 = manifold["y_bounds"]
+        nb = grid.shape[0]
+        gx = np.linspace(x0, x1, nb)
+        gy = np.linspace(y0, y1, nb)
+        mappable = ax.imshow(
+            grid.T,
+            origin="lower",
+            aspect="auto",
+            extent=[x0, x1, y0, y1],
+            cmap=cmap,
+            vmin=vmin,
+            vmax=vmax,
+            alpha=0.82,
+        )
+        if show_contours and np.isfinite(grid).any() and float(np.nanstd(grid)) > 1e-6:
+            ax.contour(gx, gy, grid.T, levels=6, colors="white", linewidths=0.8, alpha=0.75)
+
+    sc = ax.scatter(
+        xv,
+        yv,
+        c=cv,
+        cmap=cmap,
+        vmin=vmin,
+        vmax=vmax,
+        s=point_size,
+        edgecolors="#111111",
+        linewidths=0.6,
+        zorder=3,
+    )
+    if mappable is None:
+        mappable = sc
+    fig.colorbar(mappable, ax=ax, fraction=0.046, pad=0.04, label=colorbar_label or color_col)
+    ax.set_xlabel(xlabel or x_col)
+    ax.set_ylabel(ylabel or y_col)
+    ax.set_title(title or f"{color_col} across ({x_col}, {y_col})")
+    ax.grid(True, alpha=0.2)
+    return fig, ax

@@ -1,7 +1,7 @@
 """
 cellstream.experimental
 
-Compatibility re-exports for time-series image registration utilities.
+Legacy compatibility shim for registration utilities (now in `cellstream.registration`).
 """
 
 from ..registration import register_and_transform_image_timeseries

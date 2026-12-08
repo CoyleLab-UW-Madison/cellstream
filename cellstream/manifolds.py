@@ -1,9 +1,13 @@
 """
 cellstream.manifolds
 
-Stoichiometry-to-frequency 2D reference manifold calibration, bimodal Otsu
-frequency cleaning, coupled nuclear-cytoplasmic limit-cycle isochrons, and
-5-state FM phase-portrait / Markov transition modeling.
+General empirical 2D `(x, y) -> target` reference manifold calibration and
+additive demodulation, 1D Otsu/MAD frequency trace despiking, and event-aligned
+trajectory averaging.
+
+(Assay-specific nuclear/cytoplasmic limit-cycle isochrons and 5-state FM Markov
+classifiers now live in `cellstream.workflows.wave_navigator` with compatibility
+wrappers retained below.)
 """
 
 from __future__ import annotations
@@ -217,76 +221,16 @@ def compute_coupled_limit_cycle_isochrons(
     cyto_freq: np.ndarray,
     n_phase_bins: int = 16,
 ) -> Dict[str, Any]:
-    """
-    Phase-bin paired nuclear and cytoplasmic `(amplitude, frequency)` limit cycles and
-    compute isochronal coupling struts `nuc_cycle - cyto_cycle`, amplitude tilt, and
-    see-saw fulcrum amplitude.
-    """
-    na = np.asarray(nuc_amp, dtype=np.float64)
-    nf = np.asarray(nuc_freq, dtype=np.float64)
-    ca = np.asarray(cyto_amp, dtype=np.float64)
-    cf = np.asarray(cyto_freq, dtype=np.float64)
+    """Compatibility wrapper forwarding to `cellstream.workflows.wave_navigator.compute_coupled_limit_cycle_isochrons`."""
+    from .workflows.wave_navigator import compute_coupled_limit_cycle_isochrons as _impl
 
-    valid = np.isfinite(na) & np.isfinite(nf) & np.isfinite(ca) & np.isfinite(cf)
-    nb = max(4, int(n_phase_bins))
-    edges = np.linspace(0.0, 2.0 * math.pi, nb + 1)
-    centers = 0.5 * (edges[:-1] + edges[1:])
-
-    if int(valid.sum()) < 3:
-        empty = np.full((nb, 2), np.nan, dtype=np.float64)
-        return {
-            "phi_centers": centers,
-            "nuc_cycle": empty,
-            "cyto_cycle": empty,
-            "struts": empty,
-            "strut_length": np.full(nb, np.nan),
-            "amp_tilt": np.full(nb, np.nan),
-            "freq_split_mhz": np.full(nb, np.nan),
-            "fulcrum_amp": np.full(nb, np.nan),
-        }
-
-    da = (na[valid] - np.mean(na[valid])) / max(float(np.std(na[valid])), 1e-6)
-    df_z = (nf[valid] - np.mean(nf[valid])) / max(float(np.std(nf[valid])), 1e-6)
-    phi = np.mod(np.arctan2(df_z, da), 2.0 * math.pi)
-
-    def _bin_series(val_1d: np.ndarray) -> np.ndarray:
-        out = np.full(nb, np.nan, dtype=np.float64)
-        for b in range(nb):
-            if b == nb - 1:
-                m = (phi >= edges[b]) & (phi <= edges[b + 1])
-            else:
-                m = (phi >= edges[b]) & (phi < edges[b + 1])
-            if np.any(m):
-                out[b] = float(np.mean(val_1d[m]))
-        good = np.isfinite(out)
-        if np.any(good) and not np.all(good):
-            g_x = centers[good]
-            g_y = out[good]
-            ext_x = np.concatenate([g_x - 2.0 * math.pi, g_x, g_x + 2.0 * math.pi])
-            ext_y = np.concatenate([g_y, g_y, g_y])
-            out = np.interp(centers, ext_x, ext_y)
-        return out
-
-    na_b = _bin_series(na[valid])
-    nf_b = _bin_series(nf[valid])
-    ca_b = _bin_series(ca[valid])
-    cf_b = _bin_series(cf[valid])
-
-    nuc_cycle = np.column_stack([na_b, nf_b])
-    cyto_cycle = np.column_stack([ca_b, cf_b])
-    struts = nuc_cycle - cyto_cycle
-    strut_len = np.hypot(struts[:, 0], struts[:, 1])
-
-    return {
-        "phi_centers": centers,
-        "nuc_cycle": nuc_cycle,
-        "cyto_cycle": cyto_cycle,
-        "struts": struts,
-        "strut_length": strut_len,
-        "amp_tilt": struts[:, 0],
-        "freq_split_mhz": struts[:, 1],
-        "fulcrum_amp": 0.5 * (na_b + ca_b),
-    }
+    return _impl(
+        nuc_amp=nuc_amp,
+        nuc_freq=nuc_freq,
+        cyto_amp=cyto_amp,
+        cyto_freq=cyto_freq,
+        n_phase_bins=n_phase_bins,
+    )
 
 
 def classify_fm_states_and_slow_mod(
@@ -297,87 +241,17 @@ def classify_fm_states_and_slow_mod(
     dt_min: float = 6.0,
     slow_band_period_min: Tuple[float, float] = (25.0, 130.0),
 ) -> Dict[str, Any]:
-    """
-    Measure slow frequency-modulation metrics and classify temporal windows into
-    five dynamical regimes:
-      - `0: Quiet`       — sub-threshold oscillatory amplitude
-      - `1: Phase1_Flat` — steady oscillation with low frequency drift
-      - `2: Phase2_Throb`— active frequency modulation / period variability
-      - `3: Phase3_Flash`— high-amplitude cytoplasmic translocation pulse
-      - `4: Phase4_Div`  — mitotic / cell-division window (`div_mask`)
-    """
-    f_arr = np.asarray(freq_mhz, dtype=np.float64)
-    na = np.asarray(nuc_amp, dtype=np.float64)
-    T = len(f_arr)
+    """Compatibility wrapper forwarding to `cellstream.workflows.wave_navigator.classify_fm_states_and_slow_mod`."""
+    from .workflows.wave_navigator import classify_fm_states_and_slow_mod as _impl
 
-    states = np.zeros(T, dtype=np.int32)
-    amp_pos = na[np.isfinite(na) & (na > 0)]
-    amp_thr = 0.20 * float(np.median(amp_pos)) if len(amp_pos) > 0 else 0.0
-    osc_mask = np.isfinite(f_arr) & np.isfinite(na) & (na >= amp_thr)
-
-    states[osc_mask] = 1  # Phase1_Flat
-
-    # Phase2_Throb via rolling frequency variability
-    if np.any(osc_mask):
-        f_interp = np.interp(np.arange(T), np.where(osc_mask)[0], f_arr[osc_mask])
-        loc_med = ndi.median_filter(f_interp, size=min(5, max(3, T // 3 | 1)), mode="nearest")
-        loc_dev = ndi.uniform_filter1d(np.abs(f_interp - loc_med), size=max(3, min(5, T // 3)), mode="nearest")
-        throb_thr = max(0.6, float(np.percentile(loc_dev[osc_mask], 65.0)) * 0.9)
-        states[osc_mask & (loc_dev >= throb_thr)] = 2
-
-    if cyto_amp is not None:
-        ca = np.asarray(cyto_amp, dtype=np.float64)
-        ca_v = ca[np.isfinite(ca)]
-        if len(ca_v) >= 4:
-            flash_thr = float(np.median(ca_v) + 1.5 * max(np.std(ca_v), 1e-6))
-            states[np.isfinite(ca) & (ca >= flash_thr)] = 3
-
-    if div_mask is not None:
-        dm = np.asarray(div_mask, dtype=bool)
-        states[dm] = 4
-
-    # 5x5 Markov state transition matrix
-    trans = np.zeros((5, 5), dtype=np.float64)
-    for t in range(T - 1):
-        trans[states[t], states[t + 1]] += 1.0
-    row_sums = trans.sum(axis=1, keepdims=True)
-    trans_probs = np.where(row_sums > 0, trans / np.maximum(row_sums, 1.0), 0.0)
-
-    # Intranuclear slow modulation FFT on detrended active frequencies
-    slow_period_min = np.nan
-    slow_power_frac = 0.0
-    slow_peak_snr = 0.0
-    if int(osc_mask.sum()) >= 8 and float(dt_min) > 0:
-        idx_o = np.where(osc_mask)[0]
-        f_sub = np.interp(np.arange(int(idx_o[0]), int(idx_o[-1]) + 1), idx_o, f_arr[idx_o])
-        f_det = f_sub - np.polyval(np.polyfit(np.arange(len(f_sub)), f_sub, 1), np.arange(len(f_sub)))
-        L_s = len(f_det)
-        win = np.hanning(L_s)
-        spec = np.abs(np.fft.rfft(f_det * win, n=max(64, 4 * L_s))) ** 2
-        freqs_cpm = np.fft.rfftfreq(max(64, 4 * L_s), d=float(dt_min))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            periods = np.where(freqs_cpm > 0, 1.0 / freqs_cpm, np.inf)
-        p_lo, p_hi = float(slow_band_period_min[0]), float(slow_band_period_min[1])
-        band = (periods >= p_lo) & (periods <= p_hi)
-        tot_p = float(np.sum(spec[1:]))
-        if np.any(band) and tot_p > 1e-12:
-            b_idx = np.where(band)[0]
-            pk_i = b_idx[int(np.argmax(spec[b_idx]))]
-            slow_period_min = float(periods[pk_i])
-            slow_power_frac = float(np.sum(spec[b_idx]) / tot_p)
-            bg = spec[1:]
-            slow_peak_snr = float(spec[pk_i] / max(float(np.median(bg)), 1e-12))
-
-    state_labels = ["Quiet", "Phase1_Flat", "Phase2_Throb", "Phase3_Flash", "Phase4_Div"]
-    return {
-        "states": states,
-        "state_labels": state_labels,
-        "transition_matrix": trans_probs,
-        "transition_counts": trans,
-        "slow_period_min": slow_period_min,
-        "slow_power_frac": slow_power_frac,
-        "slow_peak_snr": slow_peak_snr,
-    }
+    return _impl(
+        freq_mhz=freq_mhz,
+        nuc_amp=nuc_amp,
+        cyto_amp=cyto_amp,
+        div_mask=div_mask,
+        dt_min=dt_min,
+        slow_band_period_min=slow_band_period_min,
+    )
 
 
 def phase_warp_event_trajectories(

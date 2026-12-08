@@ -197,58 +197,10 @@ def build_epochs_from_pulses(
 
 
 def rasterize_dmd_rois(dmd_rois: Sequence[Dict[str, Any]], height: int, width: int) -> np.ndarray:
-    """
-    Rasterize Nikon `StimulationROI` parameter dicts on a `(height, width)` grid
-    using normalized `[-1, 1]` Y-down coordinates.
-    """
-    mask = np.zeros((int(height), int(width)), dtype=bool)
-    if not dmd_rois or height <= 0 or width <= 0:
-        return mask
+    """Compatibility wrapper forwarding to `cellstream.workflows.opto_triage.rasterize_dmd_rois`."""
+    from .workflows.opto_triage import rasterize_dmd_rois as _impl
 
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-    for r in dmd_rois:
-        cx = (float(r.get("centerX", 0.0)) + 1.0) * 0.5 * width
-        cy = (float(r.get("centerY", 0.0)) + 1.0) * 0.5 * height
-        rx = max(0.5, float(r.get("sizeX", 0.0)) * 0.25 * width)
-        ry = max(0.5, float(r.get("sizeY", 0.0)) * 0.25 * height)
-        dx = xx - cx
-        dy = yy - cy
-        rot = float(r.get("rotationZ", 0.0) or 0.0)
-        if abs(rot) > 1e-6:
-            c, s = math.cos(rot), math.sin(rot)
-            dx_r = c * dx + s * dy
-            dy_r = -s * dx + c * dy
-        else:
-            dx_r, dy_r = dx, dy
-
-        st = str(r.get("shapeType", "Rectangle"))
-        if st in ("Rectangle", "Square"):
-            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
-        elif st in ("Circle", "Ellipse"):
-            m = ((dx_r / rx) ** 2 + (dy_r / ry) ** 2) <= 1.0
-        elif st == "Ring":
-            r2 = (dx_r / rx) ** 2 + (dy_r / ry) ** 2
-            ratio = r.get("innerToOuterRatio")
-            if ratio is not None and 0.0 < float(ratio) < 1.0:
-                m = (r2 <= 1.0) & (r2 >= (float(ratio) ** 2))
-            else:
-                m = r2 <= 1.0
-        elif st in ("Polygon", "Bezier") and r.get("basePoints"):
-            from matplotlib.path import Path as MplPath
-
-            pts = np.asarray(r["basePoints"], dtype=np.float32)
-            if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] >= 2:
-                poly_px = np.column_stack(
-                    [(pts[:, 0] + 1.0) * 0.5 * width, (pts[:, 1] + 1.0) * 0.5 * height]
-                )
-                grid_pts = np.column_stack([xx.ravel(), yy.ravel()])
-                m = MplPath(poly_px).contains_points(grid_pts).reshape(height, width)
-            else:
-                m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
-        else:
-            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
-        mask |= m
-    return mask
+    return _impl(dmd_rois=dmd_rois, height=height, width=width)
 
 
 @dataclass

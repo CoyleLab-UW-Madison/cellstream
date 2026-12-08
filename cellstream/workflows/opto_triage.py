@@ -14,21 +14,116 @@ Optogenetic DMD stimulation response and triage workflow:
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import torch
+from scipy import ndimage as ndi
 
-from ..compartments import partition_dmd_zones, segment_oscillatory_foreground
-from ..io import open_stream, save_dataframe_safely
-from ..metadata import rasterize_dmd_rois
+from ..compartments import segment_oscillatory_foreground
+from ..io import discover_image_and_mask_pairs, load_masks_optional, open_stream, save_dataframe_safely
 from ..registration import register_wave_safe
 from ..spectral import generate_vocoder_features
-from ._common import discover_image_and_mask_pairs, load_masks_optional
 
 logger = logging.getLogger(__name__)
+
+
+def rasterize_dmd_rois(dmd_rois: Sequence[Dict[str, Any]], height: int, width: int) -> np.ndarray:
+    """
+    Rasterize Nikon `StimulationROI` parameter dicts on a `(height, width)` grid
+    using normalized `[-1, 1]` Y-down coordinates.
+    """
+    mask = np.zeros((int(height), int(width)), dtype=bool)
+    if not dmd_rois or height <= 0 or width <= 0:
+        return mask
+
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    for r in dmd_rois:
+        cx = (float(r.get("centerX", 0.0)) + 1.0) * 0.5 * width
+        cy = (float(r.get("centerY", 0.0)) + 1.0) * 0.5 * height
+        rx = max(0.5, float(r.get("sizeX", 0.0)) * 0.25 * width)
+        ry = max(0.5, float(r.get("sizeY", 0.0)) * 0.25 * height)
+        dx = xx - cx
+        dy = yy - cy
+        rot = float(r.get("rotationZ", 0.0) or 0.0)
+        if abs(rot) > 1e-6:
+            c, s = math.cos(rot), math.sin(rot)
+            dx_r = c * dx + s * dy
+            dy_r = -s * dx + c * dy
+        else:
+            dx_r, dy_r = dx, dy
+
+        st = str(r.get("shapeType", "Rectangle"))
+        if st in ("Rectangle", "Square"):
+            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        elif st in ("Circle", "Ellipse"):
+            m = ((dx_r / rx) ** 2 + (dy_r / ry) ** 2) <= 1.0
+        elif st == "Ring":
+            r2 = (dx_r / rx) ** 2 + (dy_r / ry) ** 2
+            ratio = r.get("innerToOuterRatio")
+            if ratio is not None and 0.0 < float(ratio) < 1.0:
+                m = (r2 <= 1.0) & (r2 >= (float(ratio) ** 2))
+            else:
+                m = r2 <= 1.0
+        elif st in ("Polygon", "Bezier") and r.get("basePoints"):
+            from matplotlib.path import Path as MplPath
+
+            pts = np.asarray(r["basePoints"], dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] >= 2:
+                poly_px = np.column_stack(
+                    [(pts[:, 0] + 1.0) * 0.5 * width, (pts[:, 1] + 1.0) * 0.5 * height]
+                )
+                grid_pts = np.column_stack([xx.ravel(), yy.ravel()])
+                m = MplPath(poly_px).contains_points(grid_pts).reshape(height, width)
+            else:
+                m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        else:
+            m = (np.abs(dx_r) <= rx) & (np.abs(dy_r) <= ry)
+        mask |= m
+    return mask
+
+
+def partition_dmd_zones(
+    label_mask: Union[np.ndarray, torch.Tensor],
+    dmd_roi_mask: Union[np.ndarray, torch.Tensor],
+    guard_dilation_px: int = 8,
+) -> Dict[str, Any]:
+    """
+    Partition labeled objects relative to a boolean DMD stimulation mask into:
+    - `in_roi`: stimulated cell pixels inside `dmd_roi_mask`
+    - `out_roi`: unstimulated parts of stimulated cells outside `dilated_roi`
+    - `dark_control`: completely unstimulated cells outside `dilated_roi`
+    """
+    lbl = label_mask.detach().cpu().numpy() if isinstance(label_mask, torch.Tensor) else np.asarray(label_mask)
+    roi = dmd_roi_mask.detach().cpu().numpy() if isinstance(dmd_roi_mask, torch.Tensor) else np.asarray(dmd_roi_mask)
+    roi_b = roi.astype(bool)
+
+    if int(guard_dilation_px) > 0:
+        dilated_roi = ndi.binary_dilation(roi_b, iterations=int(guard_dilation_px))
+    else:
+        dilated_roi = roi_b
+
+    all_ids = [int(x) for x in np.unique(lbl) if int(x) > 0]
+    stim_ids = sorted(int(x) for x in np.unique(lbl[roi_b]) if int(x) > 0)
+    touched_dilated = set(int(x) for x in np.unique(lbl[dilated_roi]) if int(x) > 0)
+    dark_ids = [cid for cid in all_ids if cid not in touched_dilated]
+
+    stim_cell_mask = np.isin(lbl, stim_ids) if stim_ids else np.zeros_like(roi_b, dtype=bool)
+    in_roi = (lbl > 0) & roi_b
+    out_roi = stim_cell_mask & (~dilated_roi)
+    dark_control = np.isin(lbl, dark_ids) if dark_ids else ((lbl > 0) & (~dilated_roi) & (~stim_cell_mask))
+
+    return {
+        "in_roi": in_roi,
+        "out_roi": out_roi,
+        "dark_control": dark_control,
+        "dilated_roi": dilated_roi,
+        "stim_cell_ids": stim_ids,
+        "dark_cell_ids": dark_ids,
+    }
 
 
 def _zone_stats(

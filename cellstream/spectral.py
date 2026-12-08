@@ -185,6 +185,7 @@ def generate_vocoder_features(
     device: Optional[str] = None,
     metadata: Optional[Any] = None,
     compensate_channel_delays: bool = True,
+    carrier_lock_outputs: bool = False,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -231,6 +232,7 @@ def generate_vocoder_features(
                 device=device,
                 metadata=resolved_meta,
                 compensate_channel_delays=compensate_channel_delays,
+                carrier_lock_outputs=carrier_lock_outputs,
             )
             for z in range(Z)
         ]
@@ -315,6 +317,12 @@ def generate_vocoder_features(
     osc_to_trend = torch.zeros((C, n_pix), dtype=torch.float32)
     floater_valid = torch.zeros((C, n_pix), dtype=torch.bool)
     peak_bin_out = torch.zeros((C, n_pix), dtype=torch.int64)
+    car_idx = min(max(0, int(carrier_channel)), C - 1)
+    if carrier_lock_outputs:
+        amp_phys_locked = torch.zeros((C, n_pix), dtype=torch.float32)
+        norm_amp_locked = torch.zeros((C, n_pix), dtype=torch.float32)
+        z_score_locked = torch.zeros((C, n_pix), dtype=torch.float32)
+        phase_locked = torch.zeros((C, n_pix), dtype=torch.float32)
 
     for s in tqdm(range(0, n_pix, bs), desc="Vocoder batches", leave=False, disable=(n_pix <= bs)):
         e = min(s + bs, n_pix)
@@ -466,13 +474,27 @@ def generate_vocoder_features(
         floater_valid[:, s:e] = f_valid.cpu()
         peak_bin_out[:, s:e] = pk_bin.cpu()
 
+        if carrier_lock_outputs:
+            car_pk_idx = pk_bin[car_idx : car_idx + 1].expand(C, -1).unsqueeze(0)  # (1, C, B)
+            lk_cpx = torch.gather(fft_full, 0, car_pk_idx).squeeze(0)
+            lk_mag = lk_cpx.abs()
+            lk_amp = (2.0 * lk_mag) / (float(T) * win_mean)
+            lk_norm = lk_mag / (mag_full.sum(dim=0) + 1e-12)
+            lk_ph = torch.angle(lk_cpx)
+            # Evaluate locked-bin z-score against each channel's own background floor
+            lk_z = (lk_mag - bg_mean) / (bg_std + 1e-8)
+            lk_z = torch.where(flat_px, torch.zeros_like(lk_z), lk_z)
+            amp_phys_locked[:, s:e] = lk_amp.cpu()
+            norm_amp_locked[:, s:e] = lk_norm.cpu()
+            z_score_locked[:, s:e] = lk_z.cpu()
+            phase_locked[:, s:e] = lk_ph.cpu()
+
     # Reshape back to (C, Z, H, W) when keep_3d else (C, H, W)
     out_shape = (C, *spatial_shape)
     freq_out = freq_mhz.reshape(out_shape)
     phase_out = phase_rad.reshape(out_shape)
     pk_out = peak_bin_out.reshape(out_shape)
 
-    car_idx = min(max(0, int(carrier_channel)), C - 1)
     dphi = phase_out - phase_out[car_idx : car_idx + 1]
     if channel_delays_s is not None and len(channel_delays_s) >= C:
         view_shape = (C, *([1] * len(spatial_shape)))
@@ -501,7 +523,7 @@ def generate_vocoder_features(
     if keep_3d:
         attrs["spatial_shape"] = [Z_dim, H, W]
 
-    return {
+    out_dict: Dict[str, Any] = {
         "freq_mhz": freq_out,
         "z_score": z_score.reshape(out_shape),
         "r_pow": r_pow.reshape(out_shape),
@@ -517,6 +539,20 @@ def generate_vocoder_features(
         "peak_bin": pk_out,
         "_attrs": attrs,
     }
+    if carrier_lock_outputs:
+        ph_lk = phase_locked.reshape(out_shape)
+        dphi_lk = ph_lk - ph_lk[car_idx : car_idx + 1]
+        if channel_delays_s is not None and len(channel_delays_s) >= C:
+            view_shape = (C, *([1] * len(spatial_shape)))
+            delays = torch.as_tensor(list(channel_delays_s[:C]), dtype=torch.float32).view(view_shape)
+            rel_delay = delays - delays[car_idx : car_idx + 1]
+            car_freq_hz = freq_out[car_idx : car_idx + 1] / 1000.0
+            dphi_lk = dphi_lk - 2.0 * math.pi * car_freq_hz * rel_delay
+        out_dict["amp_phys_locked"] = amp_phys_locked.reshape(out_shape)
+        out_dict["norm_amp_locked"] = norm_amp_locked.reshape(out_shape)
+        out_dict["z_score_locked"] = z_score_locked.reshape(out_shape)
+        out_dict["phase_diff_locked"] = (dphi_lk % (2.0 * math.pi)).abs()
+    return out_dict
 
 
 def detect_perturbation_gap(
@@ -573,136 +609,22 @@ def compute_piecewise_coupled_cwt(
     morlet_w: float = 6.0,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Compute split-segment analytic Morlet CWT across clean temporal segments (never
-    blurring across stimulation/pipetting gaps), extract the carrier instantaneous
-    frequency ridge, and compute delay-compensated cross-channel complex coupling,
-    including signed in-phase lock-in amplitude `|W_ch| * cos(dphi_corr)`.
-    """
-    tr = torch.as_tensor(np.asarray(cell_traces) if not isinstance(cell_traces, torch.Tensor) else cell_traces).float()
-    if tr.dim() == 2:
-        tr = tr.unsqueeze(1)
-    elif tr.dim() != 3:
-        raise ValueError(f"Expected cell_traces of shape (N_cells, C, T) or (N_cells, T), got {tuple(tr.shape)}")
+    """Compatibility wrapper forwarding to `cellstream.workflows.coupling.compute_piecewise_coupled_cwt`."""
+    from .workflows.coupling import compute_piecewise_coupled_cwt as _impl
 
-    N, C, T = tr.shape
-    dt_val = float(dt_s)
-    car_idx = min(max(0, int(carrier_channel)), C - 1)
-    if signal_channels is None:
-        sig_chs = [c for c in range(C) if c != car_idx]
-        if not sig_chs:
-            sig_chs = [car_idx]
-    else:
-        sig_chs = [int(c) for c in signal_channels]
-
-    dev = torch.device(device) if device is not None else tr.device
-    freqs_mhz = np.geomspace(float(min_freq_mhz), float(max_freq_mhz), int(num_scales), dtype=np.float64)
-    freqs_hz = freqs_mhz / 1000.0
-    omegas_0 = 2.0 * math.pi * freqs_hz * dt_val
-    scales = float(morlet_w) / np.maximum(omegas_0, 1e-8)
-
-    if segments is None:
-        seg_list = [(0, T)]
-    else:
-        seg_list = [(max(0, int(a)), min(T, int(b))) for a, b in segments if int(b) > int(a)]
-        if not seg_list:
-            seg_list = [(0, T)]
-
-    artifact_mask = np.ones(T, dtype=bool)
-    car_amp = np.full((N, T), np.nan, dtype=np.float32)
-    car_freq_mhz = np.full((N, T), np.nan, dtype=np.float32)
-    car_phase = np.full((N, T), np.nan, dtype=np.float32)
-
-    amp_mag = {ch: np.full((N, T), np.nan, dtype=np.float32) for ch in sig_chs}
-    amp_in_phase = {ch: np.full((N, T), np.nan, dtype=np.float32) for ch in sig_chs}
-    amp_quad = {ch: np.full((N, T), np.nan, dtype=np.float32) for ch in sig_chs}
-    dphi_rad = {ch: np.full((N, T), np.nan, dtype=np.float32) for ch in sig_chs}
-
-    delays = list(channel_delays_s) if channel_delays_s is not None else [0.0] * C
-    car_delay = float(delays[car_idx]) if car_idx < len(delays) else 0.0
-
-    for s0, s1 in seg_list:
-        L_seg = s1 - s0
-        if L_seg < 4:
-            continue
-        artifact_mask[s0:s1] = False
-
-        seg_t = tr[:, :, s0:s1].to(dev)  # (N, C, L_seg)
-        # Detrend along time axis (dim=-1 via permute)
-        seg_det = orthonormal_poly_detrend(seg_t.permute(2, 0, 1), degree=1).permute(1, 2, 0)
-
-        pad = min(L_seg - 1, max(4, L_seg // 2))
-        seg_pad = F.pad(seg_det, (pad, pad), mode="reflect")
-        L_pad = seg_pad.shape[-1]
-
-        fft_x = torch.fft.fft(seg_pad, dim=-1)  # (N, C, L_pad)
-        omega = torch.fft.fftfreq(L_pad, d=1.0, device=dev) * (2.0 * math.pi)
-        pos_mask = (omega > 0).float()
-
-        s_t = torch.as_tensor(scales, dtype=torch.float32, device=dev).view(-1, 1)  # (K, 1)
-        psi = 2.0 * pos_mask.view(1, -1) * torch.exp(-0.5 * (s_t * omega.view(1, -1) - float(morlet_w)) ** 2)
-        # W: (N, C, K, L_pad)
-        w_full = torch.fft.ifft(fft_x.unsqueeze(2) * psi.view(1, 1, len(scales), L_pad), dim=-1) * 0.5
-        w_seg = w_full[..., pad : pad + L_seg]  # (N, C, K, L_seg)
-
-        w_car = w_seg[:, car_idx, :, :]  # (N, K, L_seg)
-        mag_car = w_car.abs()
-        k_star = torch.argmax(mag_car, dim=1)  # (N, L_seg)
-
-        k_g = k_star.unsqueeze(1)  # (N, 1, L_seg)
-        u_car = torch.gather(w_car, 1, k_g).squeeze(1)  # (N, L_seg)
-
-        f_pk_mhz_t = torch.as_tensor(freqs_mhz, dtype=torch.float32, device=dev)[k_star]
-        car_amp[:, s0:s1] = u_car.abs().cpu().numpy()
-        car_freq_mhz[:, s0:s1] = f_pk_mhz_t.cpu().numpy()
-        car_phase[:, s0:s1] = torch.angle(u_car).cpu().numpy()
-
-        f_pk_hz_t = f_pk_mhz_t / 1000.0
-        for ch in sig_chs:
-            w_ch = torch.gather(w_seg[:, ch, :, :], 1, k_g).squeeze(1)
-            mag = w_ch.abs()
-            dphi = torch.angle(w_ch * torch.conj(u_car))
-            ch_delay = float(delays[ch]) if ch < len(delays) else 0.0
-            rel_delay = ch_delay - car_delay
-            if abs(rel_delay) > 1e-9:
-                dphi = dphi - 2.0 * math.pi * f_pk_hz_t * rel_delay
-            dphi = torch.atan2(torch.sin(dphi), torch.cos(dphi))
-
-            amp_mag[ch][:, s0:s1] = mag.cpu().numpy()
-            amp_in_phase[ch][:, s0:s1] = (mag * torch.cos(dphi)).cpu().numpy()
-            amp_quad[ch][:, s0:s1] = (mag * torch.sin(dphi)).cpu().numpy()
-            dphi_rad[ch][:, s0:s1] = dphi.cpu().numpy()
-
-    return {
-        "dt_s": dt_val,
-        "freqs_mhz": freqs_mhz,
-        "segments": seg_list,
-        "artifact_mask": artifact_mask,
-        "carrier_channel": car_idx,
-        "signal_channels": sig_chs,
-        "carrier_amp": car_amp,
-        "carrier_freq_mhz": car_freq_mhz,
-        "carrier_phase": car_phase,
-        "amp_mag": amp_mag,
-        "amp_in_phase": amp_in_phase,
-        "amp_quad": amp_quad,
-        "dphi_rad": dphi_rad,
-    }
-
-
-def _first_run_ge(mask_1d: np.ndarray, min_run: int) -> Optional[int]:
-    cur = 0
-    start = 0
-    for i, val in enumerate(mask_1d):
-        if val:
-            if cur == 0:
-                start = i
-            cur += 1
-            if cur >= min_run:
-                return start
-        else:
-            cur = 0
-    return None
+    return _impl(
+        cell_traces=cell_traces,
+        dt_s=dt_s,
+        segments=segments,
+        carrier_channel=carrier_channel,
+        signal_channels=signal_channels,
+        channel_delays_s=channel_delays_s,
+        min_freq_mhz=min_freq_mhz,
+        max_freq_mhz=max_freq_mhz,
+        num_scales=num_scales,
+        morlet_w=morlet_w,
+        device=device,
+    )
 
 
 def quantify_net_coupling_and_responders(
@@ -715,137 +637,19 @@ def quantify_net_coupling_and_responders(
     fp_alpha: float = 0.02,
     min_run_frames: int = 4,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """
-    Perform additive `NONOSC` noise-floor subtraction, baseline-subtracted net
-    coupling (`dk_net`), and control-calibrated multi-tier responder classification.
-    """
-    car_amp = cwt_out["carrier_amp"]  # (N, T)
-    sig_chs = list(cwt_out["signal_channels"])
-    dt_val = float(dt_s if dt_s is not None else cwt_out.get("dt_s", 1.0))
-    N, T = car_amp.shape
+    """Compatibility wrapper forwarding to `cellstream.workflows.coupling.quantify_net_coupling_and_responders`."""
+    from .workflows.coupling import quantify_net_coupling_and_responders as _impl
 
-    pre_car_med = np.nanmedian(car_amp[:, pre_slice], axis=1)
-    post_car_med = np.nanmedian(car_amp[:, post_slice], axis=1)
-    all_car_med = np.nanmedian(car_amp, axis=1)
-
-    if carrier_min_amp is None:
-        med_pop = float(np.nanmedian(all_car_med))
-        c_gate = max(1e-6, 0.15 * med_pop)
-    else:
-        c_gate = float(carrier_min_amp)
-
-    is_nonosc = (~np.isfinite(all_car_med)) | (pre_car_med < c_gate)
-    is_car_stop = (~is_nonosc) & (post_car_med < 0.25 * np.maximum(pre_car_med, 1e-6))
-
-    c_floor = max(1e-6, float(np.nanpercentile(car_amp[np.isfinite(car_amp)], 10.0)) if np.any(np.isfinite(car_amp)) else 1e-6)
-    c_floor = max(c_floor, 0.20 * float(np.nanmedian(pre_car_med[~is_nonosc])) if np.any(~is_nonosc) else c_floor)
-
-    k_net_all: Dict[int, np.ndarray] = {}
-    dk_net_all: Dict[int, np.ndarray] = {}
-    noise_floors: Dict[int, np.ndarray] = {}
-    thresholds: Dict[int, float] = {}
-    resp_calls: Dict[int, np.ndarray] = {}
-    peak_dk: Dict[int, np.ndarray] = {}
-    sust_dk: Dict[int, np.ndarray] = {}
-    onset_s_map: Dict[int, np.ndarray] = {}
-    coherence_map: Dict[int, np.ndarray] = {}
-
-    ctrl_mask = np.asarray(is_control_cell, dtype=bool) if is_control_cell is not None else np.zeros(N, dtype=bool)
-
-    for ch in sig_chs:
-        a_par = cwt_out["amp_in_phase"][ch]  # (N, T)
-        nf = np.zeros(T, dtype=np.float32)
-        if np.any(is_nonosc):
-            sub_nf = a_par[is_nonosc]
-            valid_cols = np.any(np.isfinite(sub_nf), axis=0)
-            if np.any(valid_cols):
-                nf[valid_cols] = np.nanmedian(sub_nf[:, valid_cols], axis=0)
-        noise_floors[ch] = nf
-
-        k_net = (a_par - nf.reshape(1, T)) / np.maximum(car_amp, c_floor)
-        pre_base = np.nanmedian(k_net[:, pre_slice], axis=1, keepdims=True)
-        dk_net = k_net - pre_base
-        k_net_all[ch] = k_net
-        dk_net_all[ch] = dk_net
-
-        post_dk = dk_net[:, post_slice]
-        pre_dk = dk_net[:, pre_slice]
-
-        pk_vals = np.nanmax(post_dk, axis=1)
-        su_vals = np.nanmedian(post_dk, axis=1)
-        peak_dk[ch] = pk_vals
-        sust_dk[ch] = su_vals
-
-        dphi_ch = cwt_out["dphi_rad"][ch]
-        post_dphi = dphi_ch[:, post_slice]
-        coh = np.sqrt(np.nanmean(np.cos(post_dphi), axis=1) ** 2 + np.nanmean(np.sin(post_dphi), axis=1) ** 2)
-        coherence_map[ch] = np.nan_to_num(coh, nan=0.0)
-
-        ctrl_active = ctrl_mask & (~is_nonosc) & np.isfinite(pk_vals)
-        if int(ctrl_active.sum()) >= 3:
-            thresh = float(np.nanquantile(pk_vals[ctrl_active], max(0.5, 1.0 - float(fp_alpha))))
-        else:
-            active_pre = pre_dk[~is_nonosc] if np.any(~is_nonosc) else pre_dk
-            med_pre = float(np.nanmedian(active_pre)) if np.any(np.isfinite(active_pre)) else 0.0
-            mad_pre = float(np.nanmedian(np.abs(active_pre - med_pre))) * 1.4826 if np.any(np.isfinite(active_pre)) else 0.05
-            thresh = max(0.08, med_pre + 4.5 * max(mad_pre, 0.02))
-        thresholds[ch] = thresh
-
-        post_start = 0 if post_slice.start is None else int(post_slice.start)
-        resp = np.zeros(N, dtype=bool)
-        ons = np.full(N, np.nan, dtype=np.float32)
-        for i in range(N):
-            if is_nonosc[i] or is_car_stop[i]:
-                continue
-            hit = np.nan_to_num(post_dk[i] > thresh, nan=False)
-            idx0 = _first_run_ge(hit, min_run=min(int(min_run_frames), max(1, post_dk.shape[1] // 2)))
-            if idx0 is not None:
-                resp[i] = True
-                ons[i] = float(post_start + idx0) * dt_val
-        resp_calls[ch] = resp
-        onset_s_map[ch] = ons
-
-    rows: List[Dict[str, Any]] = []
-    for i in range(N):
-        if is_nonosc[i]:
-            rclass = "NONOSC"
-        elif is_car_stop[i]:
-            rclass = "CARRIER_STOP"
-        else:
-            active_chs = [ch for ch in sig_chs if resp_calls[ch][i]]
-            if len(active_chs) >= 2:
-                rclass = "DUAL_RESPONDER"
-            elif len(active_chs) == 1:
-                rclass = f"CH{active_chs[0]}_RESPONDER"
-            else:
-                rclass = "NONRESP"
-
-        row: Dict[str, Any] = {
-            "cell_idx": int(i),
-            "is_control": bool(ctrl_mask[i]),
-            "pre_carrier_amp_med": float(pre_car_med[i]),
-            "post_carrier_amp_med": float(post_car_med[i]),
-            "responder_class": rclass,
-        }
-        for ch in sig_chs:
-            row[f"ch{ch}_peak_dk"] = float(peak_dk[ch][i])
-            row[f"ch{ch}_sustained_dk"] = float(sust_dk[ch][i])
-            row[f"ch{ch}_onset_s"] = float(onset_s_map[ch][i]) if np.isfinite(onset_s_map[ch][i]) else np.nan
-            row[f"ch{ch}_coherence_r"] = float(coherence_map[ch][i])
-            row[f"ch{ch}_responder"] = bool(resp_calls[ch][i])
-            row[f"ch{ch}_thresh"] = float(thresholds[ch])
-        rows.append(row)
-
-    traces_bundle = {
-        "carrier_amp": car_amp,
-        "carrier_freq_mhz": cwt_out["carrier_freq_mhz"],
-        "artifact_mask": cwt_out["artifact_mask"],
-        "k_net": k_net_all,
-        "dk_net": dk_net_all,
-        "noise_floors": noise_floors,
-        "thresholds": thresholds,
-    }
-    return pd.DataFrame(rows), traces_bundle
+    return _impl(
+        cwt_out=cwt_out,
+        pre_slice=pre_slice,
+        post_slice=post_slice,
+        dt_s=dt_s,
+        is_control_cell=is_control_cell,
+        carrier_min_amp=carrier_min_amp,
+        fp_alpha=fp_alpha,
+        min_run_frames=min_run_frames,
+    )
 
 
 def _analytic_bandpass_and_noise(

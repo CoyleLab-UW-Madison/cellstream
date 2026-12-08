@@ -1725,3 +1725,89 @@ def export_imagej_hyperstack(
         ijm_path.write_text("\n".join(ijm_lines) + "\n", encoding="utf-8")
 
     return out_p
+
+
+VALID_IMAGE_EXTS = (".nd2", ".tif", ".tiff", ".zarr")
+
+
+def discover_image_and_mask_pairs(
+    images_directory: Union[str, os.PathLike],
+    masks_directory: Optional[Union[str, os.PathLike]] = None,
+) -> List[Tuple[Path, Optional[Path]]]:
+    """
+    Resolve `(image_path, optional_mask_path)` pairs from a single file, a `.zarr` store,
+    a SPIM sequence folder, or a directory containing multiple microscopy datasets.
+    """
+    from .metadata import is_spim_sequence_dir
+
+    img_root = Path(images_directory)
+    if not img_root.exists():
+        raise FileNotFoundError(f"Images path not found: {img_root}")
+
+    if img_root.is_file() or img_root.suffix.lower() == ".zarr" or (
+        img_root.is_dir() and is_spim_sequence_dir(img_root)
+    ):
+        img_files = [img_root]
+    else:
+        img_files = sorted(
+            p
+            for p in img_root.iterdir()
+            if not p.name.startswith("._")
+            and "_masks" not in p.name.lower()
+            and (
+                (p.is_file() and p.suffix.lower() in VALID_IMAGE_EXTS)
+                or (p.is_dir() and p.suffix.lower() == ".zarr")
+                or (p.is_dir() and is_spim_sequence_dir(p))
+            )
+        )
+
+    if not img_files:
+        raise FileNotFoundError(
+            f"No microscopy files or SPIM/Zarr datasets ({VALID_IMAGE_EXTS}) found under {img_root}"
+        )
+
+    mask_root = Path(masks_directory) if masks_directory else None
+    pairs: List[Tuple[Path, Optional[Path]]] = []
+    for fp in img_files:
+        m_path: Optional[Path] = None
+        if mask_root is not None:
+            if not mask_root.exists():
+                raise FileNotFoundError(f"Masks path not found: {mask_root}")
+            if mask_root.is_file():
+                m_path = mask_root
+            else:
+                stem = fp.stem
+                base_stem = fp.name.split(".")[0]
+                candidates = [
+                    mask_root / f"{stem}_masks.tif",
+                    mask_root / f"{stem}_masks.tiff",
+                    mask_root / f"{stem}_masks.npy",
+                    mask_root / f"{base_stem}_masks.tif",
+                    mask_root / f"{base_stem}_masks.tiff",
+                    mask_root / f"{stem}.tif",
+                    mask_root / f"{stem}.tiff",
+                    mask_root / f"{base_stem}.tif",
+                ]
+                for cand in candidates:
+                    if cand.exists():
+                        m_path = cand
+                        break
+        pairs.append((fp, m_path))
+    return pairs
+
+
+def load_masks_optional(
+    mask_path: Optional[Union[str, os.PathLike]],
+    downsample_by: Optional[float] = None,
+    z_policy: str = "max",
+) -> Optional[torch.Tensor]:
+    """Load an optional segmentation mask file (`.tif`, `.tiff`, `.npy`, or `.zarr`), returning `None` if omitted."""
+    if mask_path is None:
+        return None
+    mp = Path(mask_path)
+    if mp.suffix.lower() == ".npy":
+        arr = np.load(str(mp))
+        if arr.dtype.byteorder not in ("=", "|"):
+            arr = arr.astype(arr.dtype.newbyteorder("="))
+        return torch.from_numpy(np.ascontiguousarray(arr.astype(np.int32, copy=False)))
+    return load_masks(str(mp), downsample_by=downsample_by, z_policy=z_policy)

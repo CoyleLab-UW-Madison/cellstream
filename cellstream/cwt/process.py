@@ -28,6 +28,7 @@ except ImportError:
 from ..io import load_image, load_masks, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from .utils import (
+    _resolve_temporal_segments,
     generate_cwt_image_cellstreams,
     extract_cwt_cellstreams,
     extract_lock_in_cellstreams,
@@ -109,6 +110,7 @@ def _extract_cwt_feature_trajectories_for_channel(
     phase_mode="dual_phase",
     spatial_weight="carrier",
     lock_in_smooth_frames=5,
+    nan_for_missing=False,
 ):
     """
     Extract `(means, stds)` per requested feature in `features_dict`, routing
@@ -129,6 +131,7 @@ def _extract_cwt_feature_trajectories_for_channel(
             phase_mode=phase_mode,
             spatial_weight=spatial_weight,
             lock_in_smooth_frames=lock_in_smooth_frames,
+            nan_for_missing=nan_for_missing,
         )
 
     sw_carrier = str(spatial_weight).strip().lower() == "carrier"
@@ -140,17 +143,17 @@ def _extract_cwt_feature_trajectories_for_channel(
         if feat_key in ("lock_in", "lock_in_phase") and li_cache is not None:
             means, stds = li_cache[feat_key]
         elif feat_key == "carrier_weighted_amp":
-            means, stds = extract_cwt_cellstreams(feat_tensor, masks, weights=carrier_amp)
+            means, stds = extract_cwt_cellstreams(feat_tensor, masks, weights=carrier_amp, nan_for_missing=nan_for_missing)
         elif feat_key == "phase_difference":
             means, stds = extract_cwt_cellstreams(
-                feat_tensor, masks, weights=w_opt, circular=True, circular_wrap="2pi"
+                feat_tensor, masks, weights=w_opt, circular=True, circular_wrap="2pi", nan_for_missing=nan_for_missing
             )
         elif feat_key == "phase":
             means, stds = extract_cwt_cellstreams(
-                feat_tensor, masks, circular=True, circular_wrap="signed"
+                feat_tensor, masks, circular=True, circular_wrap="signed", nan_for_missing=nan_for_missing
             )
         else:
-            means, stds = extract_cwt_cellstreams(feat_tensor, masks)
+            means, stds = extract_cwt_cellstreams(feat_tensor, masks, nan_for_missing=nan_for_missing)
         extracted[feat_key] = (means, stds)
     return extracted
 
@@ -178,13 +181,109 @@ def process_cwt_image_cellstreams(
     crop_kwargs=None,
     dataframe_output_path=None,
     min_area=None,
+    split_at=None,
+    segments=None,
     **cwt_kwargs,
 ):
     """
-    Full CWT-based processing pipeline for a single image stack and optional mask set.
-    When `masks` is `None`, automatically segments oscillating cells via FM barcodes
-    (`cellstream.segment_fm_barcodes`) before extracting single-cell CWT trajectories.
+    Full CWT-based processing pipeline for a single image stack (or `{epoch: image}`
+    mapping) and optional mask set.
+
+    - When `image` is a dict such as `{"pre": pre_img, "post": post_img}`, each
+      segment is transformed independently (zero cross-gap wavelet bleed), tracked
+      `(T_total, Y, X)` masks are sliced automatically per epoch (or static `(Y, X)`
+      masks are reused), and a single tidy DataFrame with an `'epoch'` column is returned.
+    - When `split_at` (int frame, list of frames, or `'auto'` perturbation gap detector)
+      or `segments=[(i0, i1), ...]` is supplied on a single movie, both the pixelwise CWT
+      and temporal lock-in smoothing run independently on each clean interval so wavelets
+      never bleed across drug-addition or optical-stimulation seams.
+    - When `masks` is `None`, automatically segments oscillating cells via FM barcodes
+      (`cellstream.segment_fm_barcodes`) before extracting single-cell CWT trajectories.
     """
+    # --- Multi-movie dict input: {"pre": pre, "post": post} ---
+    if isinstance(image, dict):
+        if len(image) == 0:
+            return pd.DataFrame()
+        from ..fft.process import _resolve_epoch_masks
+
+        ep_items = list(image.items())
+        z_pol = cwt_kwargs.get("z_policy", "max")
+        ep_masks = _resolve_epoch_masks(masks, ep_items, z_policy=z_pol)
+        ret_masks_outer = bool(cwt_kwargs.pop("return_masks", False))
+        shared_auto_mask = None
+        dfs = []
+        frame_offset = 0
+        time_offset_s = 0.0
+        has_time_s = False
+        eff_dt_global = None
+        for ep_name, ep_img in ep_items:
+            ep_m = ep_masks[ep_name]
+            if ep_m is None and shared_auto_mask is not None:
+                ep_m = shared_auto_mask
+            ep_kw = dict(cwt_kwargs)
+            ep_kw["return_masks"] = (ep_m is None) or ret_masks_outer
+            res = process_cwt_image_cellstreams(
+                ep_img,
+                masks=ep_m,
+                min_scale=min_scale,
+                max_scale=max_scale,
+                num_filter_banks=num_filter_banks,
+                normalize_amplitudes=normalize_amplitudes,
+                blocks=blocks,
+                use_gpu=use_gpu,
+                bank_method=bank_method,
+                downsample_by=downsample_by,
+                normalize_histogram=normalize_histogram,
+                mean_center=mean_center,
+                carrier_channel=carrier_channel,
+                channel_names=channel_names,
+                channel_outputs=channel_outputs,
+                sampling=sampling,
+                image_filename=image_filename or str(ep_name),
+                masks_filename=masks_filename,
+                crop_zarrs=False,
+                dataframe_output_path=None,
+                min_area=min_area,
+                split_at=split_at,
+                segments=segments,
+                **ep_kw,
+            )
+            if isinstance(res, tuple):
+                df_ep, m_ep = res[0], res[-1]
+                if shared_auto_mask is None:
+                    shared_auto_mask = m_ep
+            else:
+                df_ep = res
+            if df_ep.empty:
+                continue
+            df_ep = df_ep.copy()
+            t_seg = int(df_ep["frame"].max()) + 1
+            df_ep.insert(0, "epoch", str(ep_name))
+            df_ep["epoch_frame"] = df_ep["frame"].astype(np.int64)
+            df_ep["frame"] = df_ep["epoch_frame"] + frame_offset
+            ep_dt = df_ep.attrs.get("dt_s")
+            if "time_s" in df_ep.columns:
+                has_time_s = True
+                df_ep["epoch_time_s"] = df_ep["time_s"].astype(np.float64)
+                df_ep["time_s"] = df_ep["epoch_time_s"] + time_offset_s
+                if ep_dt is not None and float(ep_dt) > 0:
+                    eff_dt_global = float(ep_dt)
+                    time_offset_s += float(t_seg) * float(ep_dt)
+                else:
+                    time_offset_s = float(df_ep["time_s"].max()) + 1.0
+            frame_offset += t_seg
+            dfs.append(df_ep)
+        df_all = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+        if has_time_s and eff_dt_global is not None:
+            df_all.attrs["dt_s"] = eff_dt_global
+        if dataframe_output_path is not None:
+            ext = os.path.splitext(dataframe_output_path)[1].lower()
+            target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
+            save_dataframe_safely(df_all, target_path)
+        if ret_masks_outer:
+            return df_all, (shared_auto_mask if shared_auto_mask is not None else ep_masks[ep_items[0][0]])
+        return df_all
+
     # Support 'min_mask_size' alias for 'min_area'
     if "min_mask_size" in cwt_kwargs:
         val = cwt_kwargs.pop("min_mask_size")
@@ -278,8 +377,14 @@ def process_cwt_image_cellstreams(
     phase_mode_val = cwt_kwargs.get("phase_mode", "dual_phase")
     spatial_weight_val = cwt_kwargs.get("spatial_weight", "carrier")
     lock_in_smooth_val = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
+    nan_for_missing_val = bool(cwt_kwargs.pop("nan_for_missing", False))
     exec_co, temp_added = _augment_outputs_for_spatial_lock_in(
         channel_outputs, carrier_channel, spatial_weight=spatial_weight_val
+    )
+
+    resolved_segs = _resolve_temporal_segments(image, split_at=split_at, segments=segments)
+    has_split_segs = bool(
+        resolved_segs is not None and (len(resolved_segs) > 1 or resolved_segs[0] != (0, T))
     )
 
     cwt_features = generate_cwt_image_cellstreams(
@@ -298,6 +403,8 @@ def process_cwt_image_cellstreams(
         channel_outputs=exec_co,
         sampling=sampling,
         metadata=resolved_meta,
+        split_at=None,
+        segments=resolved_segs if has_split_segs else None,
         **cwt_kwargs,
     )
     if acquisition_metadata is not None and isinstance(cwt_features.get("_attrs"), dict):
@@ -309,6 +416,9 @@ def process_cwt_image_cellstreams(
     dfs = []
     fast_cell_summary = {}
 
+    masks_t = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(np.asarray(masks))
+    total_mask_slots = int(masks_t.max().item()) + 1 if masks_t.numel() > 0 else 1
+
     for ch_key, features_dict in cwt_features.items():
         if ch_key == "_attrs" or not isinstance(features_dict, dict):
             continue
@@ -318,15 +428,45 @@ def process_cwt_image_cellstreams(
             else ch_key
         )
         skip_set = temp_added.get(ch_idx_lookup, set())
-        extracted_ch = _extract_cwt_feature_trajectories_for_channel(
-            features_dict,
-            masks,
-            carrier_amp=carrier_amp_tensor,
-            skip_keys=skip_set,
-            phase_mode=phase_mode_val,
-            spatial_weight=spatial_weight_val,
-            lock_in_smooth_frames=lock_in_smooth_val,
-        )
+        if has_split_segs:
+            # Extract and smooth each clean segment independently so temporal lock-in smoothing
+            # never smears across stimulation jumps or propagates NaN out of excised gaps.
+            extracted_ch = {}
+            for seg_idx, (i0, i1) in enumerate(resolved_segs):
+                seg_fdict = {fk: ft[i0:i1] for fk, ft in features_dict.items()}
+                seg_masks = masks_t[i0:i1] if masks_t.dim() >= 3 else masks_t
+                seg_car = carrier_amp_tensor[i0:i1] if carrier_amp_tensor is not None else None
+                seg_ext = _extract_cwt_feature_trajectories_for_channel(
+                    seg_fdict,
+                    seg_masks,
+                    carrier_amp=seg_car,
+                    skip_keys=skip_set,
+                    phase_mode=phase_mode_val,
+                    spatial_weight=spatial_weight_val,
+                    lock_in_smooth_frames=lock_in_smooth_val,
+                    nan_for_missing=nan_for_missing_val,
+                )
+                for fk, (m_seg, s_seg) in seg_ext.items():
+                    if fk not in extracted_ch:
+                        nb_seg = int(m_seg.shape[1])
+                        extracted_ch[fk] = (
+                            torch.full((total_mask_slots, nb_seg, T), float("nan"), dtype=m_seg.dtype),
+                            torch.full((total_mask_slots, nb_seg, T), float("nan"), dtype=s_seg.dtype),
+                        )
+                    nc_seg = int(m_seg.shape[0])
+                    extracted_ch[fk][0][:nc_seg, :, i0:i1] = m_seg
+                    extracted_ch[fk][1][:nc_seg, :, i0:i1] = s_seg
+        else:
+            extracted_ch = _extract_cwt_feature_trajectories_for_channel(
+                features_dict,
+                masks,
+                carrier_amp=carrier_amp_tensor,
+                skip_keys=skip_set,
+                phase_mode=phase_mode_val,
+                spatial_weight=spatial_weight_val,
+                lock_in_smooth_frames=lock_in_smooth_val,
+                nan_for_missing=nan_for_missing_val,
+            )
         for feat_key, (means, stds) in extracted_ch.items():
             means_np = means.detach().cpu().numpy()
             stds_np = stds.detach().cpu().numpy()
@@ -334,8 +474,9 @@ def process_cwt_image_cellstreams(
             num_cells, num_banks, T_len = means_np.shape
 
             # --- Per-Cell Summary Statistics for Zarr Attributes ---
-            temp_mean = means_np.mean(axis=-1)
-            temp_std = stds_np.mean(axis=-1)
+            use_nan = has_split_segs or nan_for_missing_val
+            temp_mean = np.nanmean(means_np, axis=-1) if use_nan else means_np.mean(axis=-1)
+            temp_std = np.nanmean(stds_np, axis=-1) if use_nan else stds_np.mean(axis=-1)
             for c_idx in range(num_cells):
                 for b_idx in range(num_banks):
                     key = f"ch{ch_key}_{feat_key}_bank{b_idx}"

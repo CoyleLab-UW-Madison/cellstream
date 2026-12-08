@@ -44,10 +44,89 @@ def process_stft_image_cellstreams(
     **torch_stft_kwargs,
 ):
     """
-    Full STFT-based processing pipeline for a single image stack and optional mask set.
+    Full STFT-based processing pipeline for a single image stack (or `{epoch: image}`
+    mapping) and optional mask set.
     When `masks` is `None`, automatically segments oscillating cells via FM barcodes
     (`cellstream.segment_fm_barcodes`) before extracting single-cell STFT trajectories.
     """
+    if isinstance(image, dict):
+        if len(image) == 0:
+            return pd.DataFrame()
+        from ..fft.process import _resolve_epoch_masks
+
+        ep_items = list(image.items())
+        z_pol = torch_stft_kwargs.get("z_policy", "max")
+        ep_masks = _resolve_epoch_masks(masks, ep_items, z_policy=z_pol)
+        ret_masks_outer = bool(torch_stft_kwargs.pop("return_masks", False))
+        df_out_path = torch_stft_kwargs.pop("dataframe_output_path", None)
+        shared_auto_mask = None
+        dfs = []
+        frame_offset = 0
+        time_offset_s = 0.0
+        eff_dt_global = None
+        for ep_name, ep_img in ep_items:
+            ep_m = ep_masks[ep_name]
+            if ep_m is None and shared_auto_mask is not None:
+                ep_m = shared_auto_mask
+            ep_kw = dict(torch_stft_kwargs)
+            ep_kw["return_masks"] = (ep_m is None) or ret_masks_outer
+            ep_kw["crop_zarrs"] = False
+            ep_kw["dataframe_output_path"] = None
+            res = process_stft_image_cellstreams(
+                ep_img,
+                masks=ep_m,
+                min_bin=min_bin,
+                max_bin=max_bin,
+                num_filter_banks=num_filter_banks,
+                normalize_amplitudes=normalize_amplitudes,
+                blocks=blocks,
+                use_gpu=use_gpu,
+                bank_method=bank_method,
+                downsample_by=downsample_by,
+                normalize_histogram=normalize_histogram,
+                mean_center=mean_center,
+                carrier_channel=carrier_channel,
+                channel_names=channel_names,
+                channel_outputs=channel_outputs,
+                sampling=sampling,
+                image_filename=image_filename or str(ep_name),
+                masks_filename=masks_filename,
+                **ep_kw,
+            )
+            if isinstance(res, tuple):
+                df_ep, m_ep = res[0], res[-1]
+                if shared_auto_mask is None:
+                    shared_auto_mask = m_ep
+            else:
+                df_ep = res
+            if df_ep.empty:
+                continue
+            df_ep = df_ep.copy()
+            t_seg = int(df_ep["frame"].max()) + 1
+            df_ep.insert(0, "epoch", str(ep_name))
+            df_ep["epoch_frame"] = df_ep["frame"].astype(np.int64)
+            df_ep["frame"] = df_ep["epoch_frame"] + frame_offset
+            ep_dt = df_ep.attrs.get("dt_s")
+            if "time_s" in df_ep.columns:
+                df_ep["epoch_time_s"] = df_ep["time_s"].astype(np.float64)
+                df_ep["time_s"] = df_ep["epoch_time_s"] + time_offset_s
+                if ep_dt is not None and float(ep_dt) > 0:
+                    eff_dt_global = float(ep_dt)
+                    time_offset_s += float(t_seg) * float(ep_dt)
+                else:
+                    time_offset_s = float(df_ep["time_s"].max()) + 1.0
+            frame_offset += t_seg
+            dfs.append(df_ep)
+        df_all = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+        if eff_dt_global is not None:
+            df_all.attrs["dt_s"] = eff_dt_global
+        if df_out_path is not None:
+            ext = os.path.splitext(df_out_path)[1].lower()
+            target_path = df_out_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{df_out_path}.csv"
+            save_dataframe_safely(df_all, target_path)
+        if ret_masks_outer:
+            return df_all, (shared_auto_mask if shared_auto_mask is not None else ep_masks[ep_items[0][0]])
+        return df_all
     save_full_field = torch_stft_kwargs.pop("save_full_field", False)
     save_raw_timeseries = torch_stft_kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = torch_stft_kwargs.pop("save_processed_timeseries", False)

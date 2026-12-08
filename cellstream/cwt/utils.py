@@ -389,6 +389,47 @@ def _infer_blocks(
     num_blocks = max(1.0, total_pixels / (max_pixels_in_block + 1e-9))
     return int(np.ceil(num_blocks))
 
+def _resolve_temporal_segments(src, split_at=None, segments=None):
+    """Resolve `split_at` / `segments` into a clean sorted list of `(i0, i1)` intervals, or None."""
+    T = int(src.shape[0])
+    if segments is not None:
+        clean = []
+        for seg in segments:
+            i0, i1 = int(seg[0]), int(seg[1])
+            i0 = max(0, min(T, i0))
+            i1 = max(i0, min(T, i1))
+            if i1 - i0 >= 2:
+                clean.append((i0, i1))
+        clean.sort(key=lambda x: x[0])
+        return clean if clean else [(0, T)]
+
+    if split_at is None:
+        return None
+
+    if isinstance(split_at, str):
+        tok = split_at.strip().lower()
+        if tok == "auto":
+            from ..spectral import detect_perturbation_gap
+
+            gap = detect_perturbation_gap(src)
+            if gap is not None:
+                s0, s1 = int(gap[0]), int(gap[1])
+                return [(0, s0), (s1, T)]
+            return [(0, T)]
+        raise ValueError(f"Unsupported split_at string '{split_at}'. Expected 'auto', int, or sequence of ints.")
+
+    if isinstance(split_at, (int, np.integer)):
+        pts = [int(split_at)]
+    else:
+        pts = [int(p) for p in split_at]
+
+    cuts = sorted(set(p for p in pts if 0 < p < T))
+    if not cuts:
+        return [(0, T)]
+    bounds = [0] + cuts + [T]
+    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i + 1] - bounds[i] >= 2]
+
+
 def generate_cwt_image_cellstreams(
     img,
     min_scale=80,
@@ -409,6 +450,8 @@ def generate_cwt_image_cellstreams(
     temporal_stride=1,
     detrend_window=None,
     freq_unit="hz",
+    split_at=None,
+    segments=None,
     **cwt_kwargs,
 ):
     """
@@ -507,6 +550,128 @@ def generate_cwt_image_cellstreams(
         resolved_meta.sizes["C"] = int(src.shape[1])
         resolved_meta.sizes["Y"] = int(src.shape[2])
         resolved_meta.sizes["X"] = int(src.shape[3])
+
+    # --- Optional seam-safe piecewise CWT across `split_at` / `segments` ---
+    resolved_segs = _resolve_temporal_segments(src, split_at=split_at, segments=segments)
+    if resolved_segs is not None and (len(resolved_segs) > 1 or resolved_segs[0] != (0, int(src.shape[0]))):
+        T_full, C_full, H_full, W_full = int(src.shape[0]), int(src.shape[1]), int(src.shape[2]), int(src.shape[3])
+        # Preserve identical physical frequency band across segments of differing lengths
+        seg_min_fmhz = min_freq_mhz
+        seg_max_fmhz = max_freq_mhz
+        if seg_min_fmhz is None and seg_max_fmhz is None and sampling is not None:
+            wav = cwt_kwargs.get("wavelet", "gmw")
+            sc_spec = cwt_kwargs.get("scales", "log-piecewise")
+            nv_v = cwt_kwargs.get("nv", 32)
+            pad_v = cwt_kwargs.get("padtype", "reflect")
+            full_sc = process_scales(sc_spec, N=T_full, wavelet=wav, nv=nv_v)
+            full_f_mhz = scale_to_freq(full_sc, wavelet=wav, N=T_full, fs=float(sampling["fs"]), padtype=pad_v) * 1000.0
+            i_lo = max(0, min(int(min_scale), len(full_f_mhz) - 1))
+            i_hi = max(i_lo, min(int(max_scale) - 1, len(full_f_mhz) - 1))
+            f_a, f_b = float(full_f_mhz[i_lo]), float(full_f_mhz[i_hi])
+            seg_min_fmhz = min(f_a, f_b)
+            seg_max_fmhz = max(f_a, f_b)
+
+        eff_ch_names_top = channel_names
+        if isinstance(eff_ch_names_top, str) and eff_ch_names_top.strip().lower() == "auto":
+            eff_ch_names_top = (
+                list(resolved_meta.channel_names)
+                if (resolved_meta is not None and len(resolved_meta.channel_names) == C_full)
+                else None
+            )
+
+        stitched = {}
+        for c_idx, outs in channel_outputs.items():
+            ck = eff_ch_names_top[c_idx] if eff_ch_names_top is not None else c_idx
+            stitched[ck] = {
+                feat_k: torch.full((T_full, num_filter_banks, H_full, W_full), float("nan"), dtype=torch.float32)
+                for feat_k in outs
+            }
+        stitched_ts = (
+            torch.full((T_full, C_full, H_full, W_full), float("nan"), dtype=torch.float32)
+            if return_timeseries
+            else None
+        )
+
+        last_attrs = {}
+        for i0, i1 in resolved_segs:
+            seg_src = src[i0:i1]
+            seg_len = int(i1 - i0)
+            seg_meta = resolved_meta.transformed(t_slice=slice(i0, i1)) if resolved_meta is not None else None
+            seg_sampling = (
+                {"fs": float(sampling["fs"]), "N": seg_len}
+                if sampling is not None
+                else None
+            )
+            seg_min_s, seg_max_s = min_scale, max_scale
+            if seg_min_fmhz is None and seg_max_fmhz is None:
+                n_sc_seg = len(
+                    process_scales(
+                        cwt_kwargs.get("scales", "log-piecewise"),
+                        N=seg_len,
+                        wavelet=cwt_kwargs.get("wavelet", "gmw"),
+                        nv=cwt_kwargs.get("nv", 32),
+                    )
+                )
+                seg_min_s = max(0, min(int(min_scale), max(0, n_sc_seg - 2)))
+                seg_max_s = max(seg_min_s + 1, min(int(max_scale), n_sc_seg))
+
+            seg_kw = dict(cwt_kwargs)
+            if seg_min_fmhz is not None:
+                seg_kw["min_freq_mhz"] = seg_min_fmhz
+            if seg_max_fmhz is not None:
+                seg_kw["max_freq_mhz"] = seg_max_fmhz
+            if explicit_delays is not None:
+                seg_kw["channel_delays_s"] = explicit_delays
+            seg_kw["compensate_channel_delays"] = compensate_channel_delays
+
+            seg_res = generate_cwt_image_cellstreams(
+                seg_src,
+                min_scale=seg_min_s,
+                max_scale=seg_max_s,
+                num_filter_banks=num_filter_banks,
+                normalize_amplitudes=normalize_amplitudes,
+                blocks=blocks,
+                use_gpu=use_gpu,
+                bank_method=bank_method,
+                downsample_by=None,
+                normalize_histogram=normalize_histogram,
+                mean_center=mean_center,
+                carrier_channel=carrier_channel,
+                channel_names=eff_ch_names_top,
+                channel_outputs=channel_outputs,
+                sampling=seg_sampling,
+                return_timeseries=return_timeseries,
+                temporal_stride=1,
+                detrend_window=detrend_window,
+                freq_unit=freq_unit,
+                split_at=None,
+                segments=None,
+                metadata=seg_meta,
+                **seg_kw,
+            )
+            for ck, ch_d in stitched.items():
+                for fk in ch_d:
+                    ch_d[fk][i0:i1] = seg_res[ck][fk]
+            if stitched_ts is not None and "timeseries" in seg_res:
+                stitched_ts[i0:i1] = seg_res["timeseries"].float()
+            last_attrs = dict(seg_res.get("_attrs") or {})
+
+        if stitched_ts is not None:
+            stitched["timeseries"] = (
+                attach_metadata(stitched_ts, resolved_meta, copy_metadata=False)
+                if resolved_meta is not None
+                else stitched_ts
+            )
+        last_attrs["segments"] = [(int(a), int(b)) for a, b in resolved_segs]
+        last_attrs["split_at"] = split_at
+        if sampling is not None:
+            last_attrs["sampling"] = {"fs": float(sampling["fs"]), "N": T_full}
+            last_attrs["fs_hz"] = float(sampling["fs"])
+            last_attrs["dt_s"] = 1.0 / float(sampling["fs"])
+        if resolved_meta is not None:
+            last_attrs["acquisition"] = resolved_meta.to_dict()
+        stitched["_attrs"] = last_attrs
+        return stitched
 
     if min_freq_mhz is not None or max_freq_mhz is not None:
         if sampling is None:

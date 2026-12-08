@@ -31,14 +31,14 @@ from . import stages
 from . import phase
 from .phase import phase_velocity
 from . import pixels
-from . import experimental
 from . import spatial
 
-# Convenience re-exports for common functions
+# Convenience re-exports for core functions
 from .io import (
     load_image,
     load_masks,
     load_zarr,
+    discover_image_and_mask_pairs,
     write_to_zarr,
     write_unified_zarr,
     export_imagej_hyperstack,
@@ -53,10 +53,8 @@ from .io import (
 )
 from .metadata import (
     AcquisitionMetadata,
-    EpochSpec,
     inspect_file_metadata,
     build_folder_manifest,
-    rasterize_dmd_rois,
 )
 from .tensor import (
     CellStreamTensor,
@@ -67,15 +65,17 @@ from .tensor import (
 from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
 from .spectral import (
     generate_vocoder_features,
-    compute_piecewise_coupled_cwt,
     shift_channel_lag_fourier,
 )
 from .compartments import (
+    compute_mask_geometry,
     extract_fm_maps_from_fft,
     segment_fm_barcodes,
+    segment_fm_barcodes_timeseries,
     segment_isofreq_objects,
     segment_isofreq_objects_3d,
     segment_oscillatory_foreground,
+    track_fm_barcodes,
     track_isofreq_domains_4d,
 )
 from .runner import run_pipeline
@@ -94,17 +94,48 @@ from .utils import (
     traces_to_4d,
     traces_from_4d,
 )
-from .analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
-from .viz import color_by_axis, patch_napari_for_torch, map_data_onto_mask
+from .analysis import (
+    extract_single_cell_data,
+    extract_roi_timeseries,
+    create_dataframe,
+    reshape_to_longform,
+)
+from .viz import (
+    color_by_axis,
+    patch_napari_for_torch,
+    map_data_onto_mask,
+    plot_fm_barcode,
+    plot_trace_kymograph,
+    plot_manifold_portrait,
+)
 from .viz3d import (
     render_optical_slice_fm,
     render_volumetric_raycast,
     render_volumetric_wave_movie,
-    save_volumetric_showcase_card,
-    save_volumetric_wave_montage,
 )
 from .phase import winding_number
 from .spatial import crop_zarr_from_masks, paint_masks_with_property
+
+# Backwards-compatible lazy aliases for workflow/poster/legacy symbols moved out of top-level __all__
+_COMPAT_EXPORTS = {
+    "EpochSpec": (".metadata", "EpochSpec"),
+    "rasterize_dmd_rois": (".workflows.opto_triage", "rasterize_dmd_rois"),
+    "compute_piecewise_coupled_cwt": (".workflows.coupling", "compute_piecewise_coupled_cwt"),
+    "save_volumetric_showcase_card": (".viz3d", "save_volumetric_showcase_card"),
+    "save_volumetric_wave_montage": (".viz3d", "save_volumetric_wave_montage"),
+    "experimental": (".experimental", None),
+}
+
+
+def __getattr__(name):
+    if name in _COMPAT_EXPORTS:
+        import importlib
+
+        mod_name, attr_name = _COMPAT_EXPORTS[name]
+        mod = importlib.import_module(mod_name, __name__)
+        return mod if attr_name is None else getattr(mod, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "__version__",
@@ -129,11 +160,11 @@ __all__ = [
     "stages",
     "phase",
     "pixels",
-    "experimental",
     "spatial",
     "load_image",
     "load_masks",
     "load_zarr",
+    "discover_image_and_mask_pairs",
     "write_to_zarr",
     "write_unified_zarr",
     "export_imagej_hyperstack",
@@ -146,10 +177,8 @@ __all__ = [
     "open_stream",
     "plan_memory_strategy",
     "AcquisitionMetadata",
-    "EpochSpec",
     "inspect_file_metadata",
     "build_folder_manifest",
-    "rasterize_dmd_rois",
     "CellStreamTensor",
     "attach_metadata",
     "extract_metadata",
@@ -158,13 +187,15 @@ __all__ = [
     "register_wave_safe_3d",
     "warp_label_masks",
     "generate_vocoder_features",
-    "compute_piecewise_coupled_cwt",
     "shift_channel_lag_fourier",
+    "compute_mask_geometry",
     "extract_fm_maps_from_fft",
     "segment_fm_barcodes",
+    "segment_fm_barcodes_timeseries",
     "segment_isofreq_objects",
     "segment_isofreq_objects_3d",
     "segment_oscillatory_foreground",
+    "track_fm_barcodes",
     "track_isofreq_domains_4d",
     "run_pipeline",
     "list_pipeline_stages",
@@ -183,16 +214,18 @@ __all__ = [
     "traces_to_4d",
     "traces_from_4d",
     "extract_single_cell_data",
+    "extract_roi_timeseries",
     "create_dataframe",
     "reshape_to_longform",
     "map_data_onto_mask",
+    "plot_fm_barcode",
+    "plot_trace_kymograph",
+    "plot_manifold_portrait",
     "color_by_axis",
     "patch_napari_for_torch",
     "render_optical_slice_fm",
     "render_volumetric_raycast",
     "render_volumetric_wave_movie",
-    "save_volumetric_showcase_card",
-    "save_volumetric_wave_montage",
     "winding_number",
     "crop_zarr_from_masks",
     "paint_masks_with_property",

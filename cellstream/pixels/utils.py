@@ -54,13 +54,17 @@ def compute_2d_landscape(
     x_range=None,
     y_range=None,
     min_count=10,
-    percentiles=(1.0, 99.0)
+    percentiles=(1.0, 99.0),
+    smooth_sigma=None,
 ):
     """
     Compute 2D binned statistics (`mean`, `std`, `count`) for a target feature
     `z_col` (e.g. dominant frequency bin `'F_bin'`) across two expression-level
     axes (`x_col`, `y_col`, such as `'D'` and `'E'` from `profile_image_pixels`).
     Bins with fewer than `min_count` pixels are masked as `NaN`.
+
+    When `smooth_sigma` is provided, also fits a gap-filled continuous reference
+    surface under `'manifold'` via `cellstream.manifolds.fit_reference_manifold`.
     """
     x_vals = df[x_col].values
     y_vals = df[y_col].values
@@ -109,13 +113,26 @@ def compute_2d_landscape(
         'min_count': min_count
     }
     
-    return {
+    out = {
         'mean': mean_stat,
         'std': std_stat,
         'count': count_stat,
         'edges': (x_edges, y_edges),
         'metadata': metadata
     }
+    if smooth_sigma is not None:
+        from ..manifolds import fit_reference_manifold
+
+        out['manifold'] = fit_reference_manifold(
+            df,
+            x_col=x_col,
+            y_col=y_col,
+            target_col=z_col,
+            bins=bins if isinstance(bins, int) else int(bins[0]),
+            min_count=min_count,
+            smooth_sigma=float(smooth_sigma),
+        )
+    return out
 
 def plot_2d_landscape(
     stats_dict,
