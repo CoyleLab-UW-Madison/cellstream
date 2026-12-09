@@ -166,6 +166,16 @@ def shift_channel_lag_fourier(
     return out_res
 
 
+VOCODER_DIAGNOSTIC_KEYS: Tuple[str, ...] = (
+    "r_pow",
+    "z_sub_min",
+    "sub_bin_diff",
+    "n_cycles",
+    "osc_to_trend",
+    "peak_bin",
+)
+
+
 def generate_vocoder_features(
     image: torch.Tensor,
     dt_s: Optional[float] = None,
@@ -189,6 +199,8 @@ def generate_vocoder_features(
     phase_mode: str = "dual_phase",
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
+    compact: bool = False,
+    include_diagnostics: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -204,6 +216,7 @@ def generate_vocoder_features(
     pm = str(phase_mode).strip().lower()
     if pm not in ("dual_phase", "in_phase", "anti_phase"):
         raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    keep_diag = (not bool(compact)) if include_diagnostics is None else (bool(include_diagnostics) and not bool(compact))
 
     raw_img, resolved_meta, _ = resolve_image_and_metadata(
         image, metadata=metadata, z_policy=z_policy, float_for_dsp=True
@@ -243,6 +256,8 @@ def generate_vocoder_features(
                 phase_mode=pm,
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
+                compact=not keep_diag,
+                include_diagnostics=keep_diag,
             )
             for z in range(Z)
         ]
@@ -318,15 +333,17 @@ def generate_vocoder_features(
 
     freq_mhz = torch.zeros((C, n_pix), dtype=torch.float32)
     z_score = torch.zeros((C, n_pix), dtype=torch.float32)
-    r_pow = torch.zeros((C, n_pix), dtype=torch.float32)
     amp_phys = torch.zeros((C, n_pix), dtype=torch.float32)
     phase_rad = torch.zeros((C, n_pix), dtype=torch.float32)
-    z_sub_min = torch.zeros((C, n_pix), dtype=torch.float32)
-    sub_bin_diff = torch.zeros((C, n_pix), dtype=torch.float32)
-    n_cycles = torch.zeros((C, n_pix), dtype=torch.float32)
-    osc_to_trend = torch.zeros((C, n_pix), dtype=torch.float32)
     floater_valid = torch.zeros((C, n_pix), dtype=torch.bool)
-    peak_bin_out = torch.zeros((C, n_pix), dtype=torch.int64)
+    harmonic_lock_buf = torch.zeros((C, n_pix), dtype=torch.bool)
+    if keep_diag:
+        r_pow = torch.zeros((C, n_pix), dtype=torch.float32)
+        z_sub_min = torch.zeros((C, n_pix), dtype=torch.float32)
+        sub_bin_diff = torch.zeros((C, n_pix), dtype=torch.float32)
+        n_cycles = torch.zeros((C, n_pix), dtype=torch.float32)
+        osc_to_trend = torch.zeros((C, n_pix), dtype=torch.float32)
+        peak_bin_out = torch.zeros((C, n_pix), dtype=torch.int64)
     car_idx = min(max(0, int(carrier_channel)), C - 1)
     if carrier_lock_outputs:
         amp_phys_locked = torch.zeros((C, n_pix), dtype=torch.float32)
@@ -473,18 +490,21 @@ def generate_vocoder_features(
 
         zs_min = torch.where(flat_px, torch.zeros_like(zs_min), zs_min)
         f_valid = (ncyc >= 1.5) & (o2t >= 0.5) & (~flat_px)
+        h_lock_blk = (pk_bin - pk_bin[car_idx : car_idx + 1]).abs() <= int(harmonic_lock_max_bin_diff)
 
         freq_mhz[:, s:e] = f_out.cpu()
         z_score[:, s:e] = z_val.cpu()
-        r_pow[:, s:e] = rp_val.cpu()
         amp_phys[:, s:e] = a_phys.cpu()
         phase_rad[:, s:e] = pk_ph.cpu()
-        z_sub_min[:, s:e] = zs_min.cpu()
-        sub_bin_diff[:, s:e] = sub_diff.cpu()
-        n_cycles[:, s:e] = ncyc.cpu()
-        osc_to_trend[:, s:e] = o2t.cpu()
         floater_valid[:, s:e] = f_valid.cpu()
-        peak_bin_out[:, s:e] = pk_bin.cpu()
+        harmonic_lock_buf[:, s:e] = h_lock_blk.cpu()
+        if keep_diag:
+            r_pow[:, s:e] = rp_val.cpu()
+            z_sub_min[:, s:e] = zs_min.cpu()
+            sub_bin_diff[:, s:e] = sub_diff.cpu()
+            n_cycles[:, s:e] = ncyc.cpu()
+            osc_to_trend[:, s:e] = o2t.cpu()
+            peak_bin_out[:, s:e] = pk_bin.cpu()
 
         if carrier_lock_outputs:
             car_pk_idx = pk_bin[car_idx : car_idx + 1].expand(C, -1).unsqueeze(0)  # (1, C, B)
@@ -522,7 +542,6 @@ def generate_vocoder_features(
     out_shape = (C, *spatial_shape)
     freq_out = freq_mhz.reshape(out_shape)
     phase_out = phase_rad.reshape(out_shape)
-    pk_out = peak_bin_out.reshape(out_shape)
 
     dphi = phase_out - phase_out[car_idx : car_idx + 1]
     if channel_delays_s is not None and len(channel_delays_s) >= C:
@@ -532,7 +551,7 @@ def generate_vocoder_features(
         car_freq_hz = freq_out[car_idx : car_idx + 1] / 1000.0
         dphi = dphi - 2.0 * math.pi * car_freq_hz * rel_delay
     dphi_deg = torch.atan2(torch.sin(dphi), torch.cos(dphi)) * (180.0 / math.pi)
-    harmonic_lock = (pk_out - pk_out[car_idx : car_idx + 1]).abs() <= int(harmonic_lock_max_bin_diff)
+    harmonic_lock = harmonic_lock_buf.reshape(out_shape)
 
     attrs: Dict[str, Any] = {
         "dt_s": dt_val,
@@ -546,6 +565,8 @@ def generate_vocoder_features(
         "carrier_channel": car_idx,
         "z_policy": str(z_policy),
         "channel_delays_compensated": bool(channel_delays_s is not None and len(channel_delays_s) >= C),
+        "compact": bool(not keep_diag),
+        "include_diagnostics": bool(keep_diag),
     }
     if resolved_meta is not None:
         attrs["acquisition"] = resolved_meta.to_dict()
@@ -555,19 +576,20 @@ def generate_vocoder_features(
     out_dict: Dict[str, Any] = {
         "freq_mhz": freq_out,
         "z_score": z_score.reshape(out_shape),
-        "r_pow": r_pow.reshape(out_shape),
         "amp_phys": amp_phys.reshape(out_shape),
         "phase": phase_out,
         "dphi_deg": dphi_deg,
-        "z_sub_min": z_sub_min.reshape(out_shape),
-        "sub_bin_diff": sub_bin_diff.reshape(out_shape),
-        "n_cycles": n_cycles.reshape(out_shape),
-        "osc_to_trend": osc_to_trend.reshape(out_shape),
         "floater_valid": floater_valid.reshape(out_shape),
         "harmonic_lock": harmonic_lock,
-        "peak_bin": pk_out,
         "_attrs": attrs,
     }
+    if keep_diag:
+        out_dict["r_pow"] = r_pow.reshape(out_shape)
+        out_dict["z_sub_min"] = z_sub_min.reshape(out_shape)
+        out_dict["sub_bin_diff"] = sub_bin_diff.reshape(out_shape)
+        out_dict["n_cycles"] = n_cycles.reshape(out_shape)
+        out_dict["osc_to_trend"] = osc_to_trend.reshape(out_shape)
+        out_dict["peak_bin"] = peak_bin_out.reshape(out_shape)
     if carrier_lock_outputs:
         ph_lk = phase_locked.reshape(out_shape)
         amp_lk = amp_phys_locked.reshape(out_shape)

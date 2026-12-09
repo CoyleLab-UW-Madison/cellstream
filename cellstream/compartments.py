@@ -2058,6 +2058,7 @@ def segment_fm_barcodes(
             carrier_channel=0,
             z_policy="keep" if keep_3d else ("spectral_3d" if (is_5d and str(z_policy).lower() == "spectral_3d") else "max"),
             device=dev_str,
+            compact=True,
         )
         f_arr = voc_dict["freq_mhz"][0].detach().cpu().numpy()
         z_arr = voc_dict["z_score"][0].detach().cpu().numpy()

@@ -770,6 +770,9 @@ def process_cell(
             raw_arr = raw_arr.unsqueeze(1)
             
         kwargs_copy = kwargs.copy()
+        save_spec_crop = bool(kwargs_copy.pop("save_full_spectra", kwargs_copy.pop("save_spectra", True)))
+        if "save_spectra" in kwargs_copy:
+            kwargs_copy.pop("save_spectra")
         cutoff_frequency_bin = kwargs_copy.pop("cutoff_frequency_bin", 0)
         carrier_index = kwargs_copy.pop("carrier_index", kwargs_copy.pop("carrier_channel", 0))
         
@@ -781,9 +784,16 @@ def process_cell(
         features.update(queried_features)
         
         target_group = fft_group.require_group(rk)
+        target_group.attrs["save_full_spectra"] = save_spec_crop
+        if not save_spec_crop:
+            for sk in FULL_SPECTRA_KEYS:
+                if sk in target_group:
+                    del target_group[sk]
         
         for feat_name, feat_val in features.items():
             if feat_name == '_attrs': continue
+            if (not save_spec_crop) and (feat_name in FULL_SPECTRA_KEYS):
+                continue
             
             if feat_name in target_group:
                 del target_group[feat_name]
@@ -860,15 +870,30 @@ def process_cell(
         
     return processed_any, df_rows
 
+FULL_SPECTRA_KEYS = ("full_amplitude", "normalized_amplitude", "phase", "z_score")
+
+
 def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
     """
     Compute FFT features across all cropped cells (`process_full_field=False`) or
     the full-field movie (`process_full_field=True`) of an existing Zarr store.
+
+    Parameters
+    ----------
+    save_full_spectra : bool, optional
+        (Alias: `save_spectra`.) When `process_full_field=True`, defaults to `False`
+        so only the collapsed 2D `queried_*` and `lock_in*` maps are persisted to Zarr
+        (avoiding 4D `(n_bins, C, Y, X)` spectrum-cube bloat while still computing
+        exact complex-vector single-cell tables in memory). Set `True` to also persist
+        `full_amplitude`, `normalized_amplitude`, `phase`, and `z_score` 4D cubes.
+        When `process_full_field=False` (cropped per-cell stores), defaults to `True`.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
     store = zarr.open(zarr_path, mode='a')
     
     if process_full_field:
+        raw_save_spec = kwargs.get("save_full_spectra", kwargs.get("save_spectra", False))
+        save_spectra_eff = bool(raw_save_spec)
         if "processed" in store:
             full_field_arr = store["processed"]
             parent_key = "processed"
@@ -899,7 +924,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             "device", "process_full_field", "crop_zarrs",
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
             "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
-            "channel_names", "save_cell_table",
+            "channel_names", "save_cell_table", "save_full_spectra", "save_spectra",
         ]}
         if kwargs_no_device.get("vocoder", False) and "return_timeseries" not in kwargs_no_device:
             # Automatically pass timeseries to Phase Vocoder in Zarr full-field mode
@@ -967,9 +992,16 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             
             if "_attrs" in fft_features:
                 features_group.attrs.update(fft_features["_attrs"])
+            features_group.attrs["save_full_spectra"] = bool(save_spectra_eff)
+            if not save_spectra_eff:
+                for sk in FULL_SPECTRA_KEYS:
+                    if sk in features_group:
+                        del features_group[sk]
                 
             for feat_name, feat_val in fft_features.items():
                 if feat_name in ["_attrs", "raw_timeseries", "timeseries"]:
+                    continue
+                if (not save_spectra_eff) and (feat_name in FULL_SPECTRA_KEYS):
                     continue
                 feat_val_np = feat_val.detach().cpu().numpy() if hasattr(feat_val, 'detach') else np.asarray(feat_val)
                 chunks = (1, 1, feat_val_np.shape[-2], feat_val_np.shape[-1]) if feat_val_np.ndim >= 3 else True
@@ -1047,7 +1079,10 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 from ..spatial.crop import crop_zarr_from_masks
                 
                 features_for_crop = {
-                    k: v for k, v in fft_features.items() if k not in ["raw_timeseries", "timeseries", "_attrs"]
+                    k: v
+                    for k, v in fft_features.items()
+                    if k not in ["raw_timeseries", "timeseries", "_attrs"]
+                    and (save_spectra_eff or k not in FULL_SPECTRA_KEYS)
                 }
                 if "_attrs" in fft_features:
                     features_for_crop["_attrs"] = fft_features["_attrs"]

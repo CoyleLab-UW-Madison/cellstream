@@ -55,6 +55,8 @@ def run_vocoder_atlas_workflow(
     save_pixel_table: bool = False,
     dataframe_output_path: Optional[str] = None,
     device: Optional[str] = None,
+    compact: bool = False,
+    include_diagnostics: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Run multi-FOV Phase Vocoder feature extraction, iso-frequency cell segmentation,
@@ -104,6 +106,8 @@ def run_vocoder_atlas_workflow(
             carrier_channel=d_ch,
             z_policy=z_policy,
             device=device,
+            compact=compact,
+            include_diagnostics=include_diagnostics,
         )
 
         f_d = voc["freq_mhz"][d_ch].numpy()

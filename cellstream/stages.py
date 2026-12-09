@@ -899,6 +899,8 @@ def run_vocoder_stage(
     phase_mode: str = "dual_phase",
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
+    compact: bool = False,
+    include_diagnostics: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Compute Phase Vocoder spectral maps into shared Zarr store(s) and update cell tables if masks exist."""
     tables: List[str] = []
@@ -932,6 +934,8 @@ def run_vocoder_stage(
             phase_mode=phase_mode,
             phase_offset_sec=phase_offset_sec,
             phase_offset_rad=phase_offset_rad,
+            compact=compact,
+            include_diagnostics=include_diagnostics,
         )
 
         if ts.dim() == 5:
@@ -948,6 +952,20 @@ def run_vocoder_stage(
             if p95 > 4.0 * max(p20, 1.0):
                 tmask = st_np > max(p20 * 2.0 + 1.5, p20 + 0.03 * (p95 - p20))
                 voc["z_score"][:, ~tmask] = 0.0
+
+        voc_grp = root.require_group("vocoder")
+        if isinstance(voc.get("_attrs"), dict):
+            from .io import _sanitize_metadata
+            for ak, av in voc["_attrs"].items():
+                try:
+                    voc_grp.attrs[str(ak)] = _sanitize_metadata(av)
+                except Exception:
+                    pass
+            if not voc["_attrs"].get("include_diagnostics", True):
+                from .spectral import VOCODER_DIAGNOSTIC_KEYS
+                for dk in VOCODER_DIAGNOSTIC_KEYS:
+                    if dk in voc_grp:
+                        del voc_grp[dk]
 
         for k, v in voc.items():
             if k == "_attrs":
@@ -1164,6 +1182,7 @@ def run_windowed_vocoder_stage(
                     carrier_channel=car_ch,
                     z_policy="keep",
                     device=device,
+                    compact=True,
                 )
                 fw = voc_w["freq_mhz"][car_ch].numpy()
                 zw = voc_w["z_score"][car_ch].numpy()
@@ -1210,6 +1229,7 @@ def run_windowed_vocoder_stage(
                     carrier_channel=car_ch,
                     z_policy="max",
                     device=device,
+                    compact=True,
                 )
                 f_map = voc_w["freq_mhz"][car_ch].numpy()
                 a_map = voc_w["amp_phys"][car_ch].numpy()

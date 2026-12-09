@@ -416,3 +416,78 @@ cutoff_frequency_bin = 2
     assert row["Reporter_lock_in_mean"] > 0.45
     assert row["Reporter_lock_in_z_mean"] > 8.0
     assert row["Reporter_lock_in_coupling_pct_mean"] == pytest.approx(80.0 * math.cos(0.15), rel=0.15)
+    # By default full-field TOML FFT jobs omit the 4D `(n_bins, C, Y, X)` spectrum cubes (`save_full_spectra=False`)
+    for cube_k in ("full_amplitude", "normalized_amplitude", "phase", "z_score"):
+        assert cube_k not in ff
+    assert "tables" in root and "fft_cells" in root["tables"]
+
+
+def test_fft_save_full_spectra_and_vocoder_compact_zarr_options(tmp_path):
+    """Verify `save_full_spectra`/`save_spectra` on FFT Zarr and `compact`/`include_diagnostics` on Vocoder."""
+    import tifffile
+    import zarr
+    from cellstream.fft.process import process_zarr_store as process_fft_zarr
+    from cellstream.io import read_dataframe_from_zarr_group
+    from cellstream.spectral import VOCODER_DIAGNOSTIC_KEYS, generate_vocoder_features
+    from cellstream.stages import run_ingest_stage, run_vocoder_stage
+
+    mov, mask = _make_cortical_ring_movie(t_len=64, dt_sec=2.0, freq_hz=0.05, phase_lag_rad=0.1, noise_sd=0.1)
+    img_dir = tmp_path / "imgs"
+    msk_dir = tmp_path / "msks"
+    out_dir = tmp_path / "zarr_out"
+    img_dir.mkdir()
+    msk_dir.mkdir()
+    tifffile.imwrite(
+        str(img_dir / "fov.tif"),
+        mov.numpy().astype(np.float32),
+        imagej=True,
+        metadata={"axes": "TCYX", "finterval": 2.0},
+    )
+    tifffile.imwrite(str(msk_dir / "fov_masks.tif"), mask.numpy().astype(np.uint16))
+
+    run_ingest_stage(images_directory=img_dir, masks_directory=msk_dir, output=out_dir, normalize_histogram=False)
+    z_path = out_dir / "fov.zarr"
+
+    # 1. Direct Python vocoder: default keeps diagnostics; `compact=True` / `include_diagnostics=False` drops the 6 QC maps
+    voc_full = generate_vocoder_features(mov, dt_s=2.0, min_freq_mhz=20.0, max_freq_mhz=100.0, device="cpu")
+    voc_comp = generate_vocoder_features(mov, dt_s=2.0, min_freq_mhz=20.0, max_freq_mhz=100.0, device="cpu", compact=True)
+    voc_nodg = generate_vocoder_features(
+        mov, dt_s=2.0, min_freq_mhz=20.0, max_freq_mhz=100.0, device="cpu", include_diagnostics=False
+    )
+    for dk in VOCODER_DIAGNOSTIC_KEYS:
+        assert dk in voc_full
+        assert dk not in voc_comp
+        assert dk not in voc_nodg
+    for pk in ("freq_mhz", "z_score", "amp_phys", "phase", "dphi_deg", "floater_valid", "harmonic_lock"):
+        assert torch.allclose(voc_full[pk], voc_comp[pk], equal_nan=True)
+
+    # 2. Zarr vocoder stage: full -> re-run with `compact=True` removes the 6 QC maps from `vocoder/`
+    run_vocoder_stage(z_path, min_freq_mhz=20.0, max_freq_mhz=100.0, device="cpu", compact=False)
+    root = zarr.open_group(str(z_path), mode="r")
+    for dk in VOCODER_DIAGNOSTIC_KEYS:
+        assert dk in root["vocoder"]
+
+    run_vocoder_stage(z_path, min_freq_mhz=20.0, max_freq_mhz=100.0, device="cpu", compact=True)
+    root = zarr.open_group(str(z_path), mode="r")
+    for dk in VOCODER_DIAGNOSTIC_KEYS:
+        assert dk not in root["vocoder"]
+    for pk in ("freq_mhz", "z_score", "amp_phys", "phase", "dphi_deg", "floater_valid", "harmonic_lock"):
+        assert pk in root["vocoder"]
+    assert "cells" in root["tables"]
+    df_cells_emb = read_dataframe_from_zarr_group(root["tables"]["cells"])
+    assert df_cells_emb is not None and len(df_cells_emb) == 1
+
+    # 3. FFT full-field Zarr: `save_spectra=True` persists 4D cubes; default (`False`) omits/cleans them while keeping 2D maps & table
+    process_fft_zarr(str(z_path), process_full_field=True, lock_in=True, save_spectra=True, device="cpu")
+    root = zarr.open_group(str(z_path), mode="r")
+    ff_grp = root["fft"]["raw_timeseries"]
+    for sk in ("full_amplitude", "normalized_amplitude", "phase", "z_score"):
+        assert sk in ff_grp
+
+    process_fft_zarr(str(z_path), process_full_field=True, lock_in=True, save_full_spectra=False, device="cpu")
+    root = zarr.open_group(str(z_path), mode="r")
+    ff_grp = root["fft"]["raw_timeseries"]
+    for sk in ("full_amplitude", "normalized_amplitude", "phase", "z_score"):
+        assert sk not in ff_grp
+    for qk in ("queried_amplitude", "queried_z_score", "frequencies_mhz", "lock_in", "lock_in_z"):
+        assert qk in ff_grp
