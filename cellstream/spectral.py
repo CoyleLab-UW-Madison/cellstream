@@ -186,6 +186,9 @@ def generate_vocoder_features(
     metadata: Optional[Any] = None,
     compensate_channel_delays: bool = True,
     carrier_lock_outputs: bool = False,
+    phase_mode: str = "dual_phase",
+    phase_offset_sec: float = 0.0,
+    phase_offset_rad: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -197,6 +200,10 @@ def generate_vocoder_features(
     """
     from .tensor import resolve_image_and_metadata
     from .utils import _coerce_tensor
+
+    pm = str(phase_mode).strip().lower()
+    if pm not in ("dual_phase", "in_phase", "anti_phase"):
+        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
 
     raw_img, resolved_meta, _ = resolve_image_and_metadata(
         image, metadata=metadata, z_policy=z_policy, float_for_dsp=True
@@ -233,6 +240,9 @@ def generate_vocoder_features(
                 metadata=resolved_meta,
                 compensate_channel_delays=compensate_channel_delays,
                 carrier_lock_outputs=carrier_lock_outputs,
+                phase_mode=pm,
+                phase_offset_sec=phase_offset_sec,
+                phase_offset_rad=phase_offset_rad,
             )
             for z in range(Z)
         ]
@@ -323,6 +333,8 @@ def generate_vocoder_features(
         norm_amp_locked = torch.zeros((C, n_pix), dtype=torch.float32)
         z_score_locked = torch.zeros((C, n_pix), dtype=torch.float32)
         phase_locked = torch.zeros((C, n_pix), dtype=torch.float32)
+        lock_in_null_sigma = torch.zeros((C, n_pix), dtype=torch.float32)
+        flat_px_locked = torch.zeros((C, n_pix), dtype=torch.bool)
 
     for s in tqdm(range(0, n_pix, bs), desc="Vocoder batches", leave=False, disable=(n_pix <= bs)):
         e = min(s + bs, n_pix)
@@ -478,16 +490,33 @@ def generate_vocoder_features(
             car_pk_idx = pk_bin[car_idx : car_idx + 1].expand(C, -1).unsqueeze(0)  # (1, C, B)
             lk_cpx = torch.gather(fft_full, 0, car_pk_idx).squeeze(0)
             lk_mag = lk_cpx.abs()
-            lk_amp = (2.0 * lk_mag) / (float(T) * win_mean)
+            phys_fac = 2.0 / (float(T) * win_mean)
+            lk_amp = lk_mag * phys_fac
             lk_norm = lk_mag / (mag_full.sum(dim=0) + 1e-12)
             lk_ph = torch.angle(lk_cpx)
             # Evaluate locked-bin z-score against each channel's own background floor
             lk_z = (lk_mag - bg_mean) / (bg_std + 1e-8)
             lk_z = torch.where(flat_px, torch.zeros_like(lk_z), lk_z)
+            # Carrier-centered off-carrier power mean -> pixelwise 1D lock-in noise std (sigma_1d)
+            lk_not_ml = (bins_pos - car_pk_idx).abs() > int(main_lobe_exclusion_bins)
+            lk_bg_m = (
+                (bins_pos >= k_min if use_subband_excl else torch.ones_like(bins_pos, dtype=torch.bool))
+                & lk_not_ml
+                & ((bins_pos - 2 * car_pk_idx).abs() > 1)
+            )
+            lk_cnt = lk_bg_m.float().sum(dim=0)
+            lk_bg_m = torch.where(lk_cnt.unsqueeze(0) >= 2.0, lk_bg_m, lk_not_ml)
+            lk_cnt = lk_bg_m.float().sum(dim=0)
+            lk_bg_m = torch.where(lk_cnt.unsqueeze(0) >= 1.0, lk_bg_m, bins_pos != car_pk_idx)
+            lk_cnt = lk_bg_m.float().sum(dim=0).clamp(min=1.0)
+            lk_bg_pow = ((pos_mag ** 2) * lk_bg_m.float()).sum(dim=0) / lk_cnt
+            lk_sig1d = torch.sqrt((0.5 * lk_bg_pow).clamp(min=0.0)) * phys_fac
             amp_phys_locked[:, s:e] = lk_amp.cpu()
             norm_amp_locked[:, s:e] = lk_norm.cpu()
             z_score_locked[:, s:e] = lk_z.cpu()
             phase_locked[:, s:e] = lk_ph.cpu()
+            lock_in_null_sigma[:, s:e] = lk_sig1d.cpu()
+            flat_px_locked[:, s:e] = flat_px.cpu()
 
     # Reshape back to (C, Z, H, W) when keep_3d else (C, H, W)
     out_shape = (C, *spatial_shape)
@@ -541,17 +570,59 @@ def generate_vocoder_features(
     }
     if carrier_lock_outputs:
         ph_lk = phase_locked.reshape(out_shape)
+        amp_lk = amp_phys_locked.reshape(out_shape)
+        sig_lk = lock_in_null_sigma.reshape(out_shape)
+        flat_lk = flat_px_locked.reshape(out_shape)
         dphi_lk = ph_lk - ph_lk[car_idx : car_idx + 1]
+        view_shape = (C, *([1] * len(spatial_shape)))
+        non_car = torch.ones(C, dtype=torch.bool)
+        non_car[car_idx] = False
+        non_car_v = non_car.view(view_shape)
+        car_freq_hz = freq_out[car_idx : car_idx + 1] / 1000.0
+
+        rel_delay = torch.zeros(view_shape, dtype=torch.float32)
         if channel_delays_s is not None and len(channel_delays_s) >= C:
-            view_shape = (C, *([1] * len(spatial_shape)))
             delays = torch.as_tensor(list(channel_delays_s[:C]), dtype=torch.float32).view(view_shape)
             rel_delay = delays - delays[car_idx : car_idx + 1]
-            car_freq_hz = freq_out[car_idx : car_idx + 1] / 1000.0
+        if abs(float(phase_offset_sec)) > 1e-9:
+            rel_delay = rel_delay + torch.where(
+                non_car_v,
+                torch.full_like(rel_delay, float(phase_offset_sec)),
+                torch.zeros_like(rel_delay),
+            )
+        if bool((rel_delay.abs() > 1e-9).any()):
             dphi_lk = dphi_lk - 2.0 * math.pi * car_freq_hz * rel_delay
-        out_dict["amp_phys_locked"] = amp_phys_locked.reshape(out_shape)
+        if abs(float(phase_offset_rad)) > 1e-12:
+            dphi_lk = torch.where(non_car_v, dphi_lk - float(phase_offset_rad), dphi_lk)
+        dphi_lk = torch.where(non_car_v, dphi_lk, torch.zeros_like(dphi_lk))
+
+        li_x = amp_lk * torch.cos(dphi_lk)
+        li_y = amp_lk * torch.sin(dphi_lk)
+        if pm == "dual_phase":
+            li_val = torch.hypot(li_x, li_y)
+            li_z = li_val / (math.sqrt(2.0) * sig_lk + 1e-8)
+        elif pm == "in_phase":
+            li_val = li_x
+            li_z = li_val / (sig_lk + 1e-8)
+        else:  # anti_phase
+            li_val = -li_x
+            li_z = li_val / (sig_lk + 1e-8)
+        li_z = torch.where(flat_lk, torch.zeros_like(li_z), li_z)
+        li_ph = torch.atan2(li_y, li_x)
+
+        out_dict["amp_phys_locked"] = amp_lk
         out_dict["norm_amp_locked"] = norm_amp_locked.reshape(out_shape)
         out_dict["z_score_locked"] = z_score_locked.reshape(out_shape)
         out_dict["phase_diff_locked"] = (dphi_lk % (2.0 * math.pi)).abs()
+        out_dict["lock_in_x"] = li_x
+        out_dict["lock_in_y"] = li_y
+        out_dict["lock_in"] = li_val
+        out_dict["lock_in_phase"] = li_ph
+        out_dict["lock_in_null_sigma"] = sig_lk
+        out_dict["lock_in_z"] = li_z
+        attrs["phase_mode"] = pm
+        attrs["phase_offset_sec"] = float(phase_offset_sec)
+        attrs["phase_offset_rad"] = float(phase_offset_rad)
     return out_dict
 
 

@@ -4,20 +4,45 @@ cellstream.analysis
 Tools for aggregating per-pixel data into single-cell statistics and dataframes.
 """
 
+import math
 import pandas as pd
 import torch
 import re
 
-from .utils import scatter_circular_mean_std, scatter_mean_std
+from .utils import scatter_circular_mean_std, scatter_mean_std, scatter_weighted_mean_std
 
-def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
+def extract_single_cell_data(
+    masks_dict,
+    feature_maps,
+    mean_levels_image=None,
+    *,
+    carrier_index=None,
+    phase_mode=None,
+    spatial_weight=None,
+    full_fft_features=None,
+):
     """
     Aggregate per-pixel feature maps `(F, C, Y, X)` or `(C, Y, X)` into per-label
     spatial means and standard deviations using 2D integer segmentation masks.
 
+    When Cartesian lock-in maps (`lock_in_x`, `lock_in_y`) are present in `feature_maps`,
+    automatically performs Carrier-Weighted Spatial Lock-In—aggregating signed `(X_p, Y_p)`
+    weighted by pixelwise carrier amplitude first, then projecting to `phase_mode`
+    (`"dual_phase"`, `"in_phase"`, or `"anti_phase"`), computing coherent `lock_in_phase`,
+    `lock_in_coupling_pct`, and exact off-carrier matched-filter `lock_in_z`.
+
     Note: Label `0` (`cell_id == 0` in `create_dataframe`) represents background
     pixels outside segmented cells (`label >= 1`).
     """
+    attrs = feature_maps.get("_attrs") if isinstance(feature_maps.get("_attrs"), dict) else {}
+    eff_carrier_idx = int(carrier_index if carrier_index is not None else attrs.get("carrier_index", 0))
+    eff_phase_mode = str(phase_mode if phase_mode is not None else attrs.get("phase_mode", "dual_phase")).strip().lower()
+    if eff_phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
+        raise ValueError(f"Unsupported phase_mode '{eff_phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    eff_spatial_weight = str(spatial_weight if spatial_weight is not None else attrs.get("spatial_weight", "carrier")).strip().lower()
+    if eff_spatial_weight not in ("carrier", "uniform"):
+        raise ValueError(f"Unsupported spatial_weight '{eff_spatial_weight}'. Expected 'carrier' or 'uniform'.")
+
     # Get spatial dimensions from first tensor feature (skip metadata keys like '_attrs')
     tensor_items = [(k, v) for k, v in feature_maps.items() if k != "_attrs" and isinstance(v, torch.Tensor)]
     if not tensor_items:
@@ -38,11 +63,54 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
     if mean_levels_image is not None:
         reshaped_mean_levels = mean_levels_image.reshape(-1, X * Y)
 
+    has_lock_in_xy = (
+        ("lock_in_x" in reshaped_features)
+        and ("lock_in_y" in reshaped_features)
+        and (reshaped_features["lock_in_x"].shape == reshaped_features["lock_in_y"].shape)
+        and (reshaped_features["lock_in_x"].shape[0] == C)
+    )
+    car_idx_safe = min(max(0, eff_carrier_idx), max(0, C - 1))
+    car_w_flat = None
+    if eff_spatial_weight == "carrier" and "queried_amplitude" in reshaped_features:
+        qa_flat = reshaped_features["queried_amplitude"]
+        if qa_flat.shape[0] > car_idx_safe:
+            car_w_flat = qa_flat[car_idx_safe : car_idx_safe + 1].float().clamp(min=0.0)
+
+    # Determine physical amplitude scaling factor when reconciling full_amplitude against vocoder lock-in maps
+    full_phys_scale = 1.0
+    if full_fft_features is not None and attrs.get("vocoder_mode") == "phase_vocoder_2subwin":
+        ff_attrs = full_fft_features.get("_attrs") if isinstance(full_fft_features.get("_attrs"), dict) else {}
+        t_n = int(ff_attrs.get("n_frames") or (attrs.get("sampling") or {}).get("N") or 0)
+        if t_n >= 2:
+            w_name = str(ff_attrs.get("window") or "hann").strip().lower()
+            w_t = torch.hann_window(t_n, periodic=False, dtype=torch.float32)
+            if w_name in ("hann2", "hann_sq"):
+                w_t = w_t * w_t
+            elif w_name in ("none", "rect", "boxcar"):
+                w_t = torch.ones(t_n, dtype=torch.float32)
+            full_phys_scale = 2.0 / (float(t_n) * max(float(w_t.mean().item()), 1e-12))
+
+    _lock_in_handled = {
+        "lock_in",
+        "lock_in_x",
+        "lock_in_y",
+        "lock_in_phase",
+        "lock_in_z",
+        "lock_in_null_sigma",
+        "lock_in_coupling_pct",
+    }
+
     def compute_stats(mask_flat, dim_size):
         stats = {}
         for key, val in reshaped_features.items():
+            if has_lock_in_xy and key in _lock_in_handled:
+                continue
             key_low = str(key).lower()
-            if "phase" in key_low:
+            if key_low == "carrier_weighted_amp":
+                mean_t, std_t = scatter_weighted_mean_std(
+                    val, car_w_flat, mask_flat, dim=-1, dim_size=dim_size
+                )
+            elif "phase" in key_low:
                 wrap_mode = "2pi" if "difference" in key_low else "signed"
                 mean_t, std_t = scatter_circular_mean_std(
                     val, mask_flat, dim=-1, dim_size=dim_size, wrap=wrap_mode
@@ -51,6 +119,95 @@ def extract_single_cell_data(masks_dict, feature_maps, mean_levels_image=None):
                 mean_t, std_t = scatter_mean_std(val, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
             stats[key] = mean_t
             stats[f"{key}_sd"] = std_t
+
+        if has_lock_in_xy:
+            lx_f = reshaped_features["lock_in_x"].float()
+            ly_f = reshaped_features["lock_in_y"].float()
+            x_mean, x_std = scatter_weighted_mean_std(lx_f, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
+            y_mean, y_std = scatter_weighted_mean_std(ly_f, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
+
+            if eff_phase_mode == "dual_phase":
+                li_mean = torch.hypot(x_mean, y_mean)
+                li_std = torch.hypot(x_std, y_std) * (2.0 ** -0.5)
+            elif eff_phase_mode == "in_phase":
+                li_mean = x_mean
+                li_std = x_std
+            else:  # anti_phase
+                li_mean = -x_mean
+                li_std = x_std
+
+            ph_mean = torch.atan2(y_mean, x_mean)
+            r_inst = torch.hypot(x_mean, y_mean).clamp(min=1e-6)
+            ph_std = (torch.hypot(x_std, y_std) * (2.0 ** -0.5) / r_inst).clamp(max=float(math.pi))
+
+            stats["lock_in"] = li_mean
+            stats["lock_in_sd"] = li_std
+            stats["lock_in_x"] = x_mean
+            stats["lock_in_x_sd"] = x_std
+            stats["lock_in_y"] = y_mean
+            stats["lock_in_y_sd"] = y_std
+            stats["lock_in_phase"] = ph_mean
+            stats["lock_in_phase_sd"] = ph_std
+
+            # Carrier-matched fractional coupling (%) relative to carrier-weighted carrier amplitude
+            if "queried_amplitude" in reshaped_features and reshaped_features["queried_amplitude"].shape[0] > car_idx_safe:
+                car_a = reshaped_features["queried_amplitude"][car_idx_safe : car_idx_safe + 1].float().clamp(min=0.0)
+                car_cw, _ = scatter_weighted_mean_std(car_a, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
+                denom_c = car_cw.clamp(min=1e-6)
+                stats["lock_in_coupling_pct"] = 100.0 * li_mean / denom_c
+                stats["lock_in_coupling_pct_sd"] = 100.0 * li_std / denom_c
+
+            # Coherent single-cell off-carrier CFAR lock-in noise std (sigma_1d_cell) & Z-score
+            sig_cell = None
+            if (
+                full_fft_features is not None
+                and "full_amplitude" in full_fft_features
+                and "phase" in full_fft_features
+                and "argmaxes" in feature_maps
+            ):
+                from .fft.utils import compute_fft_lock_in_null_sigma_cell
+
+                sig_cell = compute_fft_lock_in_null_sigma_cell(
+                    full_fft_features["full_amplitude"],
+                    full_fft_features["phase"],
+                    feature_maps["argmaxes"],
+                    carrier_index=car_idx_safe,
+                    mask_flat=mask_flat,
+                    weights_flat=car_w_flat,
+                    num_labels=dim_size,
+                    cutoff_bin=int(attrs.get("cutoff_frequency_bin", 2)),
+                    phys_scale=full_phys_scale,
+                )
+            if sig_cell is None and "lock_in_null_sigma" in reshaped_features:
+                # Analytical carrier-weighted propagation fallback: sqrt(sum(w_i^2 * sig_i^2)) / sum(w_i)
+                sig_p = reshaped_features["lock_in_null_sigma"].float().clamp(min=0.0)
+                dev = sig_p.device
+                idx_l = mask_flat.to(device=dev, dtype=torch.long).unsqueeze(0).expand_as(sig_p)
+                ones = torch.ones_like(sig_p)
+                cnt = torch.zeros((C, dim_size), dtype=torch.float32, device=dev)
+                cnt.scatter_add_(-1, idx_l, ones)
+                u_s2 = torch.zeros((C, dim_size), dtype=torch.float32, device=dev)
+                u_s2.scatter_add_(-1, idx_l, sig_p.square())
+                sig_u = torch.sqrt(u_s2.clamp(min=0.0)) / cnt.clamp(min=1.0)
+                if car_w_flat is not None:
+                    w_exp = car_w_flat.to(device=dev).expand_as(sig_p)
+                    w_sum = torch.zeros((C, dim_size), dtype=torch.float32, device=dev)
+                    w2_s2 = torch.zeros((C, dim_size), dtype=torch.float32, device=dev)
+                    w_sum.scatter_add_(-1, idx_l, w_exp)
+                    w2_s2.scatter_add_(-1, idx_l, (w_exp * sig_p).square())
+                    sig_w = torch.sqrt(w2_s2.clamp(min=0.0)) / w_sum.clamp(min=1e-12)
+                    sig_cell = torch.where(w_sum > 1e-12, sig_w, sig_u)
+                else:
+                    sig_cell = sig_u
+
+            if sig_cell is not None:
+                sig_cell = sig_cell.to(device=li_mean.device, dtype=li_mean.dtype)
+                denom_z = (math.sqrt(2.0) * sig_cell) if eff_phase_mode == "dual_phase" else sig_cell
+                z_cell = torch.where(sig_cell > 1e-11, li_mean / denom_z.clamp(min=1e-8), torch.zeros_like(li_mean))
+                stats["lock_in_null_sigma"] = sig_cell
+                stats["lock_in_null_sigma_sd"] = torch.zeros_like(sig_cell)
+                stats["lock_in_z"] = z_cell
+                stats["lock_in_z_sd"] = torch.zeros_like(z_cell)
 
         if mean_levels_image is not None:
             lvl_mean, _ = scatter_mean_std(reshaped_mean_levels, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)

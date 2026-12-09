@@ -892,9 +892,15 @@ def run_vocoder_stage(
     window_mode: str = "hann",
     z_policy: Optional[str] = None,
     device: Optional[str] = None,
+    lock_in: bool = False,
+    carrier_lock_outputs: bool = False,
+    phase_mode: str = "dual_phase",
+    phase_offset_sec: float = 0.0,
+    phase_offset_rad: float = 0.0,
 ) -> Dict[str, Any]:
     """Compute Phase Vocoder spectral maps into shared Zarr store(s) and update cell tables if masks exist."""
     tables: List[str] = []
+    want_lock = bool(lock_in or carrier_lock_outputs or str(phase_mode).strip().lower() != "dual_phase")
     for sp in iter_zarr_stores(zarr_path):
         root = _open_group_rw(sp)
         ts, _ = _get_active_timeseries(root)
@@ -920,6 +926,10 @@ def run_vocoder_stage(
             carrier_channel=car_ch,
             z_policy=eff_z,
             device=device,
+            carrier_lock_outputs=want_lock,
+            phase_mode=phase_mode,
+            phase_offset_sec=phase_offset_sec,
+            phase_offset_rad=phase_offset_rad,
         )
 
         if ts.dim() == 5:

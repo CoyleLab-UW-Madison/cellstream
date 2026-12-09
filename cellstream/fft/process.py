@@ -40,7 +40,7 @@ except ImportError:
 from ..io import load_image, load_masks, _sanitize_metadata, create_zarr_array, save_dataframe_safely
 from ..utils import downsample, normalize_dims, filter_masks_by_area
 from ..analysis import extract_single_cell_data, create_dataframe, reshape_to_longform
-from .utils import _vocoder_to_queried_fft_features, generate_fft_features, query_fft_features
+from .utils import _vocoder_to_queried_fft_features, _want_fft_lock_in, generate_fft_features, query_fft_features
 
 
 def _collapse_mask_for_static_fft(mask_t):
@@ -267,8 +267,20 @@ def process_image_cellstreams(
 
     mean_image = image.mean(axis=0)
 
+    lock_in_flag = bool(kwargs.get("lock_in", False))
+    phase_mode_val = str(kwargs.get("phase_mode", "dual_phase")).strip().lower()
+    spatial_weight_val = str(kwargs.get("spatial_weight", "carrier")).strip().lower()
+    phase_offset_sec_val = float(kwargs.get("phase_offset_sec", 0.0))
+    phase_offset_rad_val = float(kwargs.get("phase_offset_rad", 0.0))
+    want_lock_in = _want_fft_lock_in(
+        kwargs.get("fft_features_to_process"),
+        lock_in=lock_in_flag,
+        phase_mode=phase_mode_val,
+    )
+
     need_full_fft = bool(
         (not vocoder)
+        or want_lock_in
         or return_fft_features
         or crop_zarrs
         or save_full_field
@@ -276,16 +288,29 @@ def process_image_cellstreams(
         or save_processed_timeseries
     )
 
+    eff_detrend = kwargs.get("detrend_degree", auto_seg_kw.get("detrend_degree"))
+    eff_win_mode = kwargs.get("window_mode", kwargs.get("window", auto_seg_kw.get("window_mode", "hann")))
+
     fft_features = None
     if need_full_fft:
         logger.info("Generating FFT features...")
+        fft_gen_kw = dict(kwargs)
         if save_processed_timeseries:
-            kwargs["return_timeseries"] = True
+            fft_gen_kw["return_timeseries"] = True
+        if vocoder and want_lock_in:
+            # Align full-spectrum preprocessing with Phase Vocoder so empirical off-carrier null matches
+            fft_gen_kw.setdefault("normalize_histogram", False)
+            fft_gen_kw.setdefault("detrend_degree", int(eff_detrend if eff_detrend is not None else 1))
+            fft_gen_kw.setdefault("window", eff_win_mode or "hann")
+            if min_freq_mhz is not None:
+                fft_gen_kw.setdefault("min_freq_mhz", min_freq_mhz)
+            if max_freq_mhz is not None:
+                fft_gen_kw.setdefault("max_freq_mhz", max_freq_mhz)
         fft_features = generate_fft_features(
             image,
             metadata=resolved_meta,
             sampling=sampling,
-            **kwargs,
+            **fft_gen_kw,
         )
         if acquisition_metadata is not None and isinstance(fft_features.get("_attrs"), dict):
             fft_features["_attrs"]["acquisition"] = acquisition_metadata
@@ -306,8 +331,6 @@ def process_image_cellstreams(
             f_max_v = min(nyq_mhz * 0.98, float(kwargs["max_bin"]) * df_mhz)
         else:
             f_max_v = nyq_mhz * 0.95
-        eff_detrend = kwargs.get("detrend_degree", auto_seg_kw.get("detrend_degree"))
-        eff_win_mode = kwargs.get("window_mode", auto_seg_kw.get("window_mode", "hann"))
         voc_out = generate_vocoder_features(
             image,
             dt_s=eff_dt,
@@ -317,13 +340,16 @@ def process_image_cellstreams(
             main_lobe_exclusion_bins=int(kwargs.get("main_lobe_exclusion_bins", 2)),
             subwindow_frac=float(kwargs.get("subwindow_frac", 0.75)),
             demodulate_envelope=bool(kwargs.get("demodulate_envelope", False)),
-            window_mode=eff_win_mode,
+            window_mode=eff_win_mode or "hann",
             carrier_channel=int(carrier_index),
             batch_size=kwargs.get("batch_size", "auto"),
             device=kwargs.get("device"),
             metadata=resolved_meta,
             compensate_channel_delays=bool(kwargs.get("compensate_channel_delays", True)),
             carrier_lock_outputs=True,
+            phase_mode=phase_mode_val,
+            phase_offset_sec=phase_offset_sec_val,
+            phase_offset_rad=phase_offset_rad_val,
         )
         req_feats = kwargs.get("fft_features_to_process") or ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
         queried_fft_features = _vocoder_to_queried_fft_features(
@@ -333,6 +359,9 @@ def process_image_cellstreams(
             carrier_index=int(carrier_index),
             eff_sampling=sampling,
             resolved_meta=resolved_meta,
+            want_lock_in=want_lock_in,
+            phase_mode=phase_mode_val,
+            spatial_weight=spatial_weight_val,
         )
         if fft_features is not None and isinstance(fft_features.get("_attrs"), dict):
             fft_features["_attrs"]["vocoder"] = True
@@ -361,7 +390,15 @@ def process_image_cellstreams(
                 logger.warning(f" Feature '{queried_feature_key}' not found in queried_fft_features. Skipping threshold.")
 
     logger.info("Extracting single-cell data...")
-    results = extract_single_cell_data(masks_dict, queried_fft_features, mean_image)
+    results = extract_single_cell_data(
+        masks_dict,
+        queried_fft_features,
+        mean_image,
+        carrier_index=int(carrier_index),
+        phase_mode=phase_mode_val,
+        spatial_weight=spatial_weight_val,
+        full_fft_features=fft_features,
+    )
 
     logger.info("making dataframe...")
     df = create_dataframe(results, channel_names, image_filename, masks_filename)
@@ -859,10 +896,14 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         max_freq_mhz = kwargs.get("max_freq_mhz", None)
 
         kwargs_no_device = {k: v for k, v in kwargs.items() if k not in [
-            "device", "process_full_field", "crop_zarrs", 
+            "device", "process_full_field", "crop_zarrs",
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
-            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy"
+            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
+            "channel_names", "save_cell_table",
         ]}
+        if kwargs_no_device.get("vocoder", False) and "return_timeseries" not in kwargs_no_device:
+            # Automatically pass timeseries to Phase Vocoder in Zarr full-field mode
+            kwargs_no_device["return_timeseries"] = True
         if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
             from ..metadata import freq_mhz_to_fft_bins
 
@@ -894,14 +935,28 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         with progress_ctx as progress:
             if RICH_AVAILABLE:
                 kwargs_no_device['rich_progress'] = progress
-            fft_features = generate_fft_features(image_tensor, device=device, **kwargs_no_device)
+            fft_features = generate_fft_features(
+                image_tensor,
+                device=device,
+                metadata=acq_meta,
+                sampling=sampling,
+                **kwargs_no_device,
+            )
             
             cutoff_frequency_bin = kwargs_no_device.pop("cutoff_frequency_bin", 0)
             carrier_index = kwargs_no_device.pop("carrier_index", kwargs_no_device.pop("carrier_channel", 0))
             
             queried_features = query_fft_features(
-                fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs_no_device
+                fft_features,
+                cutoff_frequency_bin,
+                carrier_index,
+                sampling=sampling,
+                metadata=acq_meta,
+                min_freq_mhz=min_freq_mhz,
+                max_freq_mhz=max_freq_mhz,
+                **kwargs_no_device,
             )
+            full_fft_only = {k: v for k, v in fft_features.items()}
             fft_features.update(queried_features)
         
             if RICH_AVAILABLE:
@@ -936,6 +991,53 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 
             if RICH_AVAILABLE:
                 progress.update(write_task, total=1, completed=1, description="[bold green]Wrote full-field FFT to Zarr")
+
+        # Export native single-cell FFT / Carrier-Weighted Spatial Lock-In summary table when masks exist
+        if "masks" in store and bool(kwargs.get("save_cell_table", True)):
+            try:
+                masks_arr = np.asarray(store["masks"][:])
+                masks_2d = _collapse_mask_for_static_fft(masks_arr)
+                if masks_2d is not None and int(masks_2d.max().item()) > 0:
+                    mean_img = image_tensor.mean(dim=0)
+                    sc_res = extract_single_cell_data(
+                        {"all": masks_2d},
+                        queried_features,
+                        mean_img,
+                        carrier_index=int(carrier_index),
+                        phase_mode=kwargs_no_device.get("phase_mode"),
+                        spatial_weight=kwargs_no_device.get("spatial_weight"),
+                        full_fft_features=full_fft_only,
+                    )
+                    ch_names_cfg = kwargs.get("channel_names")
+                    if isinstance(ch_names_cfg, str) and ch_names_cfg.strip().lower() == "auto":
+                        ch_names_cfg = None
+                    if ch_names_cfg is not None and len(ch_names_cfg) != int(image_tensor.shape[1]):
+                        ch_names_cfg = None
+                    if ch_names_cfg is None and acq_meta and acq_meta.get("channel_names"):
+                        if len(acq_meta["channel_names"]) == int(image_tensor.shape[1]):
+                            ch_names_cfg = list(acq_meta["channel_names"])
+                    stem_z = os.path.basename(str(zarr_path).rstrip("/\\"))
+                    if stem_z.lower().endswith(".zarr"):
+                        stem_z = stem_z[:-5]
+                    df_cells = create_dataframe(sc_res, ch_names_cfg, image_filename=stem_z, masks_filename="masks")
+                    df_cells = df_cells[df_cells["cell_id"] > 0].reset_index(drop=True)
+                    # Attach compact cell geometry (area_px, centroid_y, centroid_x)
+                    m_np = masks_2d.detach().cpu().numpy()
+                    areas, cys, cxs = [], [], []
+                    for cid_v in df_cells["cell_id"].astype(int).tolist():
+                        ys_c, xs_c = np.nonzero(m_np == cid_v)
+                        areas.append(int(len(ys_c)))
+                        cys.append(float(ys_c.mean()) if len(ys_c) else float("nan"))
+                        cxs.append(float(xs_c.mean()) if len(xs_c) else float("nan"))
+                    df_cells.insert(1, "area_px", areas)
+                    df_cells.insert(2, "centroid_y", cys)
+                    df_cells.insert(3, "centroid_x", cxs)
+                    out_tbl_dir = kwargs.get("output") or os.path.dirname(os.path.abspath(str(zarr_path)))
+                    tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
+                    saved_tbl = save_dataframe_safely(df_cells, tbl_path)
+                    store.attrs["fft_cells_table"] = str(saved_tbl)
+            except Exception as e:
+                logger.warning(f"Failed to export full-field FFT cell table for {zarr_path}: {e}")
             
         if kwargs.get("crop_zarrs", False):
             if "masks" in store:

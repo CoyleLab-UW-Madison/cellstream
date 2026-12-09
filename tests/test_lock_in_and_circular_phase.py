@@ -266,3 +266,153 @@ def test_stft_lock_in_and_zarr_crop_pipeline(tmp_path):
     sm_gap = smooth_temporal_1d(x_gap, 5)
     assert torch.isnan(sm_gap[1, 0, 7])
     assert torch.isfinite(sm_gap[1, 0, 6]) and float(sm_gap[1, 0, 6]) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("vocoder", [True, False])
+def test_fft_carrier_weighted_lock_in_scale_invariance_and_phase_modes(vocoder):
+    """
+    Verify native FFT Carrier-Weighted Spatial Lock-In (`vocoder=True` and `False`):
+      1. Strict scale invariance to global carrier intensity scaling (1x vs 1000x).
+      2. Carrier weighting suppresses quiet nuclear interiors vs uniform weighting.
+      3. `dual_phase`, `in_phase`, `anti_phase`, and `phase_offset_sec` selectivity.
+      4. Coherent off-carrier CFAR `lock_in_z` separates real coupling from pure noise.
+    """
+    from cellstream.fft import process_image_cellstreams
+    from cellstream.tensor import CellStreamTensor
+
+    dt_sec = 2.0
+    freq_hz = 0.05
+    dt_turret = 1.10
+    lag_turret = 2.0 * math.pi * freq_hz * dt_turret  # +19.8 deg
+
+    mov_1x, mask = _make_cortical_ring_movie(t_len=96, dt_sec=dt_sec, freq_hz=freq_hz, phase_lag_rad=0.55, noise_sd=0.20, carrier_scale=1.0)
+    mov_1000x, _ = _make_cortical_ring_movie(t_len=96, dt_sec=dt_sec, freq_hz=freq_hz, phase_lag_rad=0.55, noise_sd=0.20, carrier_scale=1000.0)
+    meta = {"dt_s": dt_sec, "channel_names": ["MinD", "Reporter"]}
+
+    common_kw = dict(
+        carrier_index=0,
+        channel_names="auto",
+        min_freq_mhz=15.0,
+        max_freq_mhz=120.0,
+        normalize_histogram=False,
+        detrend_degree=1,
+        window="hann",
+        vocoder=vocoder,
+        lock_in=True,
+    )
+    df_1x = process_image_cellstreams(CellStreamTensor(mov_1x, metadata=meta), mask, spatial_weight="carrier", phase_mode="dual_phase", **common_kw)
+    df_1000x = process_image_cellstreams(CellStreamTensor(mov_1000x, metadata=meta), mask, spatial_weight="carrier", phase_mode="dual_phase", **common_kw)
+    df_unif = process_image_cellstreams(CellStreamTensor(mov_1x, metadata=meta), mask, spatial_weight="uniform", phase_mode="dual_phase", **common_kw)
+
+    c_1x = df_1x[df_1x["cell_id"] == 1].iloc[0]
+    c_1000x = df_1000x[df_1000x["cell_id"] == 1].iloc[0]
+    c_unif = df_unif[df_unif["cell_id"] == 1].iloc[0]
+
+    # 1. 1000x carrier scaling cancels identically
+    assert c_1x["Reporter_lock_in_mean"] == pytest.approx(c_1000x["Reporter_lock_in_mean"], rel=1e-3, abs=1e-4)
+    # 2. Carrier weighting beats uniform weighting on cortical ring with quiet nuclear core
+    assert c_1x["Reporter_lock_in_mean"] > c_unif["Reporter_lock_in_mean"] * 1.15
+    # 3. Coherent phase recovery & strong off-carrier CFAR lock-in Z-score
+    assert abs(c_1x["Reporter_lock_in_phase_mean"] - 0.55) < 0.08
+    assert c_1x["Reporter_lock_in_z_mean"] > 8.0
+    # Carrier-matched coupling ratio should recover ~80% (0.8 / 1.0)
+    assert c_1x["Reporter_lock_in_coupling_pct_mean"] == pytest.approx(80.0, rel=0.12)
+
+    # 4. In-phase vs anti-phase sign selectivity & phase_offset_sec compensation
+    mov_lag, _ = _make_cortical_ring_movie(t_len=96, dt_sec=dt_sec, freq_hz=freq_hz, phase_lag_rad=lag_turret, noise_sd=0.05)
+    mov_anti, _ = _make_cortical_ring_movie(t_len=96, dt_sec=dt_sec, freq_hz=freq_hz, phase_lag_rad=math.pi, noise_sd=0.05)
+
+    df_uncomp = process_image_cellstreams(CellStreamTensor(mov_lag, metadata=meta), mask, phase_mode="in_phase", **common_kw)
+    df_comp = process_image_cellstreams(CellStreamTensor(mov_lag, metadata=meta), mask, phase_mode="in_phase", phase_offset_sec=dt_turret, **common_kw)
+    c_u = df_uncomp[df_uncomp["cell_id"] == 1].iloc[0]
+    c_c = df_comp[df_comp["cell_id"] == 1].iloc[0]
+    assert c_c["Reporter_lock_in_mean"] > c_u["Reporter_lock_in_mean"]
+    assert abs(c_c["Reporter_lock_in_phase_mean"]) < 0.05
+
+    df_in_180 = process_image_cellstreams(CellStreamTensor(mov_anti, metadata=meta), mask, phase_mode="in_phase", **common_kw)
+    df_anti_180 = process_image_cellstreams(CellStreamTensor(mov_anti, metadata=meta), mask, phase_mode="anti_phase", **common_kw)
+    v_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in_mean"].iloc[0])
+    v_anti = float(df_anti_180[df_anti_180["cell_id"] == 1]["Reporter_lock_in_mean"].iloc[0])
+    z_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in_z_mean"].iloc[0])
+    assert v_in < -0.50 and z_in < -8.0
+    assert v_anti == pytest.approx(-v_in, rel=1e-5)
+
+    # 5. Pure-noise reporter yields |Z| < 3 (no false positive hallucination)
+    rng = np.random.default_rng(123)
+    mov_null = mov_1x.clone()
+    mov_null[:, 1] = torch.from_numpy(rng.normal(0.0, 0.30, size=tuple(mov_1x[:, 1].shape)).astype(np.float32))
+    df_null = process_image_cellstreams(CellStreamTensor(mov_null, metadata=meta), mask, phase_mode="in_phase", **common_kw)
+    assert abs(float(df_null[df_null["cell_id"] == 1]["Reporter_lock_in_z_mean"].iloc[0])) < 3.0
+
+
+def test_fft_lock_in_zarr_and_toml_pipeline(tmp_path):
+    """Verify declarative TOML `ingest -> fft (vocoder=true, lock_in=true, phase_mode='in_phase')` writes Zarr maps & cell parquet."""
+    import tifffile
+    import zarr
+    from cellstream.io import load_dataframe_safely
+    from cellstream.runner import run_pipeline
+
+    mov, mask = _make_cortical_ring_movie(t_len=96, dt_sec=2.0, freq_hz=0.05, phase_lag_rad=0.15, noise_sd=0.15)
+    img_dir = tmp_path / "imgs"
+    msk_dir = tmp_path / "msks"
+    out_dir = tmp_path / "out"
+    img_dir.mkdir()
+    msk_dir.mkdir()
+    tifffile.imwrite(
+        str(img_dir / "sample01.tif"),
+        mov.numpy().astype(np.float32),
+        imagej=True,
+        metadata={"axes": "TCYX", "finterval": 2.0},
+    )
+    tifffile.imwrite(str(msk_dir / "sample01_masks.tif"), mask.numpy().astype(np.uint16))
+
+    toml_path = tmp_path / "fft_lock_in_test.toml"
+    toml_path.write_text(
+        f"""
+[defaults]
+images = "{img_dir.as_posix()}"
+masks = "{msk_dir.as_posix()}"
+output = "{out_dir.as_posix()}"
+carrier_channel = 0
+use_gpu = false
+
+[[jobs]]
+type = "ingest"
+normalize_histogram = false
+
+[[jobs]]
+type = "fft"
+process_full_field = true
+crop_zarrs = false
+normalize_histogram = false
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "in_phase"
+spatial_weight = "carrier"
+channel_names = ["MinD", "Reporter"]
+cutoff_frequency_bin = 2
+""",
+        encoding="utf-8",
+    )
+
+    run_pipeline(toml_path)
+
+    z_path = out_dir / "sample01.zarr"
+    assert z_path.exists()
+    root = zarr.open_group(str(z_path), mode="r")
+    ff = root["fft"]["raw_timeseries"]
+    for k in ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "lock_in_null_sigma"):
+        assert k in ff, f"Missing native full-field FFT lock-in array '{k}' in Zarr"
+
+    tbl_path = out_dir / "sample01_fft_cells.parquet"
+    assert tbl_path.exists() or (out_dir / "sample01_fft_cells.csv").exists()
+    df = load_dataframe_safely(tbl_path if tbl_path.exists() else (out_dir / "sample01_fft_cells.csv"))
+    assert len(df) == 1
+    row = df.iloc[0]
+    assert int(row["cell_id"]) == 1
+    assert row["area_px"] > 100
+    assert row["Reporter_lock_in_mean"] > 0.45
+    assert row["Reporter_lock_in_z_mean"] > 8.0
+    assert row["Reporter_lock_in_coupling_pct_mean"] == pytest.approx(80.0 * math.cos(0.15), rel=0.15)

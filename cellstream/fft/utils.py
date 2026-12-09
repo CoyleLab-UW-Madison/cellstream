@@ -31,6 +31,105 @@ from ..utils import normalize_dims, normalize_histogram as norm_hist, downsample
 from ..analysis import extract_single_cell_data
 
 
+_FFT_LOCK_IN_TOKENS = ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "carrier_weighted_amp")
+_RAW_FFT_FEATURE_KEYS = ("full_amplitude", "normalized_amplitude", "z_score", "phase")
+
+
+def _want_fft_lock_in(fft_features_to_process, lock_in: bool = False, phase_mode: str = "dual_phase") -> bool:
+    if bool(lock_in):
+        return True
+    if str(phase_mode).strip().lower() != "dual_phase":
+        return True
+    if fft_features_to_process is not None:
+        return any(str(k).strip().lower().startswith("lock_in") for k in fft_features_to_process)
+    return False
+
+
+def compute_fft_lock_in_null_sigma_cell(
+    full_amplitude: torch.Tensor,
+    phase: torch.Tensor,
+    argmaxes: torch.Tensor,
+    carrier_index: int,
+    mask_flat: torch.Tensor,
+    weights_flat: torch.Tensor | None,
+    num_labels: int,
+    *,
+    cutoff_bin: int = 2,
+    main_lobe_exclusion_bins: int = 2,
+    phys_scale: float = 1.0,
+) -> torch.Tensor | None:
+    """
+    Compute exact per-cell, PSF-aware matched-filter off-carrier 1D lock-in noise std
+    `sigma_1d_cell` of shape `(C, num_labels)` directly from `(F, C, Y, X)` FFT spectra.
+
+    For each off-carrier bin `k` (excluding DC, main lobe `|k - k_car| <= main_lobe_exclusion_bins`,
+    and 2nd harmonic `|k - 2*k_car| <= 1`), demodulates channel `c`'s spectrum against the cell's
+    spatial carrier phase map `phi_car(p)` using the exact same spatial carrier weights `w_p`,
+    then returns `sqrt(0.5 * mean_k(X_k^2 + Y_k^2))`.
+    """
+    from ..utils import scatter_weighted_mean_std
+
+    if full_amplitude.dim() != 4 or phase.dim() != 4:
+        return None
+    F_bins, C, H, W = full_amplitude.shape
+    N_pix = H * W
+    if F_bins <= 3 or N_pix == 0 or num_labels <= 0:
+        return None
+
+    dev = full_amplitude.device
+    idx_flat = mask_flat.to(device=dev, dtype=torch.long).reshape(-1)
+    w_flat = weights_flat.to(device=dev, dtype=torch.float32) if weights_flat is not None else None
+    amp_flat = full_amplitude.float().reshape(F_bins, C, N_pix)
+    ph_flat = phase.float().reshape(F_bins, C, N_pix)
+
+    car_idx = min(max(0, int(carrier_index)), C - 1)
+    car_k_px = argmaxes[car_idx].to(device=dev).reshape(-1).long().clamp(0, F_bins - 1)
+
+    # Per-label representative carrier peak bin (carrier-weighted mean rounded to int)
+    k_car_mean, _ = scatter_weighted_mean_std(
+        car_k_px.float().unsqueeze(0),
+        w_flat,
+        idx_flat,
+        dim=-1,
+        dim_size=num_labels,
+    )
+    k_car_cell = torch.round(k_car_mean.squeeze(0)).long().clamp(0, F_bins - 1)  # (num_labels,)
+
+    # Gather each pixel's carrier spatial phase at its carrier peak bin
+    pix_arange = torch.arange(N_pix, device=dev)
+    phi_car = ph_flat[car_k_px, car_idx, pix_arange].unsqueeze(0)  # (1, N_pix)
+
+    k_start = max(2, min(int(cutoff_bin), F_bins - 1))
+    k_list = list(range(k_start, F_bins))
+    if not k_list:
+        return None
+
+    r2_bins = torch.zeros((len(k_list), C, num_labels), dtype=torch.float32, device=dev)
+    ps = float(phys_scale)
+    for bi, k in enumerate(k_list):
+        ak = amp_flat[k] * ps  # (C, N_pix)
+        dpk = ph_flat[k] - phi_car  # (C, N_pix)
+        xk_c, _ = scatter_weighted_mean_std(ak * torch.cos(dpk), w_flat, idx_flat, dim=-1, dim_size=num_labels)
+        yk_c, _ = scatter_weighted_mean_std(ak * torch.sin(dpk), w_flat, idx_flat, dim=-1, dim_size=num_labels)
+        r2_bins[bi] = xk_c.square() + yk_c.square()
+
+    ks = torch.tensor(k_list, device=dev, dtype=torch.long).view(-1, 1)  # (K, 1)
+    kc = k_car_cell.view(1, -1)  # (1, num_labels)
+    ml = int(main_lobe_exclusion_bins)
+    valid_strict = ((ks - kc).abs() > ml) & ((ks - 2 * kc).abs() > 1)
+    valid_fb = (ks - kc).abs() > ml
+    valid_fb2 = ks != kc
+
+    cnt_strict = valid_strict.sum(dim=0)
+    valid = torch.where(cnt_strict.unsqueeze(0) >= 3, valid_strict, valid_fb)
+    cnt_fb = valid.sum(dim=0)
+    valid = torch.where(cnt_fb.unsqueeze(0) >= 1, valid, valid_fb2)
+    denom = valid.float().sum(dim=0).clamp(min=1.0).unsqueeze(0)  # (1, num_labels)
+
+    r2_mean = (r2_bins * valid.unsqueeze(1).float()).sum(dim=0) / denom  # (C, num_labels)
+    return torch.sqrt((0.5 * r2_mean).clamp(min=1e-12))
+
+
 def _infer_batch_size(
     img_shape,
     device,
@@ -141,6 +240,20 @@ def generate_fft_features(
 
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+
+    req_lock_in = _want_fft_lock_in(
+        fft_features_to_process,
+        lock_in=bool(kwargs.get("lock_in", False)),
+        phase_mode=str(kwargs.get("phase_mode", "dual_phase")),
+    )
+    raw_fft_features = [f for f in fft_features_to_process if f in _RAW_FFT_FEATURE_KEYS]
+    if req_lock_in:
+        for req_k in ("full_amplitude", "phase"):
+            if req_k not in raw_fft_features:
+                raw_fft_features.append(req_k)
+    if not raw_fft_features:
+        raw_fft_features = list(_RAW_FFT_FEATURE_KEYS)
+    fft_features_to_process = raw_fft_features
 
     if device is not None:
         from ..utils import get_compute_device, is_mps_available
@@ -424,20 +537,30 @@ def _vocoder_to_queried_fft_features(
     carrier_index: int,
     eff_sampling=None,
     resolved_meta=None,
+    want_lock_in: bool = False,
+    phase_mode: str = "dual_phase",
+    spatial_weight: str = "carrier",
 ):
     """Convert `generate_vocoder_features(..., carrier_lock_outputs=True)` into `query_fft_features` layout."""
     queried = {}
-    if "full_amplitude" in fft_features_to_process:
+    if "full_amplitude" in fft_features_to_process or want_lock_in or "carrier_weighted_amp" in fft_features_to_process:
         queried["queried_amplitude"] = voc.get("amp_phys_locked", voc["amp_phys"])
+    if "carrier_weighted_amp" in fft_features_to_process:
+        queried["carrier_weighted_amp"] = voc.get("amp_phys_locked", voc["amp_phys"])
     if "normalized_amplitude" in fft_features_to_process and "norm_amp_locked" in voc:
         queried["queried_normalized_amplitude"] = voc["norm_amp_locked"]
     if "z_score" in fft_features_to_process:
         queried["queried_z_score"] = voc.get("z_score_locked", voc["z_score"])
-    if "phase" in fft_features_to_process:
+    if "phase" in fft_features_to_process or want_lock_in:
         if "phase_diff_locked" in voc:
             queried["queried_phase_difference"] = voc["phase_diff_locked"]
         elif "dphi_deg" in voc:
             queried["queried_phase_difference"] = (voc["dphi_deg"] * (torch.pi / 180.0)) % (2.0 * torch.pi)
+
+    if want_lock_in:
+        for k in ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "lock_in_null_sigma"):
+            if k in voc:
+                queried[k] = voc[k]
 
     queried["argmaxes"] = voc["peak_bin"]
     queried["frequencies_mhz"] = voc["freq_mhz"]
@@ -451,6 +574,11 @@ def _vocoder_to_queried_fft_features(
         "vocoder": True,
         "vocoder_mode": "phase_vocoder_2subwin",
         "channel_delays_compensated": bool(v_attrs.get("channel_delays_compensated", False)),
+        "lock_in": bool(want_lock_in),
+        "phase_mode": str(v_attrs.get("phase_mode", phase_mode)),
+        "spatial_weight": str(spatial_weight),
+        "phase_offset_sec": float(v_attrs.get("phase_offset_sec", 0.0)),
+        "phase_offset_rad": float(v_attrs.get("phase_offset_rad", 0.0)),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)
@@ -506,14 +634,25 @@ def query_fft_features(
     image_arg = kwargs.pop("image", None)
     main_lobe_exclusion_bins = int(kwargs.pop("main_lobe_exclusion_bins", 2))
     detrend_degree = int(kwargs.pop("detrend_degree", 1))
-    window_mode = kwargs.pop("window_mode", "hann")
+    window_mode = kwargs.pop("window_mode", kwargs.pop("window", "hann") or "hann")
     subwindow_frac = float(kwargs.pop("subwindow_frac", 0.75))
     demodulate_envelope = bool(kwargs.pop("demodulate_envelope", False))
     device_arg = kwargs.pop("device", None)
     batch_size_arg = kwargs.pop("batch_size", "auto")
+    lock_in_flag = bool(kwargs.pop("lock_in", False))
+    phase_mode = str(kwargs.pop("phase_mode", "dual_phase")).strip().lower()
+    if phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
+        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    spatial_weight = str(kwargs.pop("spatial_weight", "carrier")).strip().lower()
+    if spatial_weight not in ("carrier", "uniform"):
+        raise ValueError(f"Unsupported spatial_weight '{spatial_weight}'. Expected 'carrier' or 'uniform'.")
+    phase_offset_sec = float(kwargs.pop("phase_offset_sec", 0.0))
+    phase_offset_rad = float(kwargs.pop("phase_offset_rad", 0.0))
 
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+
+    want_lock_in = _want_fft_lock_in(fft_features_to_process, lock_in=lock_in_flag, phase_mode=phase_mode)
 
     if peak_method not in fft_features_to_process or peak_method not in fft_features:
         requested = peak_method
@@ -606,6 +745,9 @@ def query_fft_features(
                 metadata=resolved_meta,
                 compensate_channel_delays=compensate_channel_delays,
                 carrier_lock_outputs=True,
+                phase_mode=phase_mode,
+                phase_offset_sec=phase_offset_sec,
+                phase_offset_rad=phase_offset_rad,
             )
             return _vocoder_to_queried_fft_features(
                 voc,
@@ -614,6 +756,9 @@ def query_fft_features(
                 carrier_index=int(carrier_index),
                 eff_sampling=eff_sampling,
                 resolved_meta=resolved_meta,
+                want_lock_in=want_lock_in,
+                phase_mode=phase_mode,
+                spatial_weight=spatial_weight,
             )
 
     num_channels = fft_features[peak_method].shape[1]
@@ -666,10 +811,12 @@ def query_fft_features(
 
     queried_features = {}
 
-    if "full_amplitude" in fft_features_to_process and "full_amplitude" in fft_features:
+    if ("full_amplitude" in fft_features_to_process or want_lock_in or "carrier_weighted_amp" in fft_features_to_process) and "full_amplitude" in fft_features:
         queried_features["queried_amplitude"] = torch.gather(
             fft_features["full_amplitude"], 0, query_image
         ).squeeze(0)
+        if "carrier_weighted_amp" in fft_features_to_process:
+            queried_features["carrier_weighted_amp"] = queried_features["queried_amplitude"]
 
     if (
         "normalized_amplitude" in fft_features_to_process
@@ -688,10 +835,13 @@ def query_fft_features(
             ).squeeze(0)
 
     delays_compensated = False
-    if "phase" in fft_features_to_process and "phase" in fft_features:
+    queried_pd_signed = None
+    if ("phase" in fft_features_to_process or want_lock_in) and "phase" in fft_features:
         phase_raw = fft_features["phase"]
         phase_diff = phase_raw - phase_raw[:, carrier_index, :, :].unsqueeze(1)
         queried_pd = torch.gather(phase_diff, 0, query_image).squeeze(0)
+        non_car_v = non_carrier_mask.to(device=queried_pd.device).view(num_channels, 1, 1)
+        rel_t = torch.zeros((num_channels, 1, 1), device=queried_pd.device, dtype=queried_pd.dtype)
         if (
             compensate_channel_delays
             and resolved_meta is not None
@@ -703,16 +853,59 @@ def query_fft_features(
             ref_delay = float(resolved_meta.channel_delays_s[int(carrier_index)])
             rel_delays = [float(resolved_meta.channel_delays_s[c]) - ref_delay for c in range(num_channels)]
             if any(abs(d) > 1e-6 for d in rel_delays):
-                fs_f = float(eff_sampling["fs"])
-                N_f = float(eff_sampling["N"])
-                if subbin_all is not None:
-                    car_freq_hz = subbin_all[carrier_index : carrier_index + 1] * (fs_f / N_f)
-                else:
-                    car_freq_hz = adjusted_argmaxes[carrier_index : carrier_index + 1].float() * (fs_f / N_f)
                 rel_t = torch.tensor(rel_delays, device=queried_pd.device, dtype=queried_pd.dtype).view(num_channels, 1, 1)
-                queried_pd = queried_pd - (2.0 * torch.pi) * car_freq_hz.to(device=queried_pd.device, dtype=queried_pd.dtype) * rel_t
                 delays_compensated = True
+        if abs(phase_offset_sec) > 1e-9:
+            if eff_sampling is None:
+                raise ValueError("`phase_offset_sec` requires `sampling={'fs': ..., 'N': ...}` or `dt_s` to convert seconds to radians.")
+            rel_t = rel_t + torch.where(non_car_v, torch.full_like(rel_t, phase_offset_sec), torch.zeros_like(rel_t))
+        if eff_sampling is not None and bool((rel_t.abs() > 1e-9).any()):
+            fs_f = float(eff_sampling["fs"])
+            N_f = float(eff_sampling["N"])
+            if subbin_all is not None:
+                car_freq_hz = subbin_all[carrier_index : carrier_index + 1] * (fs_f / N_f)
+            else:
+                car_freq_hz = adjusted_argmaxes[carrier_index : carrier_index + 1].float() * (fs_f / N_f)
+            queried_pd = queried_pd - (2.0 * torch.pi) * car_freq_hz.to(device=queried_pd.device, dtype=queried_pd.dtype) * rel_t
+        if abs(phase_offset_rad) > 1e-12:
+            queried_pd = torch.where(non_car_v, queried_pd - phase_offset_rad, queried_pd)
+        queried_pd = torch.where(non_car_v, queried_pd, torch.zeros_like(queried_pd))
+        queried_pd_signed = queried_pd
         queried_features["queried_phase_difference"] = (queried_pd % (2 * torch.pi)).abs()
+
+    if want_lock_in and "queried_amplitude" in queried_features and queried_pd_signed is not None:
+        amp_lk = queried_features["queried_amplitude"].float()
+        dphi_lk = queried_pd_signed.float()
+        li_x = amp_lk * torch.cos(dphi_lk)
+        li_y = amp_lk * torch.sin(dphi_lk)
+        if phase_mode == "dual_phase":
+            li_val = torch.hypot(li_x, li_y)
+        elif phase_mode == "in_phase":
+            li_val = li_x
+        else:  # anti_phase
+            li_val = -li_x
+        queried_features["lock_in_x"] = li_x
+        queried_features["lock_in_y"] = li_y
+        queried_features["lock_in"] = li_val
+        queried_features["lock_in_phase"] = torch.atan2(li_y, li_x)
+
+        # Off-carrier pixelwise 1D lock-in noise floor sigma_1d
+        amp_src_li = fft_features.get("full_amplitude", fft_features[peak_method]).float()
+        F_tot_li = int(amp_src_li.shape[0])
+        bg_s = max(1, cutoff_frequency_bin) if (F_tot_li - max(1, cutoff_frequency_bin)) >= 8 else 1
+        pos_mag_li = amp_src_li[bg_s:]
+        bins_li = torch.arange(bg_s, F_tot_li, device=amp_src_li.device).view(-1, 1, 1, 1)
+        bm_li = ((bins_li - query_image).abs() > main_lobe_exclusion_bins) & ((bins_li - 2 * query_image).abs() > 1)
+        cnt_li = bm_li.float().sum(dim=0)
+        bm_li = torch.where(cnt_li.unsqueeze(0) >= 2.0, bm_li, (bins_li - query_image).abs() > main_lobe_exclusion_bins)
+        cnt_li = bm_li.float().sum(dim=0)
+        bm_li = torch.where(cnt_li.unsqueeze(0) >= 1.0, bm_li, bins_li != query_image)
+        cnt_li = bm_li.float().sum(dim=0).clamp(min=1.0)
+        bg_pow_li = ((pos_mag_li ** 2) * bm_li.float()).sum(dim=0) / cnt_li
+        sig_1d_li = torch.sqrt((0.5 * bg_pow_li).clamp(min=0.0))
+        queried_features["lock_in_null_sigma"] = sig_1d_li
+        denom_z = (1.4142135623730951 * sig_1d_li) if phase_mode == "dual_phase" else sig_1d_li
+        queried_features["lock_in_z"] = torch.where(sig_1d_li > 1e-12, li_val / (denom_z + 1e-8), torch.zeros_like(li_val))
 
     queried_features["argmaxes"] = adjusted_argmaxes
 
@@ -733,6 +926,11 @@ def query_fft_features(
         "vocoder": bool(vocoder),
         "vocoder_mode": "log_parabolic_cfar" if vocoder else "discrete_bin",
         "channel_delays_compensated": delays_compensated,
+        "lock_in": bool(want_lock_in),
+        "phase_mode": phase_mode,
+        "spatial_weight": spatial_weight,
+        "phase_offset_sec": float(phase_offset_sec),
+        "phase_offset_rad": float(phase_offset_rad),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)
