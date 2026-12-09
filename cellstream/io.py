@@ -1610,6 +1610,63 @@ def save_dataframe_safely(
     return out_p
 
 
+def write_dataframe_to_zarr_group(root_group, table_name: str, df) -> None:
+    """
+    Embed a pandas DataFrame directly inside `<zarr>/tables/<table_name>`
+    using typed 1D Zarr arrays + JSON string metadata (Zarr v2 & v3 compatible),
+    making unified `.zarr` stores completely self-contained without requiring external `.parquet` files.
+    """
+    import pandas as pd
+
+    if df is None or len(df) == 0:
+        return
+    tables_grp = root_group.require_group("tables")
+    if table_name in tables_grp:
+        del tables_grp[table_name]
+    tgrp = tables_grp.create_group(table_name)
+
+    col_order = [str(c) for c in df.columns]
+    str_cols = {}
+    col_dtypes = {}
+    for col in df.columns:
+        cname = str(col)
+        s = df[col]
+        col_dtypes[cname] = str(s.dtype)
+        if pd.api.types.is_bool_dtype(s):
+            create_zarr_array(tgrp, name=cname, data=s.to_numpy(dtype=np.bool_, copy=True), overwrite=True)
+        elif pd.api.types.is_integer_dtype(s) and not s.isna().any():
+            create_zarr_array(tgrp, name=cname, data=s.to_numpy(dtype=np.int64, copy=True), overwrite=True)
+        elif pd.api.types.is_numeric_dtype(s):
+            arr_f = pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float64, copy=True)
+            create_zarr_array(tgrp, name=cname, data=arr_f, overwrite=True)
+        else:
+            str_cols[cname] = [None if pd.isna(v) else str(v) for v in s.tolist()]
+
+    tgrp.attrs["format"] = "cellstream_table_v1"
+    tgrp.attrs["n_rows"] = int(len(df))
+    tgrp.attrs["columns"] = col_order
+    tgrp.attrs["dtypes"] = col_dtypes
+    tgrp.attrs["string_columns"] = str_cols
+
+
+def read_dataframe_from_zarr_group(table_group):
+    """Reconstruct a pandas DataFrame embedded inside `<zarr>/tables/<table_name>`."""
+    import pandas as pd
+
+    attrs = dict(getattr(table_group, "attrs", {}) or {})
+    if attrs.get("format") != "cellstream_table_v1":
+        return None
+    cols = list(attrs.get("columns") or [])
+    str_cols = dict(attrs.get("string_columns") or {})
+    data = {}
+    for col in cols:
+        if hasattr(table_group, "__contains__") and col in table_group:
+            data[col] = np.asarray(table_group[col][...])
+        elif col in str_cols:
+            data[col] = str_cols[col]
+    return pd.DataFrame(data) if data else None
+
+
 def load_dataframe_safely(path: Union[str, os.PathLike]):
     """Load a DataFrame from Parquet, CSV, or TSV, checking sibling `.csv` fallback if needed."""
     import pandas as pd

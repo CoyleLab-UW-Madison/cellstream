@@ -509,6 +509,8 @@ def _build_and_save_domain_table(
     df = pd.DataFrame(rows)
     saved = save_dataframe_safely(df, out_dir / f"{stem}_cells.parquet")
     root.attrs["cells_table"] = str(saved)
+    from .io import write_dataframe_to_zarr_group
+    write_dataframe_to_zarr_group(root, "cells", df)
     return df
 
 

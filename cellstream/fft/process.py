@@ -1036,6 +1036,8 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                     tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
                     saved_tbl = save_dataframe_safely(df_cells, tbl_path)
                     store.attrs["fft_cells_table"] = str(saved_tbl)
+                    from ..io import write_dataframe_to_zarr_group
+                    write_dataframe_to_zarr_group(store, "fft_cells", df_cells)
             except Exception as e:
                 logger.warning(f"Failed to export full-field FFT cell table for {zarr_path}: {e}")
             
