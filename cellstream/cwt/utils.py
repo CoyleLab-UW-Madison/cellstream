@@ -86,13 +86,16 @@ def query_cwt_block(
     padtype = cwt_kwargs.get("padtype", "reflect")
     batch_chunk = cwt_kwargs.get("batch_chunk", 512)
     phase_mode = str(cwt_kwargs.get("phase_mode", "dual_phase")).strip().lower()
-    if phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
+    if phase_mode == "seat_angle":
+        phase_mode = "custom_angle"
+    if phase_mode not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
         raise ValueError(
-            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'."
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
         )
     lock_in_smooth_frames = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
     phase_offset_sec = float(cwt_kwargs.get("phase_offset_sec", 0.0))
     phase_offset_rad = float(cwt_kwargs.get("phase_offset_rad", 0.0))
+    phase_offset_deg = float(cwt_kwargs.get("phase_offset_deg", 0.0))
     channel_delays_s = cwt_kwargs.get("channel_delays_s", None)
     if phase_offset_sec != 0.0 and sampling is None:
         raise ValueError("`phase_offset_sec` requires `sampling={'fs': ..., 'N': ...}` to convert seconds to radians.")
@@ -288,15 +291,14 @@ def query_cwt_block(
                     results[channel]["lock_in_y"] = ly.cpu()
 
                 if ("lock_in" in returns) or ("lock_in_phase" in returns):
+                    from ..spectral import project_lock_in_phasor
+
                     lx_s = smooth_temporal_1d(lx, lock_in_smooth_frames)
                     ly_s = smooth_temporal_1d(ly, lock_in_smooth_frames)
                     if "lock_in" in returns:
-                        if phase_mode == "dual_phase":
-                            li_val = torch.hypot(lx_s, ly_s)
-                        elif phase_mode == "in_phase":
-                            li_val = lx_s
-                        else:  # anti_phase
-                            li_val = -lx_s
+                        li_val = project_lock_in_phasor(
+                            lx_s, ly_s, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg
+                        )
                         results[channel]["lock_in"] = li_val.cpu()
                     if "lock_in_phase" in returns:
                         results[channel]["lock_in_phase"] = torch.atan2(ly_s, lx_s).cpu()
@@ -995,6 +997,7 @@ def extract_lock_in_cellstreams(
     track_masks,
     carrier_amp=None,
     phase_mode="dual_phase",
+    phase_offset_deg=0.0,
     spatial_weight="carrier",
     lock_in_smooth_frames=5,
     nan_for_missing=False,
@@ -1014,18 +1017,24 @@ def extract_lock_in_cellstreams(
            - `"dual_phase"` (default): `R_tau = hypot(X_tau, Y_tau)` (`0-180 deg` phase-lag invariant)
            - `"in_phase"`: `+X_tau` (signed synchronous component)
            - `"anti_phase"`: `-X_tau` (signed inverse/depletion component)
+           - `"custom_angle"`: `X_tau * cos(theta) + Y_tau * sin(theta)` at `phase_offset_deg`
          and companion phase lag `theta_tau = atan2(Y_tau, X_tau)` in `(-pi, pi]` radians.
 
     Returns
     -------
     dict
-        `{"lock_in": (amp_mean, amp_std), "lock_in_phase": (phase_mean, phase_std)}`
+        `{"lock_in": (amp_mean, amp_std), "lock_in_phase": (phase_mean, phase_std), "lock_in_x": (x_tau, x_std), "lock_in_y": (y_tau, y_std)}`
     """
+    from ..spectral import project_lock_in_phasor
     from ..utils import smooth_temporal_1d
 
     pm = str(phase_mode).strip().lower()
-    if pm not in ("dual_phase", "in_phase", "anti_phase"):
-        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    if pm == "seat_angle":
+        pm = "custom_angle"
+    if pm not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
+        raise ValueError(
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
+        )
     sw = str(spatial_weight).strip().lower()
     if sw not in ("carrier", "uniform"):
         raise ValueError(f"Unsupported spatial_weight '{spatial_weight}'. Expected 'carrier' or 'uniform'.")
@@ -1041,15 +1050,18 @@ def extract_lock_in_cellstreams(
     x_tau = smooth_temporal_1d(x_mean, lock_in_smooth_frames)
     y_tau = smooth_temporal_1d(y_mean, lock_in_smooth_frames)
 
+    amp_mean = project_lock_in_phasor(
+        x_tau, y_tau, phase_mode=pm, phase_offset_deg=float(phase_offset_deg)
+    )
     if pm == "dual_phase":
-        amp_mean = torch.hypot(x_tau, y_tau)
         amp_std = torch.hypot(x_std, y_std) * (2.0 ** -0.5)
-    elif pm == "in_phase":
-        amp_mean = x_tau
+    elif pm in ("in_phase", "anti_phase"):
         amp_std = x_std
     else:
-        amp_mean = -x_tau
-        amp_std = x_std
+        import math as _m
+
+        th = _m.radians(float(phase_offset_deg))
+        amp_std = torch.sqrt((x_std * _m.cos(th)) ** 2 + (y_std * _m.sin(th)) ** 2)
 
     phase_mean = torch.atan2(y_tau, x_tau)
     # Approximate angular dispersion (radians) around the cell phasor via propagation of spatial (x_std, y_std)
@@ -1065,4 +1077,6 @@ def extract_lock_in_cellstreams(
     return {
         "lock_in": (amp_mean, amp_std),
         "lock_in_phase": (phase_mean, phase_std),
+        "lock_in_x": (x_tau, x_std),
+        "lock_in_y": (y_tau, y_std),
     }

@@ -199,6 +199,7 @@ def generate_vocoder_features(
     phase_mode: str = "dual_phase",
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
+    phase_offset_deg: float = 0.0,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -214,8 +215,12 @@ def generate_vocoder_features(
     from .utils import _coerce_tensor
 
     pm = str(phase_mode).strip().lower()
-    if pm not in ("dual_phase", "in_phase", "anti_phase"):
-        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    if pm == "seat_angle":
+        pm = "custom_angle"
+    if pm not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
+        raise ValueError(
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
+        )
     keep_diag = (not bool(compact)) if include_diagnostics is None else (bool(include_diagnostics) and not bool(compact))
 
     raw_img, resolved_meta, _ = resolve_image_and_metadata(
@@ -256,6 +261,7 @@ def generate_vocoder_features(
                 phase_mode=pm,
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
+                phase_offset_deg=phase_offset_deg,
                 compact=not keep_diag,
                 include_diagnostics=keep_diag,
             )
@@ -620,14 +626,10 @@ def generate_vocoder_features(
 
         li_x = amp_lk * torch.cos(dphi_lk)
         li_y = amp_lk * torch.sin(dphi_lk)
+        li_val = project_lock_in_phasor(li_x, li_y, phase_mode=pm, phase_offset_deg=phase_offset_deg)
         if pm == "dual_phase":
-            li_val = torch.hypot(li_x, li_y)
             li_z = li_val / (math.sqrt(2.0) * sig_lk + 1e-8)
-        elif pm == "in_phase":
-            li_val = li_x
-            li_z = li_val / (sig_lk + 1e-8)
-        else:  # anti_phase
-            li_val = -li_x
+        else:
             li_z = li_val / (sig_lk + 1e-8)
         li_z = torch.where(flat_lk, torch.zeros_like(li_z), li_z)
         li_ph = torch.atan2(li_y, li_x)
@@ -645,6 +647,7 @@ def generate_vocoder_features(
         attrs["phase_mode"] = pm
         attrs["phase_offset_sec"] = float(phase_offset_sec)
         attrs["phase_offset_rad"] = float(phase_offset_rad)
+        attrs["phase_offset_deg"] = float(phase_offset_deg)
     return out_dict
 
 
@@ -1103,3 +1106,124 @@ def verify_coupled_bursts_with_null(
         "empirical_fdr": float(emp_fdr),
     }
     return events_df, summary_df, meta
+
+
+def project_lock_in_phasor(
+    lock_in_x: Union[torch.Tensor, np.ndarray],
+    lock_in_y: Union[torch.Tensor, np.ndarray],
+    phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
+) -> Union[torch.Tensor, np.ndarray]:
+    """
+    Project Cartesian lock-in phasors `(X, Y)` onto a scalar coupling amplitude.
+
+    Modes: `"dual_phase"` (`hypot(X, Y)`), `"in_phase"` (`+X`), `"anti_phase"` (`-X`),
+    or `"custom_angle"` (`X * cos(theta) + Y * sin(theta)` at `phase_offset_deg`).
+    """
+    pm = str(phase_mode).strip().lower()
+    if pm == "seat_angle":
+        pm = "custom_angle"
+    if pm not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
+        raise ValueError(
+            f"Unsupported phase_mode '{phase_mode}'. "
+            "Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
+        )
+
+    is_tensor = isinstance(lock_in_x, torch.Tensor) or isinstance(lock_in_y, torch.Tensor)
+    if is_tensor:
+        lx = lock_in_x.float() if isinstance(lock_in_x, torch.Tensor) else torch.as_tensor(lock_in_x, dtype=torch.float32)
+        ly = lock_in_y.float() if isinstance(lock_in_y, torch.Tensor) else torch.as_tensor(lock_in_y, dtype=torch.float32, device=lx.device)
+        if pm == "dual_phase":
+            return torch.hypot(lx, ly)
+        if pm == "in_phase":
+            return lx
+        if pm == "anti_phase":
+            return -lx
+        th = math.radians(float(phase_offset_deg))
+        return lx * math.cos(th) + ly * math.sin(th)
+
+    lx_np = np.asarray(lock_in_x, dtype=np.float32)
+    ly_np = np.asarray(lock_in_y, dtype=np.float32)
+    if pm == "dual_phase":
+        return np.hypot(lx_np, ly_np)
+    if pm == "in_phase":
+        return lx_np
+    if pm == "anti_phase":
+        return -lx_np
+    th = math.radians(float(phase_offset_deg))
+    return lx_np * math.cos(th) + ly_np * math.sin(th)
+
+
+def unmix_dual_phase(
+    lock_in_x: Union[torch.Tensor, np.ndarray],
+    lock_in_y: Union[torch.Tensor, np.ndarray],
+    theta_1_deg: Union[float, torch.Tensor, np.ndarray] = 0.0,
+    theta_2_deg: Union[float, torch.Tensor, np.ndarray] = -34.0,
+    min_sep_deg: float = 10.0,
+) -> Dict[str, Any]:
+    """
+    Closed-form oblique `2 x 2` phase-division unmixing of two non-competing
+    wave-coupled payloads sharing a single fluorophore readout channel.
+    """
+    is_tensor = isinstance(lock_in_x, torch.Tensor) or isinstance(lock_in_y, torch.Tensor)
+    min_det = math.sin(math.radians(max(0.5, float(min_sep_deg))))
+
+    if is_tensor:
+        lx = lock_in_x.float() if isinstance(lock_in_x, torch.Tensor) else torch.as_tensor(lock_in_x, dtype=torch.float32)
+        ly = lock_in_y.float() if isinstance(lock_in_y, torch.Tensor) else torch.as_tensor(lock_in_y, dtype=torch.float32, device=lx.device)
+        t1_deg = torch.as_tensor(theta_1_deg, dtype=torch.float32, device=lx.device)
+        t2_deg = torch.as_tensor(theta_2_deg, dtype=torch.float32, device=lx.device)
+        deg2rad = math.pi / 180.0
+        t1 = t1_deg * deg2rad
+        t2 = t2_deg * deg2rad
+
+        det = torch.sin(t2 - t1)
+        valid = torch.isfinite(det) & (det.abs() >= min_det)
+        safe_det = torch.where(valid, det, torch.ones_like(det))
+
+        s1 = (torch.sin(t2) * lx - torch.cos(t2) * ly) / safe_det
+        s2 = (-torch.sin(t1) * lx + torch.cos(t1) * ly) / safe_det
+        vif = 1.0 / safe_det.abs()
+
+        nan_t = torch.full_like(s1, float("nan"))
+        valid_b = valid.expand_as(s1) if valid.shape != s1.shape else valid
+        s1 = torch.where(valid_b, s1, nan_t)
+        s2 = torch.where(valid_b, s2, nan_t)
+        vif_out = torch.where(valid, vif, torch.full_like(vif, float("nan")))
+
+        return {
+            "seat_1": s1,
+            "seat_2": s2,
+            "vif": vif_out,
+            "theta_1_deg": t1_deg,
+            "theta_2_deg": t2_deg,
+            "valid": valid_b,
+        }
+
+    lx_np = np.asarray(lock_in_x, dtype=np.float32)
+    ly_np = np.asarray(lock_in_y, dtype=np.float32)
+    t1_deg_np = np.asarray(theta_1_deg, dtype=np.float32)
+    t2_deg_np = np.asarray(theta_2_deg, dtype=np.float32)
+    t1_np = np.deg2rad(t1_deg_np)
+    t2_np = np.deg2rad(t2_deg_np)
+
+    det_np = np.sin(t2_np - t1_np)
+    valid_np = np.isfinite(det_np) & (np.abs(det_np) >= min_det)
+    safe_det_np = np.where(valid_np, det_np, 1.0)
+
+    s1_np = (np.sin(t2_np) * lx_np - np.cos(t2_np) * ly_np) / safe_det_np
+    s2_np = (-np.sin(t1_np) * lx_np + np.cos(t1_np) * ly_np) / safe_det_np
+    vif_np = np.where(valid_np, 1.0 / np.abs(safe_det_np), np.nan)
+
+    valid_b_np = np.broadcast_to(valid_np, s1_np.shape)
+    s1_np = np.where(valid_b_np, s1_np, np.nan).astype(np.float32, copy=False)
+    s2_np = np.where(valid_b_np, s2_np, np.nan).astype(np.float32, copy=False)
+
+    return {
+        "seat_1": s1_np,
+        "seat_2": s2_np,
+        "vif": vif_np.astype(np.float32, copy=False) if np.ndim(vif_np) > 0 else float(vif_np),
+        "theta_1_deg": t1_deg_np,
+        "theta_2_deg": t2_deg_np,
+        "valid": valid_b_np,
+    }

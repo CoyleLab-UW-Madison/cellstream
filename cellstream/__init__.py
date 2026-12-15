@@ -65,7 +65,9 @@ from .tensor import (
 from .registration import register_wave_safe, register_wave_safe_3d, warp_label_masks
 from .spectral import (
     generate_vocoder_features,
+    project_lock_in_phasor,
     shift_channel_lag_fourier,
+    unmix_dual_phase,
 )
 from .compartments import (
     compute_mask_geometry,
@@ -187,7 +189,9 @@ __all__ = [
     "register_wave_safe_3d",
     "warp_label_masks",
     "generate_vocoder_features",
+    "project_lock_in_phasor",
     "shift_channel_lag_fourier",
+    "unmix_dual_phase",
     "compute_mask_geometry",
     "extract_fm_maps_from_fft",
     "segment_fm_barcodes",

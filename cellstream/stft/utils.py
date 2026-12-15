@@ -64,13 +64,16 @@ def query_stft_block(
 
     raw_window = torch_stft_kwargs.pop("window", None)
     phase_mode = str(torch_stft_kwargs.pop("phase_mode", "dual_phase")).strip().lower()
-    if phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
+    if phase_mode == "seat_angle":
+        phase_mode = "custom_angle"
+    if phase_mode not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
         raise ValueError(
-            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'."
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
         )
     lock_in_smooth_frames = int(torch_stft_kwargs.pop("lock_in_smooth_frames", 3))
     phase_offset_sec = float(torch_stft_kwargs.pop("phase_offset_sec", 0.0))
     phase_offset_rad = float(torch_stft_kwargs.pop("phase_offset_rad", 0.0))
+    phase_offset_deg = float(torch_stft_kwargs.pop("phase_offset_deg", 0.0))
     channel_delays_s = torch_stft_kwargs.pop("channel_delays_s", None)
     torch_stft_kwargs.pop("spatial_weight", None)
     if phase_offset_sec != 0.0 and sampling is None:
@@ -272,15 +275,14 @@ def query_stft_block(
                     results[channel]["lock_in_y"] = ly.cpu()
 
                 if ("lock_in" in returns) or ("lock_in_phase" in returns):
+                    from ..spectral import project_lock_in_phasor
+
                     lx_s = smooth_temporal_1d(lx, lock_in_smooth_frames)
                     ly_s = smooth_temporal_1d(ly, lock_in_smooth_frames)
                     if "lock_in" in returns:
-                        if phase_mode == "dual_phase":
-                            li_val = torch.hypot(lx_s, ly_s)
-                        elif phase_mode == "in_phase":
-                            li_val = lx_s
-                        else:
-                            li_val = -lx_s
+                        li_val = project_lock_in_phasor(
+                            lx_s, ly_s, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg
+                        )
                         results[channel]["lock_in"] = li_val.cpu()
                     if "lock_in_phase" in returns:
                         results[channel]["lock_in_phase"] = torch.atan2(ly_s, lx_s).cpu()
@@ -693,6 +695,7 @@ def extract_stft_lock_in_cellstreams(
     track_masks,
     carrier_amp=None,
     phase_mode="dual_phase",
+    phase_offset_deg=0.0,
     spatial_weight="carrier",
     lock_in_smooth_frames=3,
     nan_for_missing=False,
@@ -707,6 +710,7 @@ def extract_stft_lock_in_cellstreams(
         track_masks,
         carrier_amp=carrier_amp,
         phase_mode=phase_mode,
+        phase_offset_deg=phase_offset_deg,
         spatial_weight=spatial_weight,
         lock_in_smooth_frames=lock_in_smooth_frames,
         nan_for_missing=nan_for_missing,

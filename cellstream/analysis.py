@@ -18,6 +18,7 @@ def extract_single_cell_data(
     *,
     carrier_index=None,
     phase_mode=None,
+    phase_offset_deg=None,
     spatial_weight=None,
     full_fft_features=None,
 ):
@@ -28,8 +29,9 @@ def extract_single_cell_data(
     When Cartesian lock-in maps (`lock_in_x`, `lock_in_y`) are present in `feature_maps`,
     automatically performs Carrier-Weighted Spatial Lock-In—aggregating signed `(X_p, Y_p)`
     weighted by pixelwise carrier amplitude first, then projecting to `phase_mode`
-    (`"dual_phase"`, `"in_phase"`, or `"anti_phase"`), computing coherent `lock_in_phase`,
-    `lock_in_coupling_pct`, and exact off-carrier matched-filter `lock_in_z`.
+    (`"dual_phase"`, `"in_phase"`, `"anti_phase"`, or `"custom_angle"` at `phase_offset_deg`),
+    computing coherent `lock_in_phase`, `lock_in_coupling_pct`, and exact off-carrier
+    matched-filter `lock_in_z`.
 
     Note: Label `0` (`cell_id == 0` in `create_dataframe`) represents background
     pixels outside segmented cells (`label >= 1`).
@@ -37,8 +39,13 @@ def extract_single_cell_data(
     attrs = feature_maps.get("_attrs") if isinstance(feature_maps.get("_attrs"), dict) else {}
     eff_carrier_idx = int(carrier_index if carrier_index is not None else attrs.get("carrier_index", 0))
     eff_phase_mode = str(phase_mode if phase_mode is not None else attrs.get("phase_mode", "dual_phase")).strip().lower()
-    if eff_phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
-        raise ValueError(f"Unsupported phase_mode '{eff_phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    if eff_phase_mode == "seat_angle":
+        eff_phase_mode = "custom_angle"
+    if eff_phase_mode not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
+        raise ValueError(
+            f"Unsupported phase_mode '{eff_phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
+        )
+    eff_phase_offset_deg = float(phase_offset_deg if phase_offset_deg is not None else attrs.get("phase_offset_deg", 0.0))
     eff_spatial_weight = str(spatial_weight if spatial_weight is not None else attrs.get("spatial_weight", "carrier")).strip().lower()
     if eff_spatial_weight not in ("carrier", "uniform"):
         raise ValueError(f"Unsupported spatial_weight '{eff_spatial_weight}'. Expected 'carrier' or 'uniform'.")
@@ -121,20 +128,23 @@ def extract_single_cell_data(
             stats[f"{key}_sd"] = std_t
 
         if has_lock_in_xy:
+            from .spectral import project_lock_in_phasor
+
             lx_f = reshaped_features["lock_in_x"].float()
             ly_f = reshaped_features["lock_in_y"].float()
             x_mean, x_std = scatter_weighted_mean_std(lx_f, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
             y_mean, y_std = scatter_weighted_mean_std(ly_f, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
 
+            li_mean = project_lock_in_phasor(
+                x_mean, y_mean, phase_mode=eff_phase_mode, phase_offset_deg=eff_phase_offset_deg
+            )
             if eff_phase_mode == "dual_phase":
-                li_mean = torch.hypot(x_mean, y_mean)
                 li_std = torch.hypot(x_std, y_std) * (2.0 ** -0.5)
-            elif eff_phase_mode == "in_phase":
-                li_mean = x_mean
+            elif eff_phase_mode in ("in_phase", "anti_phase"):
                 li_std = x_std
-            else:  # anti_phase
-                li_mean = -x_mean
-                li_std = x_std
+            else:
+                th_r = math.radians(eff_phase_offset_deg)
+                li_std = torch.sqrt((x_std * math.cos(th_r)) ** 2 + (y_std * math.sin(th_r)) ** 2)
 
             ph_mean = torch.atan2(y_mean, x_mean)
             r_inst = torch.hypot(x_mean, y_mean).clamp(min=1e-6)

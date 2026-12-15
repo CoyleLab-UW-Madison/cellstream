@@ -272,6 +272,7 @@ def process_stft_image_cellstreams(
             carrier_amp=carrier_amp_tensor,
             skip_keys=skip_set,
             phase_mode=phase_mode_val,
+            phase_offset_deg=float(torch_stft_kwargs.get("phase_offset_deg", 0.0)),
             spatial_weight=spatial_weight_val,
             lock_in_smooth_frames=lock_in_smooth_val,
         )

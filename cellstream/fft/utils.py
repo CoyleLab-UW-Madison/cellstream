@@ -575,10 +575,12 @@ def _vocoder_to_queried_fft_features(
         "vocoder_mode": "phase_vocoder_2subwin",
         "channel_delays_compensated": bool(v_attrs.get("channel_delays_compensated", False)),
         "lock_in": bool(want_lock_in),
+        "return_lock_in": bool(want_lock_in),
         "phase_mode": str(v_attrs.get("phase_mode", phase_mode)),
         "spatial_weight": str(spatial_weight),
         "phase_offset_sec": float(v_attrs.get("phase_offset_sec", 0.0)),
         "phase_offset_rad": float(v_attrs.get("phase_offset_rad", 0.0)),
+        "phase_offset_deg": float(v_attrs.get("phase_offset_deg", 0.0)),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)
@@ -639,15 +641,24 @@ def query_fft_features(
     demodulate_envelope = bool(kwargs.pop("demodulate_envelope", False))
     device_arg = kwargs.pop("device", None)
     batch_size_arg = kwargs.pop("batch_size", "auto")
-    lock_in_flag = bool(kwargs.pop("lock_in", False))
+    lock_in_flag = bool(
+        kwargs.pop("lock_in", False)
+        or kwargs.pop("return_lock_in", False)
+        or kwargs.pop("return_lock_in_phase", False)
+    )
     phase_mode = str(kwargs.pop("phase_mode", "dual_phase")).strip().lower()
-    if phase_mode not in ("dual_phase", "in_phase", "anti_phase"):
-        raise ValueError(f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', or 'anti_phase'.")
+    if phase_mode == "seat_angle":
+        phase_mode = "custom_angle"
+    if phase_mode not in ("dual_phase", "in_phase", "anti_phase", "custom_angle"):
+        raise ValueError(
+            f"Unsupported phase_mode '{phase_mode}'. Expected 'dual_phase', 'in_phase', 'anti_phase', or 'custom_angle'."
+        )
     spatial_weight = str(kwargs.pop("spatial_weight", "carrier")).strip().lower()
     if spatial_weight not in ("carrier", "uniform"):
         raise ValueError(f"Unsupported spatial_weight '{spatial_weight}'. Expected 'carrier' or 'uniform'.")
     phase_offset_sec = float(kwargs.pop("phase_offset_sec", 0.0))
     phase_offset_rad = float(kwargs.pop("phase_offset_rad", 0.0))
+    phase_offset_deg = float(kwargs.pop("phase_offset_deg", 0.0))
 
     if fft_features_to_process is None:
         fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
@@ -748,6 +759,7 @@ def query_fft_features(
                 phase_mode=phase_mode,
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
+                phase_offset_deg=phase_offset_deg,
             )
             return _vocoder_to_queried_fft_features(
                 voc,
@@ -874,16 +886,13 @@ def query_fft_features(
         queried_features["queried_phase_difference"] = (queried_pd % (2 * torch.pi)).abs()
 
     if want_lock_in and "queried_amplitude" in queried_features and queried_pd_signed is not None:
+        from ..spectral import project_lock_in_phasor
+
         amp_lk = queried_features["queried_amplitude"].float()
         dphi_lk = queried_pd_signed.float()
         li_x = amp_lk * torch.cos(dphi_lk)
         li_y = amp_lk * torch.sin(dphi_lk)
-        if phase_mode == "dual_phase":
-            li_val = torch.hypot(li_x, li_y)
-        elif phase_mode == "in_phase":
-            li_val = li_x
-        else:  # anti_phase
-            li_val = -li_x
+        li_val = project_lock_in_phasor(li_x, li_y, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg)
         queried_features["lock_in_x"] = li_x
         queried_features["lock_in_y"] = li_y
         queried_features["lock_in"] = li_val
@@ -927,10 +936,12 @@ def query_fft_features(
         "vocoder_mode": "log_parabolic_cfar" if vocoder else "discrete_bin",
         "channel_delays_compensated": delays_compensated,
         "lock_in": bool(want_lock_in),
+        "return_lock_in": bool(want_lock_in),
         "phase_mode": phase_mode,
         "spatial_weight": spatial_weight,
         "phase_offset_sec": float(phase_offset_sec),
         "phase_offset_rad": float(phase_offset_rad),
+        "phase_offset_deg": float(phase_offset_deg),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)
