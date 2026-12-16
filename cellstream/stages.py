@@ -200,8 +200,17 @@ STAGE_CATALOG: List[Dict[str, Any]] = [
         "modes": ["folder", "zarr"],
         "reads": ["raw files or processed/raw_timeseries"],
         "writes": ["stft/{amp,freq_mhz,phase,z_score} or stft summary tables"],
-        "key_params": ["carrier_channel", "n_fft", "hop_length", "detrend_window", "min_freq_mhz", "max_freq_mhz"],
+        "key_params": ["carrier_channel", "n_fft", "hop_length", "detrend_window", "min_freq_mhz", "max_freq_mhz", "lock_in", "phase_mode"],
         "description": "Compute GPU-accelerated Short-Time Fourier Transform spectrograms and peak ridges across movies or Zarr stores.",
+    },
+    {
+        "name": "dual_phase_unmix",
+        "category": "Spectral & Coupling",
+        "modes": ["zarr"],
+        "reads": ["fft/* or cwt/* or stft/* lock_in_x, lock_in_y maps and /tables/*_cells"],
+        "writes": ["dual_phase/{seat_1,seat_2,vif}", "updated /tables/*_cells and *_cells.parquet"],
+        "key_params": ["source", "readout_channel", "seat_1_angle_deg", "seat_2_source", "seat_2_angle_deg", "seat_2_channel", "seat_2_offset_deg", "min_sep_deg"],
+        "description": "Closed-form 2x2 oblique phase-division unmixing separating front-seat (MinD) and back-seat (MinE) payloads in one readout fluorophore.",
     },
     {
         "name": "pixels",
@@ -1039,10 +1048,25 @@ def run_segment_domains_stage(
         n_band_bins = int(voc_attrs.get("n_band_bins") or 80)
 
         has_voc = "freq_mhz" in root and "z_score" in root
+        fft_f_arr = fft_z_arr = None
+        if not has_voc and "fft" in root:
+            for fk in ("processed", "raw_timeseries"):
+                if fk in root["fft"]:
+                    fg = root["fft"][fk]
+                    if "frequencies_mhz" in fg and "queried_z_score" in fg:
+                        fa = np.squeeze(_read_zarr_np(fg["frequencies_mhz"]))
+                        za = np.squeeze(_read_zarr_np(fg["queried_z_score"]))
+                        if fa.ndim == 3 and za.ndim == 3:
+                            c_pick = min(car_ch, fa.shape[0] - 1)
+                            fft_f_arr, fft_z_arr = fa[c_pick], za[c_pick]
+                            break
+                        if fa.ndim == 2 and za.ndim == 2:
+                            fft_f_arr, fft_z_arr = fa, za
+                            break
         lbl: np.ndarray
-        if meth in ("auto", "isofreq") and has_voc:
-            f_arr = _read_zarr_np(root["freq_mhz"])
-            z_arr = _read_zarr_np(root["z_score"])
+        if meth in ("auto", "isofreq") and (has_voc or fft_f_arr is not None):
+            f_arr = _read_zarr_np(root["freq_mhz"]) if has_voc else fft_f_arr
+            z_arr = _read_zarr_np(root["z_score"]) if has_voc else fft_z_arr
             if f_arr.ndim == 3:
                 lbl = segment_isofreq_objects_3d(
                     f_arr,
@@ -1078,6 +1102,26 @@ def run_segment_domains_stage(
                 if not np.any(lbl > 0) and fallback_foreground:
                     min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
                     lbl = segment_oscillatory_foreground(ts_2d, dt_s=dt_s, min_area_px=min_a_fb)
+        elif meth in ("auto", "isofreq"):
+            from .compartments import segment_fm_barcodes
+
+            ts_seg = ts.max(dim=1).values if ts.dim() == 5 else ts
+            lbl_fm = segment_fm_barcodes(
+                ts_seg,
+                carrier_channel=car_ch,
+                dt_s=dt_s,
+                z_thresh=z_thresh,
+                freq_cliff_mhz=freq_cliff_mhz,
+                min_area_px=min_area_px,
+                min_object_radius_px=min_object_radius_px,
+                fill_holes=fill_holes,
+                rag_merge=rag_merge,
+                metadata=meta,
+            )
+            lbl = lbl_fm.detach().cpu().numpy() if isinstance(lbl_fm, torch.Tensor) else np.asarray(lbl_fm)
+            if not np.any(lbl > 0) and fallback_foreground:
+                min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
+                lbl = segment_oscillatory_foreground(ts_seg, dt_s=dt_s, min_area_px=min_a_fb)
         else:
             ts_seg = ts.max(dim=1).values if ts.dim() == 5 else ts
             min_a_fb = 16 if isinstance(min_area_px, str) else int(min_area_px)
@@ -1990,11 +2034,17 @@ def run_stft_stage(
     use_gpu: bool = True,
     mean_center: bool = True,
     normalize_histogram: bool = False,
+    lock_in: bool = False,
+    return_lock_in: bool = False,
+    phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
+    compensate_channel_delays: bool = True,
 ) -> Dict[str, Any]:
-    """Compute GPU STFT ridges and amplitude maps into shared Zarr store(s)."""
+    """Compute GPU STFT ridges, amplitude maps, and optional carrier lock-in into shared Zarr store(s)."""
     from .metadata import freq_mhz_to_fft_bins
     from .stft.utils import generate_stft_image_cellstreams
 
+    want_li = bool(lock_in or return_lock_in)
     stft_stores: List[str] = []
     last_dt = None
     for sp in iter_zarr_stores(zarr_path):
@@ -2021,7 +2071,10 @@ def run_stft_stage(
         max_nyq = int(n_fft) // 2 + 1
         hi_bin_eff = max_nyq if hi_bin is None else min(max_nyq, max(lo_bin + 1, int(hi_bin)))
 
-        ch_outputs = {c: ["amp", "freq", "phase", "z_score"] for c in range(C)}
+        base_feats = ["amp", "freq", "phase", "z_score"]
+        if want_li:
+            base_feats.extend(["lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"])
+        ch_outputs = {c: list(base_feats) for c in range(C)}
         res = generate_stft_image_cellstreams(
             ts_4d,
             n_fft=int(n_fft),
@@ -2039,6 +2092,10 @@ def run_stft_stage(
             carrier_channel=car_ch,
             channel_outputs=ch_outputs,
             sampling={"fs": fs_hz, "N": T},
+            metadata=meta,
+            compensate_channel_delays=bool(compensate_channel_delays),
+            phase_mode=str(phase_mode),
+            phase_offset_deg=float(phase_offset_deg),
         )
 
         for c in range(C):
@@ -2064,3 +2121,207 @@ def run_stft_stage(
         stft_stores.append(str(sp))
 
     return {"stft_stores": stft_stores, "stft_dt_s": last_dt}
+
+
+def run_dual_phase_unmix_stage(
+    zarr_path: Union[str, Path],
+    output: Optional[Union[str, Path]] = None,
+    source: str = "auto",
+    readout_channel: int = 1,
+    seat_1_angle_deg: float = 0.0,
+    seat_2_source: str = "fixed",
+    seat_2_angle_deg: float = -34.0,
+    seat_2_channel: int = 2,
+    seat_2_offset_deg: float = 0.0,
+    min_sep_deg: float = 10.0,
+    save_pixel_maps: bool = True,
+) -> Dict[str, Any]:
+    """
+    Apply closed-form 2x2 oblique phase-division unmixing (`cellstream.unmix_dual_phase`)
+    to pixel lock-in maps and single-cell tables inside Zarr store(s).
+    """
+    from .io import read_dataframe_from_zarr_group, write_dataframe_to_zarr_group
+    from .spectral import unmix_dual_phase
+
+    src_pref = str(source or "auto").strip().lower()
+    s2_mode = str(seat_2_source or "fixed").strip().lower()
+    use_live_s2 = s2_mode in ("carrier_channel", "live", "live 2nd carrier channel", "live_channel")
+    out_tables: List[str] = []
+
+    def _squeeze_3d(arr: np.ndarray) -> np.ndarray:
+        a = np.asarray(arr, dtype=np.float32)
+        if a.ndim == 4 and a.shape[0] == 1:
+            return a[0]
+        return a
+
+    def _find_ch_prefix(df: pd.DataFrame, ch_idx: int, ch_names: Sequence[str], suffix: str) -> Optional[str]:
+        cands = []
+        if 0 <= ch_idx < len(ch_names):
+            cands.append(f"{ch_names[ch_idx]}_{suffix}")
+        cands.extend(
+            [
+                f"ch{ch_idx}_{suffix}",
+                f"channel_{ch_idx}_{suffix}",
+                f"Channel {ch_idx}_{suffix}",
+            ]
+        )
+        for c in cands:
+            if c in df.columns:
+                return c
+        # Fallback: scan ordered columns ending with _{suffix}
+        matches = [c for c in df.columns if c.endswith(f"_{suffix}")]
+        if 0 <= ch_idx < len(matches):
+            return matches[ch_idx]
+        return None
+
+    for sp in iter_zarr_stores(zarr_path):
+        root = _open_group_rw(sp)
+        meta = _read_acq_meta(root, sp)
+        out_dir = _resolve_output_dir(sp, output)
+        stem = _clean_stem(sp)
+        ch_names = list(meta.channel_names or [])
+
+        # 1. Pixel-level 2x2 unmixing from FFT (or CWT / STFT) lock_in_x / lock_in_y maps
+        lx_px = ly_px = ph_px = None
+        used_src = None
+        if src_pref in ("auto", "fft") and "fft" in root:
+            for fk in ("processed", "raw_timeseries"):
+                if fk in root["fft"]:
+                    fg = root["fft"][fk]
+                    if "lock_in_x" in fg and "lock_in_y" in fg:
+                        lx_px = _squeeze_3d(_read_zarr_np(fg["lock_in_x"]))
+                        ly_px = _squeeze_3d(_read_zarr_np(fg["lock_in_y"]))
+                        if "lock_in_phase" in fg:
+                            ph_px = _squeeze_3d(_read_zarr_np(fg["lock_in_phase"]))
+                        used_src = "fft"
+                        break
+        if lx_px is None and src_pref in ("auto", "cwt") and "cwt" in root:
+            for fk in ("processed", "raw_timeseries"):
+                if fk in root["cwt"]:
+                    cg = root["cwt"][fk]
+                    rk = f"ch_{int(readout_channel)}"
+                    if rk in cg and "lock_in_x" in cg[rk] and "lock_in_y" in cg[rk]:
+                        lx_px = np.asarray(_read_zarr_np(cg[rk]["lock_in_x"]), dtype=np.float32)
+                        ly_px = np.asarray(_read_zarr_np(cg[rk]["lock_in_y"]), dtype=np.float32)
+                        s2k = f"ch_{int(seat_2_channel)}"
+                        if s2k in cg and "lock_in_phase" in cg[s2k]:
+                            ph_px = np.asarray(_read_zarr_np(cg[s2k]["lock_in_phase"]), dtype=np.float32)
+                        used_src = "cwt"
+                        break
+        if lx_px is None and src_pref in ("auto", "stft") and "stft" in root:
+            rk = f"ch{int(readout_channel)}"
+            if rk in root["stft"] and "lock_in_x" in root["stft"][rk] and "lock_in_y" in root["stft"][rk]:
+                lx_px = np.asarray(_read_zarr_np(root["stft"][rk]["lock_in_x"]), dtype=np.float32)
+                ly_px = np.asarray(_read_zarr_np(root["stft"][rk]["lock_in_y"]), dtype=np.float32)
+                s2k = f"ch{int(seat_2_channel)}"
+                if s2k in root["stft"] and "lock_in_phase" in root["stft"][s2k]:
+                    ph_px = np.asarray(_read_zarr_np(root["stft"][s2k]["lock_in_phase"]), dtype=np.float32)
+                used_src = "stft"
+
+        if save_pixel_maps and lx_px is not None and ly_px is not None:
+            if used_src == "fft" and lx_px.ndim == 3:
+                rc = min(max(0, int(readout_channel)), lx_px.shape[0] - 1)
+                lx_r, ly_r = lx_px[rc], ly_px[rc]
+                if use_live_s2 and int(seat_2_channel) < lx_px.shape[0]:
+                    s2c = int(seat_2_channel)
+                    if ph_px is not None and ph_px.shape[0] > s2c:
+                        t2_px = np.rad2deg(ph_px[s2c]) + float(seat_2_offset_deg)
+                    else:
+                        t2_px = np.rad2deg(np.arctan2(ly_px[s2c], lx_px[s2c])) + float(seat_2_offset_deg)
+                else:
+                    t2_px = float(seat_2_angle_deg)
+            else:
+                lx_r, ly_r = lx_px, ly_px
+                t2_px = (np.rad2deg(ph_px) + float(seat_2_offset_deg)) if (use_live_s2 and ph_px is not None) else float(seat_2_angle_deg)
+
+            um_px = unmix_dual_phase(
+                lx_r,
+                ly_r,
+                theta_1_deg=float(seat_1_angle_deg),
+                theta_2_deg=t2_px,
+                min_sep_deg=float(min_sep_deg),
+            )
+            _write_zarr_array(root, "dual_phase/seat_1", um_px["seat_1"])
+            _write_zarr_array(root, "dual_phase/seat_2", um_px["seat_2"])
+            _write_zarr_array(root, "dual_phase/vif", um_px["vif"])
+            root["dual_phase"].attrs.update(
+                {
+                    "source": str(used_src or src_pref),
+                    "readout_channel": int(readout_channel),
+                    "seat_1_angle_deg": float(seat_1_angle_deg),
+                    "seat_2_source": "carrier_channel" if use_live_s2 else "fixed",
+                    "seat_2_angle_deg": float(seat_2_angle_deg),
+                    "seat_2_channel": int(seat_2_channel),
+                    "seat_2_offset_deg": float(seat_2_offset_deg),
+                }
+            )
+
+        # 2. Enrich single-cell table(s) inside `/tables/*` + companion Parquet with exact cell-level 2x2 unmixing
+        table_candidates = []
+        if "tables" in root:
+            for tk in ("fft_cells", "cwt_cells", "cells"):
+                if tk in root["tables"]:
+                    df_t = read_dataframe_from_zarr_group(root["tables"][tk])
+                    if df_t is not None and len(df_t) > 0:
+                        table_candidates.append((tk, df_t))
+        if not table_candidates:
+            for attr_k, tk in (("fft_cells_table", "fft_cells"), ("cwt_cells_table", "cwt_cells"), ("cells_table", "cells")):
+                p_attr = root.attrs.get(attr_k)
+                if p_attr and Path(str(p_attr)).exists():
+                    df_t = load_dataframe_safely(str(p_attr))
+                    if df_t is not None and len(df_t) > 0:
+                        table_candidates.append((tk, df_t))
+
+        for tk, df_t in table_candidates:
+            rc = int(readout_channel)
+            lx_col = _find_ch_prefix(df_t, rc, ch_names, "lock_in_x_mean") or _find_ch_prefix(df_t, rc, ch_names, "lock_in_x")
+            ly_col = _find_ch_prefix(df_t, rc, ch_names, "lock_in_y_mean") or _find_ch_prefix(df_t, rc, ch_names, "lock_in_y")
+            if lx_col is None or ly_col is None:
+                continue
+
+            lx_vec = df_t[lx_col].to_numpy(dtype=np.float32)
+            ly_vec = df_t[ly_col].to_numpy(dtype=np.float32)
+
+            t2_vec: Union[float, np.ndarray] = float(seat_2_angle_deg)
+            if use_live_s2:
+                s2c = int(seat_2_channel)
+                ph_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_phase_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_phase")
+                lx2_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_x_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_x")
+                ly2_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_y_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_y")
+                if ph_col is not None:
+                    t2_vec = np.rad2deg(df_t[ph_col].to_numpy(dtype=np.float32)) + float(seat_2_offset_deg)
+                elif lx2_col is not None and ly2_col is not None:
+                    t2_vec = np.rad2deg(
+                        np.arctan2(
+                            df_t[ly2_col].to_numpy(dtype=np.float32),
+                            df_t[lx2_col].to_numpy(dtype=np.float32),
+                        )
+                    ) + float(seat_2_offset_deg)
+
+            um_c = unmix_dual_phase(
+                lx_vec,
+                ly_vec,
+                theta_1_deg=float(seat_1_angle_deg),
+                theta_2_deg=t2_vec,
+                min_sep_deg=float(min_sep_deg),
+            )
+            df_out = df_t.copy()
+            df_out["seat_1_amp"] = np.asarray(um_c["seat_1"], dtype=np.float32)
+            df_out["seat_2_amp"] = np.asarray(um_c["seat_2"], dtype=np.float32)
+            lvl_col = _find_ch_prefix(df_out, rc, ch_names, "levels_mean") or _find_ch_prefix(df_out, rc, ch_names, "mean_adu")
+            if lvl_col is not None:
+                denom_lvl = np.maximum(np.abs(df_out[lvl_col].to_numpy(dtype=np.float32)), 1e-6)
+                df_out["seat_1_dff_pct"] = (100.0 * df_out["seat_1_amp"].to_numpy(dtype=np.float32) / denom_lvl).astype(np.float32)
+                df_out["seat_2_dff_pct"] = (100.0 * df_out["seat_2_amp"].to_numpy(dtype=np.float32) / denom_lvl).astype(np.float32)
+            t2_arr = np.broadcast_to(np.asarray(um_c["theta_2_deg"], dtype=np.float32), (len(df_out),))
+            vif_arr = np.broadcast_to(np.asarray(um_c["vif"], dtype=np.float32), (len(df_out),))
+            df_out["seat_2_theta_deg"] = t2_arr.astype(np.float32, copy=False)
+            df_out["vif"] = vif_arr.astype(np.float32, copy=False)
+
+            write_dataframe_to_zarr_group(root, tk, df_out)
+            tbl_p = out_dir / f"{stem}_{tk}.parquet"
+            saved_p = save_dataframe_safely(df_out, tbl_p)
+            root.attrs[f"{tk}_table"] = str(saved_p)
+            out_tables.append(str(saved_p))
+
+    return {"unmixed_tables": out_tables}

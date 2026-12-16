@@ -74,6 +74,10 @@ JOB_DISPATCH = {
         "folder": ("cellstream.stft", "process_folder_stft_cellstreams"),
         "zarr": ("cellstream.stages", "run_stft_stage"),
     },
+    "dual_phase_unmix": {
+        "folder": None,
+        "zarr": ("cellstream.stages", "run_dual_phase_unmix_stage"),
+    },
     "phase": {
         "folder": None,
         "zarr": ("cellstream.phase", "process_zarr_store"),
@@ -421,6 +425,7 @@ def run_job(
     out_dir = fn_kwargs.pop("output", None)
     fn_kwargs.pop("input", None)
     fn_kwargs.pop("name", None)
+    fn_kwargs.pop("keep_raw_timeseries", None)
     if job_type == "fft" and "use_gpu" in fn_kwargs:
         use_gpu_flag = bool(fn_kwargs.pop("use_gpu"))
         if "device" not in fn_kwargs:
@@ -540,7 +545,8 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
         If True, prints execution plan without executing jobs.
     """
     config = load_job_config(config_path)
-    defaults = config.get("defaults", {})
+    defaults = dict(config.get("defaults", {}))
+    keep_raw_timeseries = bool(defaults.pop("keep_raw_timeseries", True))
     jobs = config.get("jobs", [])
 
     header = f"cellstream Pipeline {'[DRY-RUN]' if dry_run else ''}"
@@ -548,17 +554,66 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
 
     previous_output: Optional[str] = None
     total_jobs = len(jobs)
+    executed_log: List[Dict[str, Any]] = []
+    touched_zarr_roots: List[str] = []
 
     for idx, job_entry in enumerate(jobs, start=1):
         console.print(f"[bold blue]Step [{idx}/{total_jobs}]:[/] Processing job type='[yellow]{job_entry.get('type')}[/]'...")
 
         job_type, mode, resolved_params = resolve_job_params(job_entry, defaults, previous_output)
-
         step_output = run_job(job_type, mode, resolved_params, dry_run=dry_run)
         if step_output is not None:
             previous_output = step_output
+            if step_output not in touched_zarr_roots:
+                touched_zarr_roots.append(step_output)
+        executed_log.append(
+            {
+                "type": str(job_type),
+                "name": str(job_entry.get("name") or job_type),
+                "mode": str(mode),
+                "params": {k: v for k, v in job_entry.items() if k not in ("type", "name")},
+            }
+        )
 
         if not dry_run:
             console.print(f"[bold green][OK] Step [{idx}/{total_jobs}] completed successfully.[/]\n")
+
+    if not dry_run and touched_zarr_roots:
+        from .io import _sanitize_metadata
+        from .stages import _open_group_rw, iter_zarr_stores
+
+        seen_stores = set()
+        for zr in touched_zarr_roots:
+            zr_p = Path(zr)
+            if not zr_p.exists():
+                continue
+            try:
+                stores = iter_zarr_stores(zr_p)
+            except Exception:
+                continue
+            for sp in stores:
+                sp_s = str(sp.resolve())
+                if sp_s in seen_stores:
+                    continue
+                seen_stores.add(sp_s)
+                try:
+                    root = _open_group_rw(sp)
+                    root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
+                    if not keep_raw_timeseries:
+                        pruned = []
+                        for ts_key in ("raw_timeseries", "processed"):
+                            if ts_key in root:
+                                del root[ts_key]
+                                pruned.append(ts_key)
+                        if pruned:
+                            root.attrs["raw_timeseries_pruned"] = True
+                            console.print(
+                                f"[dim]Pruned {', '.join(pruned)} from {sp.name} (keep_raw_timeseries=false).[/]"
+                            )
+                except Exception as exc:
+                    console.print(f"[yellow]Warning: could not finalize Zarr metadata for {sp}: {exc}[/]")
+
+    if dry_run and not keep_raw_timeseries:
+        console.print("[dim]Note: keep_raw_timeseries=false — raw_timeseries/processed will be pruned from Zarr stores after final step.[/]")
 
     console.print(f"[bold green][OK] All {total_jobs} job(s) finished.[/]")

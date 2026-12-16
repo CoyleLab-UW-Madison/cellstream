@@ -1,0 +1,197 @@
+"""End-to-end tests for dual_phase_unmix Zarr stage, keep_raw_timeseries=false pruning, and CWT/STFT/segment_domains Zarr parity."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import tifffile
+import zarr
+
+import cellstream as cs
+from cellstream.io import load_dataframe_safely, read_dataframe_from_zarr_group
+
+
+def _make_3ch_movie_and_mask(tmp_path: Path, T: int = 128, H: int = 24, W: int = 24, dt_s: float = 2.0):
+    t = np.arange(T, dtype=np.float64)[:, None, None] * dt_s
+    yy, xx = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+    phi = (2.0 * np.pi / W) * xx + (np.pi / H) * yy
+
+    mask = np.zeros((H, W), dtype=np.uint16)
+    c1 = (yy >= 2) & (yy < 11) & (xx >= 2) & (xx < 22)
+    c2 = (yy >= 13) & (yy < 22) & (xx >= 2) & (xx < 22)
+    mask[c1] = 1
+    mask[c2] = 2
+    fg = (mask > 0).astype(np.float64)
+
+    freq_hz = 16.0 / (T * dt_s)  # 62.5 mHz
+    w = 2.0 * np.pi * freq_hz
+    th_b = math.radians(-36.0)
+    rng = np.random.default_rng(42)
+
+    # Plant sub-frame delays [0.025, 0.091, 0.182]
+    ch0 = 100.0 + 10.0 * np.cos(w * (t + 0.025) + phi) * fg + rng.normal(0.0, 0.15, (T, H, W))
+    ch1 = (
+        100.0
+        + (4.5 * c1[None]) * np.cos(w * (t + 0.091) + phi)
+        + (3.2 * c1[None] + 5.0 * c2[None]) * np.cos(w * (t + 0.091) + phi + th_b)
+        + rng.normal(0.0, 0.15, (T, H, W))
+    )
+    ch2 = 100.0 + 6.0 * np.cos(w * (t + 0.182) + phi + th_b) * fg + rng.normal(0.0, 0.15, (T, H, W))
+    mov = np.stack([ch0, ch1, ch2], axis=1).astype(np.float32)
+
+    img_p = tmp_path / "dual_phase_3ch.tif"
+    msk_p = tmp_path / "dual_phase_3ch_masks.tif"
+    tifffile.imwrite(img_p, mov, imagej=True, metadata={"axes": "TCYX", "finterval": dt_s})
+    tifffile.imwrite(msk_p, mask)
+    return img_p, msk_p
+
+
+def test_toml_dual_phase_unmix_and_compact_zarr_pruning(tmp_path):
+    img_p, msk_p = _make_3ch_movie_and_mask(tmp_path)
+    out_dir = tmp_path / "out_zarr"
+    toml_p = tmp_path / "pipeline.toml"
+    toml_p.write_text(
+        f"""
+[defaults]
+output = "{out_dir}"
+carrier_channel = 0
+use_gpu = false
+keep_raw_timeseries = false
+
+[[jobs]]
+name = "ingest_fov"
+type = "ingest"
+images = "{img_p}"
+masks = "{msk_p}"
+
+[[jobs]]
+name = "lag_align"
+type = "lag_align"
+channel_delays_s = [0.025, 0.091, 0.182]
+align_to_channel = 0
+
+[[jobs]]
+name = "fft_vocoder_lock_in"
+type = "fft"
+process_full_field = true
+vocoder = true
+return_lock_in = true
+phase_mode = "dual_phase"
+spatial_weight = "carrier"
+min_freq_mhz = 20.0
+max_freq_mhz = 120.0
+detrend_degree = 1
+window = "hann"
+normalize_histogram = false
+save_full_spectra = false
+save_cell_table = true
+
+[[jobs]]
+name = "unmix_seats"
+type = "dual_phase_unmix"
+source = "fft"
+readout_channel = 1
+seat_1_angle_deg = 0.0
+seat_2_source = "carrier_channel"
+seat_2_channel = 2
+seat_2_offset_deg = 0.0
+""",
+        encoding="utf-8",
+    )
+
+    cs.run_pipeline(toml_p)
+
+    zstore = out_dir / "dual_phase_3ch.zarr"
+    assert zstore.exists()
+    root = zarr.open(str(zstore), mode="r")
+
+    # Compact results-only Zarr: raw_timeseries & processed pruned, maps & tables preserved!
+    assert "raw_timeseries" not in root
+    assert "processed" not in root
+    assert root.attrs.get("raw_timeseries_pruned") is True
+    assert "masks" in root
+    assert "dual_phase" in root and "seat_1" in root["dual_phase"] and "seat_2" in root["dual_phase"]
+    assert "tables" in root and "fft_cells" in root["tables"]
+    assert isinstance(root.attrs.get("cellstream_pipeline_log"), list)
+    assert [s["type"] for s in root.attrs["cellstream_pipeline_log"]] == [
+        "ingest",
+        "lag_align",
+        "fft",
+        "dual_phase_unmix",
+    ]
+
+    df = read_dataframe_from_zarr_group(root["tables"]["fft_cells"])
+    assert df is not None and len(df) == 2
+    r1 = df.loc[df["cell_id"] == 1].iloc[0]
+    r2 = df.loc[df["cell_id"] == 2].iloc[0]
+    assert abs(float(r1["seat_1_amp"]) - 4.5) < 0.4
+    assert abs(float(r1["seat_2_amp"]) - 3.2) < 0.4
+    assert abs(float(r2["seat_1_amp"]) - 0.0) < 0.4
+    assert abs(float(r2["seat_2_amp"]) - 5.0) < 0.4
+    assert abs(float(r1["seat_2_theta_deg"]) - (-36.0)) < 2.0
+    assert float(r1["seat_1_dff_pct"]) > 3.5
+    assert float(r2["seat_2_dff_pct"]) > 4.0
+
+    # Companion table on disk matches embedded Zarr table
+    tbl_p = Path(root.attrs["fft_cells_table"])
+    assert tbl_p.exists()
+    df_disk = load_dataframe_safely(tbl_p)
+    assert len(df_disk) == 2 and "seat_1_amp" in df_disk.columns
+
+
+def test_toml_segment_domains_fallback_cwt_and_stft_lock_in(tmp_path):
+    img_p, _ = _make_3ch_movie_and_mask(tmp_path, T=96, H=20, W=20, dt_s=2.0)
+    out_dir = tmp_path / "auto_zarr"
+    toml_p = tmp_path / "cwt_stft.toml"
+    toml_p.write_text(
+        f"""
+[defaults]
+output = "{out_dir}"
+carrier_channel = 0
+use_gpu = false
+
+[[jobs]]
+type = "ingest"
+images = "{img_p}"
+
+[[jobs]]
+type = "segment_domains"
+segment_method = "isofreq"
+z_thresh = 3.0
+min_area_px = 20
+
+[[jobs]]
+type = "cwt"
+process_full_field = true
+lock_in = true
+phase_mode = "dual_phase"
+min_freq_mhz = 25.0
+max_freq_mhz = 110.0
+split_at = 48
+blocks = 4
+normalize_histogram = false
+mean_center = true
+
+[[jobs]]
+type = "stft"
+n_fft = 32
+hop_length = 8
+detrend_window = 0
+min_freq_mhz = 25.0
+max_freq_mhz = 110.0
+lock_in = true
+phase_mode = "dual_phase"
+blocks = 4
+""",
+        encoding="utf-8",
+    )
+
+    cs.run_pipeline(toml_p)
+    root = zarr.open(str(out_dir / "dual_phase_3ch.zarr"), mode="r")
+    assert "masks" in root and int(np.asarray(root["masks"][:]).max()) >= 1
+    assert "cwt" in root and "tables" in root and "cwt_cells" in root["tables"]
+    df_cwt = read_dataframe_from_zarr_group(root["tables"]["cwt_cells"])
+    assert df_cwt is not None and len(df_cwt) > 0
+    assert "stft" in root and "ch1" in root["stft"] and "lock_in_x" in root["stft"]["ch1"]

@@ -1017,6 +1017,12 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         if image_tensor.dim() == 3:
             image_tensor = image_tensor.unsqueeze(1)
             
+        want_li_cwt = bool(
+            kwargs.get("lock_in", False)
+            or kwargs.get("return_lock_in", False)
+            or kwargs.get("return_lock_in_phase", False)
+        )
+        car_ch_cwt = int(kwargs.get("carrier_channel", 0) or 0)
         if "channel_outputs" not in kwargs:
             channel_outputs = {0: ["amp", "freq", "phase", "z_score"]}
             # default to all channels if image has more
@@ -1024,6 +1030,16 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 for i in range(1, image_tensor.shape[1]):
                     channel_outputs[i] = ["amp", "phase", "z_score", "phase_difference"]
             kwargs["channel_outputs"] = channel_outputs
+        if want_li_cwt:
+            co_mut = {k: list(v) for k, v in kwargs["channel_outputs"].items()}
+            for ch_i in range(int(image_tensor.shape[1])):
+                feats_i = list(co_mut.get(ch_i, ["amp", "phase"]))
+                for req_k in ("amp", "lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"):
+                    if req_k not in feats_i:
+                        feats_i.append(req_k)
+                co_mut[ch_i] = feats_i
+            kwargs["channel_outputs"] = co_mut
+            kwargs.setdefault("carrier_channel", car_ch_cwt)
             
         from ..utils import get_compute_device
         default_dev = str(get_compute_device(use_gpu=True))
@@ -1039,8 +1055,11 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         kwargs_no_device = {k: v for k, v in kwargs.items() if k not in [
             "device", "use_gpu", "process_full_field", "crop_zarrs", 
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
-            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy"
+            "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
+            "lock_in", "return_lock_in", "return_lock_in_phase", "save_cell_table",
         ]}
+        if acq_meta is not None and "metadata" not in kwargs_no_device:
+            kwargs_no_device["metadata"] = acq_meta
         if sampling is not None:
             kwargs_no_device["sampling"] = sampling
         if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
@@ -1137,6 +1156,71 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             
             if RICH_AVAILABLE:
                 progress.update(write_task, total=1, completed=1, description="[bold green]Wrote full-field CWT to Zarr")
+
+        # Export native single-cell CWT trajectory table when masks exist
+        if "masks" in store and bool(kwargs.get("save_cell_table", True)):
+            try:
+                masks_arr_cwt = np.asarray(store["masks"][:])
+                masks_t_cwt = torch.from_numpy(masks_arr_cwt.astype(np.int64))
+                while masks_t_cwt.dim() > 2:
+                    masks_t_cwt = masks_t_cwt[masks_t_cwt.shape[0] // 2]
+                if int(masks_t_cwt.max().item()) > 0:
+                    eff_ch_names = (
+                        list(acq_meta["channel_names"])
+                        if (acq_meta and isinstance(acq_meta.get("channel_names"), list) and len(acq_meta["channel_names"]) == int(image_tensor.shape[1]))
+                        else [f"ch{c}" for c in range(int(image_tensor.shape[1]))]
+                    )
+                    m_np_cwt = masks_t_cwt.numpy()
+                    valid_cids = [int(cid) for cid in np.unique(m_np_cwt) if int(cid) > 0]
+                    rows_cwt = []
+                    per_ch_traj = {}
+                    t_len_cwt = None
+                    for ch_key, f_dict in cwt_features.items():
+                        if ch_key in ["_attrs", "raw_timeseries", "timeseries"] or not isinstance(f_dict, dict):
+                            continue
+                        merged_d = dict(f_dict)
+                        extra_xy = stashed_li_xy.get(ch_key, {})
+                        merged_d.update(extra_xy)
+                        ex_ch = _extract_cwt_feature_trajectories_for_channel(
+                            merged_d,
+                            masks_t_cwt,
+                            carrier_amp=carrier_amp_ff,
+                            skip_keys=set(extra_xy.keys()),
+                            phase_mode=kwargs_no_device.get("phase_mode", "dual_phase"),
+                            phase_offset_deg=float(kwargs_no_device.get("phase_offset_deg", 0.0)),
+                            spatial_weight=kwargs_no_device.get("spatial_weight", "carrier"),
+                            lock_in_smooth_frames=int(kwargs_no_device.get("lock_in_smooth_frames", 5)),
+                        )
+                        cname = eff_ch_names[int(ch_key)] if (isinstance(ch_key, int) and 0 <= int(ch_key) < len(eff_ch_names)) else str(ch_key)
+                        for f_k, (means_t, _) in ex_ch.items():
+                            m_arr = means_t.detach().cpu().numpy()  # (num_cells, num_banks, T)
+                            if t_len_cwt is None:
+                                t_len_cwt = int(m_arr.shape[-1])
+                            per_ch_traj[f"{cname}_{f_k}_mean"] = m_arr[:, 0, :]
+                    if t_len_cwt is not None and valid_cids and per_ch_traj:
+                        dt_cwt = (1.0 / float(sampling["fs"])) if (sampling and sampling.get("fs")) else 1.0
+                        t_stride_cwt = max(1, int(kwargs_no_device.get("temporal_stride", 1) or 1))
+                        time_s_vec = np.arange(t_len_cwt, dtype=np.float32) * float(dt_cwt * t_stride_cwt)
+                        n_c = len(valid_cids)
+                        df_cols_cwt = {
+                            "cell_id": np.repeat(np.asarray(valid_cids, dtype=np.int64), t_len_cwt),
+                            "frame": np.tile(np.arange(t_len_cwt, dtype=np.int64), n_c),
+                            "time_s": np.tile(time_s_vec, n_c),
+                        }
+                        for col_k, mat_nt in per_ch_traj.items():
+                            df_cols_cwt[col_k] = mat_nt[valid_cids, :].reshape(-1).astype(np.float32)
+                        df_cwt = pd.DataFrame(df_cols_cwt)
+                        stem_z = os.path.basename(str(zarr_path).rstrip("/\\"))
+                        if stem_z.lower().endswith(".zarr"):
+                            stem_z = stem_z[:-5]
+                        out_tbl_dir = kwargs.get("output") or os.path.dirname(os.path.abspath(str(zarr_path)))
+                        tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_cwt_cells.parquet")
+                        saved_tbl = save_dataframe_safely(df_cwt, tbl_path)
+                        store.attrs["cwt_cells_table"] = str(saved_tbl)
+                        from ..io import write_dataframe_to_zarr_group
+                        write_dataframe_to_zarr_group(store, "cwt_cells", df_cwt)
+            except Exception as e:
+                logger.warning(f"Failed to export full-field CWT cell table for {zarr_path}: {e}")
 
                 
         if kwargs.get("crop_zarrs", False):

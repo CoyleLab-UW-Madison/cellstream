@@ -539,6 +539,7 @@ def _vocoder_to_queried_fft_features(
     resolved_meta=None,
     want_lock_in: bool = False,
     phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
     spatial_weight: str = "carrier",
 ):
     """Convert `generate_vocoder_features(..., carrier_lock_outputs=True)` into `query_fft_features` layout."""
@@ -580,7 +581,7 @@ def _vocoder_to_queried_fft_features(
         "spatial_weight": str(spatial_weight),
         "phase_offset_sec": float(v_attrs.get("phase_offset_sec", 0.0)),
         "phase_offset_rad": float(v_attrs.get("phase_offset_rad", 0.0)),
-        "phase_offset_deg": float(v_attrs.get("phase_offset_deg", 0.0)),
+        "phase_offset_deg": float(v_attrs.get("phase_offset_deg", phase_offset_deg)),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)

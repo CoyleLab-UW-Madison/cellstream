@@ -267,11 +267,18 @@ def process_image_cellstreams(
 
     mean_image = image.mean(axis=0)
 
-    lock_in_flag = bool(kwargs.get("lock_in", False))
+    lock_in_flag = bool(
+        kwargs.get("lock_in", False)
+        or kwargs.get("return_lock_in", False)
+        or kwargs.get("return_lock_in_phase", False)
+    )
     phase_mode_val = str(kwargs.get("phase_mode", "dual_phase")).strip().lower()
+    if phase_mode_val == "seat_angle":
+        phase_mode_val = "custom_angle"
     spatial_weight_val = str(kwargs.get("spatial_weight", "carrier")).strip().lower()
     phase_offset_sec_val = float(kwargs.get("phase_offset_sec", 0.0))
     phase_offset_rad_val = float(kwargs.get("phase_offset_rad", 0.0))
+    phase_offset_deg_val = float(kwargs.get("phase_offset_deg", 0.0))
     want_lock_in = _want_fft_lock_in(
         kwargs.get("fft_features_to_process"),
         lock_in=lock_in_flag,
@@ -350,6 +357,7 @@ def process_image_cellstreams(
             phase_mode=phase_mode_val,
             phase_offset_sec=phase_offset_sec_val,
             phase_offset_rad=phase_offset_rad_val,
+            phase_offset_deg=phase_offset_deg_val,
         )
         req_feats = kwargs.get("fft_features_to_process") or ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
         queried_fft_features = _vocoder_to_queried_fft_features(
@@ -361,6 +369,7 @@ def process_image_cellstreams(
             resolved_meta=resolved_meta,
             want_lock_in=want_lock_in,
             phase_mode=phase_mode_val,
+            phase_offset_deg=phase_offset_deg_val,
             spatial_weight=spatial_weight_val,
         )
         if fft_features is not None and isinstance(fft_features.get("_attrs"), dict):
@@ -396,6 +405,7 @@ def process_image_cellstreams(
         mean_image,
         carrier_index=int(carrier_index),
         phase_mode=phase_mode_val,
+        phase_offset_deg=phase_offset_deg_val,
         spatial_weight=spatial_weight_val,
         full_fft_features=fft_features,
     )
@@ -1037,6 +1047,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                         mean_img,
                         carrier_index=int(carrier_index),
                         phase_mode=kwargs_no_device.get("phase_mode"),
+                        phase_offset_deg=kwargs_no_device.get("phase_offset_deg"),
                         spatial_weight=kwargs_no_device.get("spatial_weight"),
                         full_fft_features=full_fft_only,
                     )
