@@ -552,7 +552,7 @@ def generate_stft_image_cellstreams(
     cursor = 0  # position in block to process
     is_src_tensor = isinstance(src_flat, torch.Tensor)
 
-    for b in tqdm(range(blocks), desc="STFT Blocks", leave=False, disable=(rich_progress is not None)):
+    for b in tqdm(range(blocks), desc="STFT Blocks", leave=False, dynamic_ncols=True, disable=(rich_progress is not None)):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
         if is_src_tensor:

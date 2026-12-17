@@ -1154,7 +1154,21 @@ def run_segment_domains_stage(
             d_channel=car_ch,
             e_channel=e_channel,
         )
-        tables.append(str(root.attrs.get("cells_table", "")))
+        # If `fft` ran BEFORE `segment_domains`, automatically populate `fft_cells` table using the newly created masks!
+        if "fft" in root:
+            try:
+                from .fft.process import extract_fft_cell_table_from_store
+
+                extract_fft_cell_table_from_store(
+                    root,
+                    sp,
+                    output=output,
+                    acq_meta=meta.to_dict(),
+                    carrier_index=car_ch,
+                )
+            except Exception as exc:
+                logger.warning(f"Could not extract deferred fft_cells table after segment_domains for {sp}: {exc}")
+        tables.append(str(root.attrs.get("fft_cells_table") or root.attrs.get("cells_table", "")))
 
     return {"cells_tables": tables}
 
@@ -2261,6 +2275,20 @@ def run_dual_phase_unmix_stage(
             )
 
         # 2. Enrich single-cell table(s) inside `/tables/*` + companion Parquet with exact cell-level 2x2 unmixing
+        # If `fft` ran before `masks` existed and `fft_cells` was not extracted yet, build it on the fly!
+        if "fft" in root and "masks" in root and ("tables" not in root or "fft_cells" not in root["tables"]):
+            try:
+                from .fft.process import extract_fft_cell_table_from_store
+
+                extract_fft_cell_table_from_store(
+                    root,
+                    sp,
+                    output=output,
+                    acq_meta=meta.to_dict(),
+                )
+            except Exception as exc:
+                logger.warning(f"Could not build fft_cells table before dual_phase_unmix for {sp}: {exc}")
+
         table_candidates = []
         if "tables" in root:
             for tk in ("fft_cells", "cwt_cells", "cells"):

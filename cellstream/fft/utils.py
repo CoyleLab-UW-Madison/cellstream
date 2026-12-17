@@ -403,7 +403,7 @@ def generate_fft_features(
             else:
                 task = rich_progress.add_task(f"[cyan]Computing FFT for {rich_cell_name}...", total=X * Y)
 
-        bar = tqdm(total=X * Y, desc="FFT Blocks", leave=False, disable=disable_tqdm)
+        bar = tqdm(total=X * Y, desc="FFT Blocks", leave=False, dynamic_ncols=True, disable=disable_tqdm)
 
         # Allocate
         logger.info("Pre-allocating output arrays...")
@@ -642,6 +642,7 @@ def query_fft_features(
     demodulate_envelope = bool(kwargs.pop("demodulate_envelope", False))
     device_arg = kwargs.pop("device", None)
     batch_size_arg = kwargs.pop("batch_size", "auto")
+    rich_progress_arg = kwargs.pop("rich_progress", None)
     lock_in_flag = bool(
         kwargs.pop("lock_in", False)
         or kwargs.pop("return_lock_in", False)
@@ -761,6 +762,7 @@ def query_fft_features(
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
                 phase_offset_deg=phase_offset_deg,
+                rich_progress=rich_progress_arg,
             )
             return _vocoder_to_queried_fft_features(
                 voc,

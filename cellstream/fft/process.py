@@ -883,6 +883,146 @@ def process_cell(
 FULL_SPECTRA_KEYS = ("full_amplitude", "normalized_amplitude", "phase", "z_score")
 
 
+def extract_fft_cell_table_from_store(
+    store,
+    zarr_path,
+    *,
+    output=None,
+    acq_meta=None,
+    channel_names=None,
+    carrier_index=None,
+    phase_mode=None,
+    phase_offset_deg=None,
+    spatial_weight=None,
+    mean_img=None,
+    queried_features=None,
+    full_fft_only=None,
+):
+    """
+    Build and persist the single-cell FFT / Carrier-Weighted Spatial Lock-In summary table
+    (`<stem>_fft_cells.parquet` + `store["tables"]["fft_cells"]`) whenever both `masks`
+    and full-field `fft` maps exist in `store` (regardless of whether `fft` or `segment_domains` ran first!).
+    """
+    if "masks" not in store:
+        return None
+    masks_arr = np.asarray(store["masks"][:])
+    masks_2d = _collapse_mask_for_static_fft(masks_arr)
+    if masks_2d is None or int(masks_2d.max().item()) <= 0:
+        return None
+
+    fg_attrs = {}
+    if queried_features is None:
+        if "fft" not in store:
+            return None
+        fft_g = store["fft"]
+        fg = None
+        for fk in ("processed", "raw_timeseries"):
+            if fk in fft_g:
+                fg = fft_g[fk]
+                break
+        if fg is None:
+            return None
+        fg_attrs = dict(getattr(fg, "attrs", {}) or {})
+        q_maps = {}
+        for k in list(fg.keys()):
+            if k in FULL_SPECTRA_KEYS or k in ("_attrs", "raw_timeseries", "timeseries"):
+                continue
+            arr = np.asarray(fg[k][:])
+            if arr.ndim == 4 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim in (2, 3):
+                q_maps[k] = torch.from_numpy(np.ascontiguousarray(arr))
+        if not q_maps:
+            return None
+        queried_features = q_maps
+        if mean_img is None and "mean_levels" in q_maps:
+            mean_img = q_maps["mean_levels"].float()
+        if mean_img is None:
+            for ts_k in ("processed", "raw_timeseries"):
+                if ts_k in store:
+                    ts_np = np.asarray(store[ts_k][:], dtype=np.float32)
+                    if ts_np.ndim == 5:
+                        ts_np = ts_np.max(axis=1)
+                    if ts_np.ndim == 3:
+                        ts_np = ts_np[:, None, :, :]
+                    mean_img = torch.from_numpy(ts_np.mean(axis=0))
+                    break
+
+    if acq_meta is None and "acquisition" in store.attrs and isinstance(store.attrs["acquisition"], dict):
+        acq_meta = dict(store.attrs["acquisition"])
+
+    q_attrs = queried_features.get("_attrs") if isinstance(queried_features.get("_attrs"), dict) else {}
+    car_idx = carrier_index
+    if car_idx is None:
+        car_idx = fg_attrs.get("carrier_index", q_attrs.get("carrier_index", fg_attrs.get("carrier_channel", 0)))
+    car_idx = int(car_idx or 0)
+    pm_eff = phase_mode if phase_mode is not None else fg_attrs.get("phase_mode", q_attrs.get("phase_mode"))
+    po_eff = phase_offset_deg if phase_offset_deg is not None else fg_attrs.get("phase_offset_deg", q_attrs.get("phase_offset_deg"))
+    sw_eff = spatial_weight if spatial_weight is not None else fg_attrs.get("spatial_weight", q_attrs.get("spatial_weight"))
+
+    n_ch = None
+    if mean_img is not None and mean_img.dim() >= 3:
+        n_ch = int(mean_img.shape[0])
+    else:
+        for kv, vv in queried_features.items():
+            if kv != "_attrs" and hasattr(vv, "ndim") and vv.ndim == 3:
+                n_ch = int(vv.shape[0])
+                break
+    if mean_img is None and n_ch is not None:
+        mean_img = torch.zeros((n_ch, int(masks_2d.shape[0]), int(masks_2d.shape[1])), dtype=torch.float32)
+
+    q_clean = {k: v for k, v in queried_features.items() if k != "mean_levels"}
+    sc_res = extract_single_cell_data(
+        {"all": masks_2d},
+        q_clean,
+        mean_img,
+        carrier_index=int(car_idx),
+        phase_mode=pm_eff,
+        phase_offset_deg=po_eff,
+        spatial_weight=sw_eff,
+        full_fft_features=full_fft_only,
+    )
+    ch_names_cfg = channel_names if channel_names is not None else fg_attrs.get("channel_names")
+    if isinstance(ch_names_cfg, str) and ch_names_cfg.strip().lower() == "auto":
+        ch_names_cfg = None
+    if ch_names_cfg is not None and n_ch is not None and len(ch_names_cfg) != int(n_ch):
+        ch_names_cfg = None
+    if ch_names_cfg is None and acq_meta and acq_meta.get("channel_names"):
+        if n_ch is None or len(acq_meta["channel_names"]) == int(n_ch):
+            ch_names_cfg = list(acq_meta["channel_names"])
+
+    stem_z = os.path.basename(str(zarr_path).rstrip("/\\"))
+    if stem_z.lower().endswith(".zarr"):
+        stem_z = stem_z[:-5]
+    df_cells = create_dataframe(sc_res, ch_names_cfg, image_filename=stem_z, masks_filename="masks")
+    df_cells = df_cells[df_cells["cell_id"] > 0].reset_index(drop=True)
+    # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`)
+    m_np = masks_2d.detach().cpu().numpy().astype(np.int64, copy=False)
+    max_cid = max(int(m_np.max()), int(df_cells["cell_id"].max()) if len(df_cells) else 0)
+    flat_m = m_np.ravel()
+    yy_flat = np.repeat(np.arange(m_np.shape[0], dtype=np.float64), m_np.shape[1])
+    xx_flat = np.tile(np.arange(m_np.shape[1], dtype=np.float64), m_np.shape[0])
+    cnt_all = np.bincount(flat_m, minlength=max_cid + 1)
+    sy_all = np.bincount(flat_m, weights=yy_flat, minlength=max_cid + 1)
+    sx_all = np.bincount(flat_m, weights=xx_flat, minlength=max_cid + 1)
+    cids_arr = df_cells["cell_id"].astype(int).to_numpy()
+    areas = cnt_all[cids_arr].astype(int)
+    cys = np.where(areas > 0, sy_all[cids_arr] / np.maximum(areas, 1), np.nan)
+    cxs = np.where(areas > 0, sx_all[cids_arr] / np.maximum(areas, 1), np.nan)
+    df_cells.insert(1, "area_px", areas)
+    df_cells.insert(2, "centroid_y", cys)
+    df_cells.insert(3, "centroid_x", cxs)
+
+    out_tbl_dir = output or os.path.dirname(os.path.abspath(str(zarr_path)))
+    tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
+    saved_tbl = save_dataframe_safely(df_cells, tbl_path)
+    store.attrs["fft_cells_table"] = str(saved_tbl)
+    from ..io import write_dataframe_to_zarr_group
+
+    write_dataframe_to_zarr_group(store, "fft_cells", df_cells)
+    return df_cells
+
+
 def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
     """
     Compute FFT features across all cropped cells (`process_full_field=False`) or
@@ -1031,6 +1171,14 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 features_group.attrs.update(fft_features["_attrs"])
             features_group.attrs["save_full_spectra"] = bool(save_spectra_eff)
             features_group.attrs["carrier_index"] = int(carrier_index)
+            if kwargs_no_device.get("phase_mode") is not None:
+                features_group.attrs["phase_mode"] = str(kwargs_no_device["phase_mode"])
+            if kwargs_no_device.get("phase_offset_deg") is not None:
+                features_group.attrs["phase_offset_deg"] = float(kwargs_no_device["phase_offset_deg"])
+            if kwargs_no_device.get("spatial_weight") is not None:
+                features_group.attrs["spatial_weight"] = str(kwargs_no_device["spatial_weight"])
+            if kwargs.get("channel_names") is not None:
+                features_group.attrs["channel_names"] = kwargs["channel_names"]
             if not save_spectra_eff:
                 for sk in FULL_SPECTRA_KEYS:
                     if sk in features_group:
@@ -1065,54 +1213,20 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         # Export native single-cell FFT / Carrier-Weighted Spatial Lock-In summary table when masks exist
         if "masks" in store and bool(kwargs.get("save_cell_table", True)):
             try:
-                masks_arr = np.asarray(store["masks"][:])
-                masks_2d = _collapse_mask_for_static_fft(masks_arr)
-                if masks_2d is not None and int(masks_2d.max().item()) > 0:
-                    sc_res = extract_single_cell_data(
-                        {"all": masks_2d},
-                        queried_features,
-                        mean_img,
-                        carrier_index=int(carrier_index),
-                        phase_mode=kwargs_no_device.get("phase_mode"),
-                        phase_offset_deg=kwargs_no_device.get("phase_offset_deg"),
-                        spatial_weight=kwargs_no_device.get("spatial_weight"),
-                        full_fft_features=full_fft_only,
-                    )
-                    ch_names_cfg = kwargs.get("channel_names")
-                    if isinstance(ch_names_cfg, str) and ch_names_cfg.strip().lower() == "auto":
-                        ch_names_cfg = None
-                    if ch_names_cfg is not None and len(ch_names_cfg) != int(image_tensor.shape[1]):
-                        ch_names_cfg = None
-                    if ch_names_cfg is None and acq_meta and acq_meta.get("channel_names"):
-                        if len(acq_meta["channel_names"]) == int(image_tensor.shape[1]):
-                            ch_names_cfg = list(acq_meta["channel_names"])
-                    stem_z = os.path.basename(str(zarr_path).rstrip("/\\"))
-                    if stem_z.lower().endswith(".zarr"):
-                        stem_z = stem_z[:-5]
-                    df_cells = create_dataframe(sc_res, ch_names_cfg, image_filename=stem_z, masks_filename="masks")
-                    df_cells = df_cells[df_cells["cell_id"] > 0].reset_index(drop=True)
-                    # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`)
-                    m_np = masks_2d.detach().cpu().numpy().astype(np.int64, copy=False)
-                    max_cid = max(int(m_np.max()), int(df_cells["cell_id"].max()) if len(df_cells) else 0)
-                    flat_m = m_np.ravel()
-                    yy_flat = np.repeat(np.arange(m_np.shape[0], dtype=np.float64), m_np.shape[1])
-                    xx_flat = np.tile(np.arange(m_np.shape[1], dtype=np.float64), m_np.shape[0])
-                    cnt_all = np.bincount(flat_m, minlength=max_cid + 1)
-                    sy_all = np.bincount(flat_m, weights=yy_flat, minlength=max_cid + 1)
-                    sx_all = np.bincount(flat_m, weights=xx_flat, minlength=max_cid + 1)
-                    cids_arr = df_cells["cell_id"].astype(int).to_numpy()
-                    areas = cnt_all[cids_arr].astype(int)
-                    cys = np.where(areas > 0, sy_all[cids_arr] / np.maximum(areas, 1), np.nan)
-                    cxs = np.where(areas > 0, sx_all[cids_arr] / np.maximum(areas, 1), np.nan)
-                    df_cells.insert(1, "area_px", areas)
-                    df_cells.insert(2, "centroid_y", cys)
-                    df_cells.insert(3, "centroid_x", cxs)
-                    out_tbl_dir = kwargs.get("output") or os.path.dirname(os.path.abspath(str(zarr_path)))
-                    tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
-                    saved_tbl = save_dataframe_safely(df_cells, tbl_path)
-                    store.attrs["fft_cells_table"] = str(saved_tbl)
-                    from ..io import write_dataframe_to_zarr_group
-                    write_dataframe_to_zarr_group(store, "fft_cells", df_cells)
+                extract_fft_cell_table_from_store(
+                    store,
+                    zarr_path,
+                    output=kwargs.get("output"),
+                    acq_meta=acq_meta,
+                    channel_names=kwargs.get("channel_names"),
+                    carrier_index=int(carrier_index),
+                    phase_mode=kwargs_no_device.get("phase_mode"),
+                    phase_offset_deg=kwargs_no_device.get("phase_offset_deg"),
+                    spatial_weight=kwargs_no_device.get("spatial_weight"),
+                    mean_img=mean_img,
+                    queried_features=queried_features,
+                    full_fft_only=full_fft_only,
+                )
             except Exception as e:
                 logger.warning(f"Failed to export full-field FFT cell table for {zarr_path}: {e}")
             

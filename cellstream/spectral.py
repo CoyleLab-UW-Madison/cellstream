@@ -202,6 +202,7 @@ def generate_vocoder_features(
     phase_offset_deg: float = 0.0,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
+    rich_progress=None,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -359,7 +360,21 @@ def generate_vocoder_features(
         lock_in_null_sigma = torch.zeros((C, n_pix), dtype=torch.float32)
         flat_px_locked = torch.zeros((C, n_pix), dtype=torch.bool)
 
-    for s in tqdm(range(0, n_pix, bs), desc="Vocoder batches", leave=False, disable=(n_pix <= bs)):
+    batch_starts = range(0, n_pix, bs)
+    voc_task = None
+    if rich_progress is not None:
+        voc_task = rich_progress.add_task("[bold cyan]Vocoder batches...", total=len(batch_starts))
+        batch_iter = batch_starts
+    else:
+        batch_iter = tqdm(
+            batch_starts,
+            desc="Vocoder batches",
+            leave=False,
+            dynamic_ncols=True,
+            disable=(n_pix <= bs),
+        )
+
+    for s in batch_iter:
         e = min(s + bs, n_pix)
         blk = flat[:, :, s:e].to(dev).float()  # (T, C, B)
 
@@ -543,6 +558,9 @@ def generate_vocoder_features(
             phase_locked[:, s:e] = lk_ph.cpu()
             lock_in_null_sigma[:, s:e] = lk_sig1d.cpu()
             flat_px_locked[:, s:e] = flat_px.cpu()
+
+        if voc_task is not None:
+            rich_progress.update(voc_task, advance=1)
 
     # Reshape back to (C, Z, H, W) when keep_3d else (C, H, W)
     out_shape = (C, *spatial_shape)

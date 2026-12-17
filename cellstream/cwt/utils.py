@@ -790,7 +790,7 @@ def generate_cwt_image_cellstreams(
     cursor = 0  # position in block to process
     is_src_tensor = isinstance(src_flat, torch.Tensor)
     
-    for b in tqdm(range(blocks), desc="CWT Blocks", leave=False, disable=disable_tqdm):
+    for b in tqdm(range(blocks), desc="CWT Blocks", leave=False, dynamic_ncols=True, disable=disable_tqdm):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
         if is_src_tensor:

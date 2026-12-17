@@ -315,3 +315,78 @@ spatial_weight = "carrier"
     cs.run_pipeline(tp_ovr, output_mode="tables")
     assert list(out_override.glob("*.zarr")) == []
     assert (out_override / "fov_alpha_fm_masks.tif").exists()
+
+
+def test_fft_before_segment_domains_then_dual_phase_unmix_populates_fft_cells(tmp_path):
+    """Exact pipeline order `ingest -> fft -> segment_domains -> dual_phase_unmix` (mask-free) MUST populate `fft_cells` with all Vocoder + Lock-In + Dual-Phase columns."""
+    from cellstream.io import load_dataframe_safely
+
+    img_p, _ = _make_3ch_movie_and_mask(tmp_path, T=64, H=24, W=24)
+    out_dir = tmp_path / "out_fft_first"
+    toml_p = tmp_path / "fft_then_seg_then_unmix.toml"
+    toml_p.write_text(
+        f"""
+[defaults]
+output = "{out_dir}"
+output_mode = "compact"
+carrier_channel = 0
+use_gpu = false
+
+[[jobs]]
+name = "ingest_movie"
+type = "ingest"
+images = "{img_p}"
+z_policy = "max"
+
+[[jobs]]
+name = "fft_vocoder"
+type = "fft"
+process_full_field = true
+save_full_spectra = false
+save_cell_table = true
+min_freq_mhz = 20.0
+max_freq_mhz = 120.0
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "dual_phase"
+spatial_weight = "carrier"
+
+[[jobs]]
+name = "fm_auto_segment"
+type = "segment_domains"
+segment_method = "isofreq"
+z_thresh = "auto"
+freq_cliff_mhz = "auto"
+min_area_px = "auto"
+fill_holes = true
+save_masks_tif = true
+
+[[jobs]]
+name = "unmix_dual_phase"
+type = "dual_phase_unmix"
+source = "fft"
+readout_channel = 1
+seat_1_angle_deg = 0.0
+seat_2_source = "fixed"
+seat_2_angle_deg = -34.0
+""",
+        encoding="utf-8",
+    )
+
+    cs.run_pipeline(toml_p)
+    zp = out_dir / "dual_phase_3ch.zarr"
+    assert zp.exists()
+    root = zarr.open(str(zp), mode="r")
+    assert "raw_timeseries" not in root and "processed" not in root
+    assert "tables" in root and "fft_cells" in root["tables"]
+    df_zarr = read_dataframe_from_zarr_group(root["tables"]["fft_cells"])
+    df_disk = load_dataframe_safely(out_dir / "dual_phase_3ch_fft_cells.parquet")
+    assert df_zarr is not None and len(df_zarr) >= 1
+    assert len(df_disk) == len(df_zarr)
+    cols = set(df_zarr.columns)
+    assert any("lock_in_x" in c for c in cols), f"Missing lock_in_x columns: {sorted(cols)}"
+    assert any("queried_amplitude" in c for c in cols), f"Missing queried_amplitude columns: {sorted(cols)}"
+    assert any("frequencies_mhz" in c for c in cols), f"Missing frequencies_mhz columns: {sorted(cols)}"
+    assert {"seat_1_amp", "seat_2_amp", "seat_1_dff_pct", "seat_2_dff_pct", "vif"} <= cols
