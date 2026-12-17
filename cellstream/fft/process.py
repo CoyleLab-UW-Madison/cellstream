@@ -897,6 +897,11 @@ def extract_fft_cell_table_from_store(
     mean_img=None,
     queried_features=None,
     full_fft_only=None,
+    image_tensor=None,
+    min_freq_mhz=None,
+    max_freq_mhz=None,
+    device=None,
+    save_cell_traces: bool = True,
 ):
     """
     Build and persist the single-cell FFT / Carrier-Weighted Spatial Lock-In summary table
@@ -1020,6 +1025,57 @@ def extract_fft_cell_table_from_store(
     from ..io import write_dataframe_to_zarr_group
 
     write_dataframe_to_zarr_group(store, "fft_cells", df_cells)
+
+    # Staple compact per-cell Pixel Inspector trace bank (`peak_px`, `phase_aligned`, `pole_ab`, `cell_mean`)
+    if save_cell_traces:
+        try:
+            ts_src = image_tensor
+            if ts_src is None:
+                for ts_k in ("processed", "raw_timeseries"):
+                    if ts_k in store:
+                        ts_src = torch.from_numpy(np.ascontiguousarray(store[ts_k][:]))
+                        break
+            if ts_src is not None:
+                from ..spectral import extract_cell_inspector_trace_bank
+
+                eff_dt = None
+                if isinstance(acq_meta, dict):
+                    eff_dt = acq_meta.get("dt_s")
+                    if eff_dt is None and acq_meta.get("fs_hz"):
+                        eff_dt = 1.0 / float(acq_meta["fs_hz"])
+                eff_min_f = min_freq_mhz if min_freq_mhz is not None else fg_attrs.get("min_freq_mhz", q_attrs.get("min_freq_mhz"))
+                eff_max_f = max_freq_mhz if max_freq_mhz is not None else fg_attrs.get("max_freq_mhz", q_attrs.get("max_freq_mhz"))
+                z_map = queried_features.get("queried_z_score") if isinstance(queried_features, dict) else None
+                trace_bank = extract_cell_inspector_trace_bank(
+                    ts_src,
+                    masks_2d,
+                    carrier_channel=int(car_idx),
+                    dt_s=eff_dt,
+                    min_freq_mhz=eff_min_f,
+                    max_freq_mhz=eff_max_f,
+                    z_score_map=z_map,
+                    device=device,
+                )
+                if trace_bank and "cell_ids" in trace_bank:
+                    if "cell_traces" in store:
+                        del store["cell_traces"]
+                    ct_grp = store.create_group("cell_traces")
+                    for tk, tv in trace_bank.items():
+                        if tk == "_attrs":
+                            if isinstance(tv, dict):
+                                ct_grp.attrs.update(tv)
+                            continue
+                        create_zarr_array(
+                            ct_grp,
+                            name=tk,
+                            data=np.asarray(tv),
+                            chunks=True,
+                            compressor="default",
+                            overwrite=True,
+                        )
+        except Exception as exc:
+            logger.warning(f"Could not staple cell_traces bank into {zarr_path}: {exc}")
+
     return df_cells
 
 
@@ -1076,7 +1132,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             "device", "process_full_field", "crop_zarrs",
             "images", "masks", "output", "input", "crop_output_dir", "dataframe_output_path",
             "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
-            "channel_names", "save_cell_table", "save_full_spectra", "save_spectra",
+            "channel_names", "save_cell_table", "save_cell_traces", "save_full_spectra", "save_spectra",
         ]}
         if kwargs_no_device.get("vocoder", False) and "return_timeseries" not in kwargs_no_device:
             # Automatically pass timeseries to Phase Vocoder in Zarr full-field mode
@@ -1179,6 +1235,10 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 features_group.attrs["spatial_weight"] = str(kwargs_no_device["spatial_weight"])
             if kwargs.get("channel_names") is not None:
                 features_group.attrs["channel_names"] = kwargs["channel_names"]
+            if min_freq_mhz is not None:
+                features_group.attrs["min_freq_mhz"] = float(min_freq_mhz)
+            if max_freq_mhz is not None:
+                features_group.attrs["max_freq_mhz"] = float(max_freq_mhz)
             if not save_spectra_eff:
                 for sk in FULL_SPECTRA_KEYS:
                     if sk in features_group:
@@ -1190,6 +1250,8 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 if (not save_spectra_eff) and (feat_name in FULL_SPECTRA_KEYS):
                     continue
                 feat_val_np = feat_val.detach().cpu().numpy() if hasattr(feat_val, 'detach') else np.asarray(feat_val)
+                if feat_name == "argmaxes" and feat_val_np.dtype == np.int64:
+                    feat_val_np = feat_val_np.astype(np.int32, copy=False)
                 chunks = (1, 1, feat_val_np.shape[-2], feat_val_np.shape[-1]) if feat_val_np.ndim >= 3 else True
                 if feat_val_np.ndim == 3:
                     # Some queried features are (C, X, Y)
@@ -1226,6 +1288,11 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                     mean_img=mean_img,
                     queried_features=queried_features,
                     full_fft_only=full_fft_only,
+                    image_tensor=image_tensor,
+                    min_freq_mhz=min_freq_mhz,
+                    max_freq_mhz=max_freq_mhz,
+                    device=device,
+                    save_cell_traces=bool(kwargs.get("save_cell_traces", True)),
                 )
             except Exception as e:
                 logger.warning(f"Failed to export full-field FFT cell table for {zarr_path}: {e}")

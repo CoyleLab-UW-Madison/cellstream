@@ -1245,3 +1245,313 @@ def unmix_dual_phase(
         "theta_2_deg": t2_deg_np,
         "valid": valid_b_np,
     }
+
+
+def extract_cell_inspector_trace_bank(
+    movie: Union[torch.Tensor, np.ndarray],
+    masks: Union[torch.Tensor, np.ndarray],
+    *,
+    carrier_channel: int = 0,
+    dt_s: Optional[float] = None,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    z_score_map: Optional[Union[torch.Tensor, np.ndarray]] = None,
+    device: Optional[str] = None,
+    batch_pixels: int = 32768,
+) -> Dict[str, Any]:
+    """
+    Vectorized extraction of all 4 single-cell Pixel Inspector trace views for every
+    segmented cell in a single low-memory pass over the movie:
+
+      - `peak_px`:       `(N, T, C)` raw trace of each cell's highest-carrier-SNR (or centroid) pixel.
+      - `phase_aligned`: `(N, T, C)` continuous carrier-phase Hilbert-aligned trace with exact
+                         zero-sum common-mode rejection (`coherence_r <= 0.85`), leveraging
+                         Hilbert transform linearity along time (`Re(sum w * H(x)) = sum w_r*x - H[sum w_i*x]`).
+      - `pole_ab`:       `(N, T, C)` carrier-defined bipolar `(Pole A - Pole B) / 2` trace.
+      - `cell_mean`:     `(N, T, C)` unweighted spatial mean across mask pixels.
+      - `cell_ids`:      `(N,)` int32 sorted positive mask IDs.
+      - `peak_yx`:       `(N, 2)` int32 `(row_y, col_x)` coordinates of each cell's peak pixel.
+    """
+    from scipy.signal import hilbert
+
+    if isinstance(movie, torch.Tensor):
+        mov_t = movie.detach()
+    else:
+        mov_t = torch.from_numpy(np.asarray(movie))
+
+    if mov_t.dim() == 5:
+        mov_t = mov_t.max(dim=1).values
+    elif mov_t.dim() == 3:
+        mov_t = mov_t.unsqueeze(1)
+    if mov_t.dim() != 4:
+        raise ValueError(f"Expected 3D/4D/5D movie tensor, got shape {tuple(mov_t.shape)}")
+
+    T, C, H, W = (int(x) for x in mov_t.shape)
+    if T < 4 or C < 1:
+        return {}
+
+    m_np = masks.detach().cpu().numpy() if isinstance(masks, torch.Tensor) else np.asarray(masks)
+    if m_np.ndim == 3:
+        m_np = m_np[m_np.shape[0] // 2]
+    while m_np.ndim > 2:
+        m_np = m_np[0]
+    m_np = np.asarray(m_np, dtype=np.int64)
+    if m_np.shape != (H, W):
+        m_np = (
+            torch.nn.functional.interpolate(
+                torch.from_numpy(m_np.astype(np.float32))[None, None],
+                size=(H, W),
+                mode="nearest",
+            )[0, 0]
+            .long()
+            .numpy()
+        )
+
+    fg_ys, fg_xs = np.nonzero(m_np > 0)
+    M = int(len(fg_ys))
+    if M == 0:
+        return {}
+
+    fg_labels = m_np[fg_ys, fg_xs]
+    cell_ids_u, inv_idx = np.unique(fg_labels, return_inverse=True)
+    N = int(len(cell_ids_u))
+    inv_idx = inv_idx.astype(np.int64, copy=False)
+    area_c = np.bincount(inv_idx, minlength=N).astype(np.float64)
+    car_ch = int(np.clip(int(carrier_channel), 0, C - 1))
+
+    # 1. Pick representative peak-carrier-SNR (or closest-to-centroid) interior pixel per cell
+    z_2d: Optional[np.ndarray] = None
+    if z_score_map is not None:
+        z_arr = z_score_map.detach().cpu().numpy() if isinstance(z_score_map, torch.Tensor) else np.asarray(z_score_map)
+        if z_arr.ndim == 4 and z_arr.shape[0] == 1:
+            z_arr = z_arr[0]
+        if z_arr.ndim == 3:
+            z_arr = z_arr[min(car_ch, z_arr.shape[0] - 1)]
+        while z_arr.ndim > 2:
+            z_arr = z_arr[0]
+        if z_arr.ndim == 2:
+            if z_arr.shape != (H, W):
+                z_arr = (
+                    torch.nn.functional.interpolate(
+                        torch.from_numpy(np.asarray(z_arr, dtype=np.float32))[None, None],
+                        size=(H, W),
+                        mode="bilinear",
+                        align_corners=False,
+                    )[0, 0]
+                    .numpy()
+                )
+            z_2d = np.asarray(z_arr, dtype=np.float64)
+
+    cy_c = np.bincount(inv_idx, weights=fg_ys.astype(np.float64), minlength=N) / np.maximum(area_c, 1.0)
+    cx_c = np.bincount(inv_idx, weights=fg_xs.astype(np.float64), minlength=N) / np.maximum(area_c, 1.0)
+    dist2 = (fg_ys.astype(np.float64) - cy_c[inv_idx]) ** 2 + (fg_xs.astype(np.float64) - cx_c[inv_idx]) ** 2
+    # Secondary score = negative centroid distance so ties or missing Z-scores pick closest-to-centroid
+    if z_2d is not None:
+        z_fg = z_2d[fg_ys, fg_xs]
+        score_fg = np.where(np.isfinite(z_fg), z_fg, -1e30 - dist2)
+    else:
+        score_fg = -dist2
+
+    # Pick argmax score per cell in O(M log M) via lexsort (last index per group = max score)
+    order_pk = np.lexsort((score_fg, inv_idx))
+    grp_end = np.r_[np.nonzero(np.diff(inv_idx[order_pk]))[0], M - 1]
+    best_fg_idx = order_pk[grp_end]
+    best_ys = fg_ys[best_fg_idx]
+    best_xs = fg_xs[best_fg_idx]
+    peak_yx = np.stack([best_ys, best_xs], axis=1).astype(np.int32)
+
+    peak_px_t = mov_t[:, :, torch.from_numpy(best_ys), torch.from_numpy(best_xs)]  # (T, C, N)
+    peak_px = peak_px_t.float().permute(2, 0, 1).contiguous().cpu().numpy().astype(np.float32, copy=False)
+
+    # 2. Estimate shared cell carrier frequency bin k0 & per-pixel complex phasor z_car on carrier channel
+    from .utils import get_compute_device
+
+    dev = torch.device(device) if device is not None else get_compute_device(use_gpu=True)
+    n_f = T // 2 + 1
+    k_lo, k_hi = min(2, max(1, n_f - 1)), max(1, n_f - 1)
+    if dt_s is not None and float(dt_s) > 0:
+        freqs_mhz = np.fft.rfftfreq(T, d=float(dt_s)) * 1000.0
+        if min_freq_mhz is not None and float(min_freq_mhz) > 0:
+            cand_lo = np.where(freqs_mhz >= float(min_freq_mhz))[0]
+            if len(cand_lo) > 0:
+                k_lo = max(1, int(cand_lo[0]))
+        if max_freq_mhz is not None and float(max_freq_mhz) > 0:
+            cand_hi = np.where(freqs_mhz <= float(max_freq_mhz))[0]
+            if len(cand_hi) > 0:
+                k_hi = max(1, int(cand_hi[-1]))
+        if k_hi < k_lo:
+            k_lo, k_hi = 1, max(1, n_f - 1)
+
+    K = k_hi - k_lo + 1
+    bs = max(1024, int(batch_pixels))
+    t_lin_d = torch.linspace(-1.0, 1.0, T, dtype=torch.float32, device=dev)
+    denom_t_d = float(torch.sum(t_lin_d * t_lin_d).item()) or 1e-12
+    win_d = torch.from_numpy(np.hanning(T).astype(np.float32)).to(dev)
+
+    mov_car_cpu = mov_t[:, car_ch]  # (T, H, W) view — zero copy!
+    fg_ys_t = torch.from_numpy(fg_ys)
+    fg_xs_t = torch.from_numpy(fg_xs)
+    inv_t_cpu = torch.from_numpy(inv_idx)
+
+    # Pass 1: find shared cell carrier peak bin k0[c]
+    cell_pow = torch.zeros((K, N), dtype=torch.float64, device=dev)
+    for s in range(0, M, bs):
+        e = min(s + bs, M)
+        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)  # (T, B)
+        blk = torch.nan_to_num(blk, nan=0.0)
+        blk_c = blk - blk.mean(dim=0, keepdim=True)
+        slope = (blk_c * t_lin_d[:, None]).sum(dim=0, keepdim=True) / denom_t_d
+        blk_det = blk_c - slope * t_lin_d[:, None]
+        f_blk = torch.fft.rfft(blk_det * win_d[:, None], dim=0)[k_lo : k_hi + 1]  # (K, B)
+        pow_blk = (f_blk.real.double() ** 2) + (f_blk.imag.double() ** 2)
+        inv_b = inv_t_cpu[s:e].to(dev)
+        cell_pow.index_add_(1, inv_b, pow_blk)
+
+    k0_c = (k_lo + torch.argmax(cell_pow, dim=0)).cpu().numpy()  # (N,)
+    k0_c_d = torch.from_numpy(k0_c.astype(np.int64)).to(dev)
+
+    # Pass 2: gather complex carrier phasor z_car[p] at each cell's shared bin k0[c]
+    z_car_r = np.empty(M, dtype=np.float64)
+    z_car_i = np.empty(M, dtype=np.float64)
+    for s in range(0, M, bs):
+        e = min(s + bs, M)
+        B = e - s
+        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)
+        blk = torch.nan_to_num(blk, nan=0.0)
+        blk_c = blk - blk.mean(dim=0, keepdim=True)
+        slope = (blk_c * t_lin_d[:, None]).sum(dim=0, keepdim=True) / denom_t_d
+        blk_det = blk_c - slope * t_lin_d[:, None]
+        f_blk = torch.fft.rfft(blk_det * win_d[:, None], dim=0)  # (n_f, B)
+        inv_b = inv_t_cpu[s:e].to(dev)
+        k_b = k0_c_d[inv_b]
+        z_b = f_blk[k_b, torch.arange(B, device=dev)]
+        z_car_r[s:e] = z_b.real.double().cpu().numpy()
+        z_car_i[s:e] = z_b.imag.double().cpu().numpy()
+
+    z_car = z_car_r + 1j * z_car_i
+    z_abs = np.abs(z_car)
+    amp_sum_c = np.bincount(inv_idx, weights=z_abs, minlength=N)
+    u = np.conj(z_car)
+    u_sum_r = np.bincount(inv_idx, weights=u.real, minlength=N)
+    u_sum_i = np.bincount(inv_idx, weights=u.imag, minlength=N)
+    coherence_r_c = np.hypot(u_sum_r, u_sum_i) / np.maximum(amp_sum_c, 1e-12)
+    wave_cm_c = (coherence_r_c <= 0.85) & (area_c >= 2.0)
+    valid_amp_c = amp_sum_c >= 1e-12
+
+    # 3a. Complex spatial weights for Continuous Phase-Aligned trace
+    u_mean_c = (u_sum_r + 1j * u_sum_i) / np.maximum(area_c, 1.0)
+    w_cpx_raw = np.where(wave_cm_c[inv_idx], u - u_mean_c[inv_idx], u)
+    w_cpx_norm_c = np.bincount(inv_idx, weights=np.abs(w_cpx_raw), minlength=N)
+    use_raw_c = valid_amp_c & (w_cpx_norm_c >= 1e-12)
+    use_u_fb_c = valid_amp_c & (~use_raw_c)
+
+    w_cpx = np.zeros(M, dtype=np.complex128)
+    m_raw = use_raw_c[inv_idx]
+    m_ufb = use_u_fb_c[inv_idx]
+    m_flat = ~valid_amp_c[inv_idx]
+    w_cpx[m_raw] = w_cpx_raw[m_raw] / w_cpx_norm_c[inv_idx[m_raw]]
+    w_cpx[m_ufb] = u[m_ufb] / amp_sum_c[inv_idx[m_ufb]]
+    w_cpx[m_flat] = 1.0 / np.maximum(area_c[inv_idx[m_flat]], 1.0)
+
+    # 3b. Pure real spatial weights for Bipolar Pole A-B trace
+    z_mean_c = (
+        np.bincount(inv_idx, weights=z_car.real, minlength=N)
+        + 1j * np.bincount(inv_idx, weights=z_car.imag, minlength=N)
+    ) / np.maximum(area_c, 1.0)
+    z_pole = np.where(wave_cm_c[inv_idx], z_car - z_mean_c[inv_idx], z_car)
+    zp2 = z_pole * z_pole
+    sq_sum_c = (
+        np.bincount(inv_idx, weights=zp2.real, minlength=N)
+        + 1j * np.bincount(inv_idx, weights=zp2.imag, minlength=N)
+    )
+    sq_scale_c = np.bincount(inv_idx, weights=np.abs(z_pole) ** 2, minlength=N)
+    # Fallback angle when sq_sum vanishes: angle of max-|z_pole| pixel in that cell
+    ord_zp = np.lexsort((np.abs(z_pole), inv_idx))
+    end_zp = np.r_[np.nonzero(np.diff(inv_idx[ord_zp]))[0], M - 1]
+    pk_zp_ang_c = np.angle(z_pole[ord_zp[end_zp]])
+    theta0_c = np.where(
+        np.abs(sq_sum_c) > 1e-6 * np.maximum(sq_scale_c, 1e-18),
+        0.5 * np.angle(sq_sum_c),
+        pk_zp_ang_c,
+    )
+    proj = np.real(z_pole * np.exp(-1j * theta0_c[inv_idx]))
+    pos_part = np.maximum(proj, 0.0)
+    neg_part = np.maximum(-proj, 0.0)
+    pos_sum_c = np.bincount(inv_idx, weights=pos_part, minlength=N)
+    neg_sum_c = np.bincount(inv_idx, weights=neg_part, minlength=N)
+    bipolar_c = valid_amp_c & (pos_sum_c > 0.0) & (neg_sum_c > 0.0)
+
+    w_pole = np.zeros(M, dtype=np.float64)
+    m_bi = bipolar_c[inv_idx]
+    m_bi_pos = m_bi & (proj > 0.0)
+    m_bi_neg = m_bi & (proj < 0.0)
+    m_uni = valid_amp_c[inv_idx] & (~m_bi)
+    w_pole[m_bi_pos] = 0.5 * proj[m_bi_pos] / pos_sum_c[inv_idx[m_bi_pos]]
+    w_pole[m_bi_neg] = -0.5 * (-proj[m_bi_neg]) / neg_sum_c[inv_idx[m_bi_neg]]
+    w_pole[m_uni] = z_abs[m_uni] / amp_sum_c[inv_idx[m_uni]]
+    w_pole[m_flat] = 1.0 / np.maximum(area_c[inv_idx[m_flat]], 1.0)
+
+    w_mean = 1.0 / np.maximum(area_c[inv_idx], 1.0)
+
+    # 4. Single batched scatter-sum pass over all channels: (T*C, B) -> 4 x (T*C, N)
+    TC = T * C
+    acc_mean = torch.zeros((TC, N), dtype=torch.float64, device=dev)
+    acc_pole = torch.zeros((TC, N), dtype=torch.float64, device=dev)
+    acc_cpx_r = torch.zeros((TC, N), dtype=torch.float64, device=dev)
+    acc_cpx_i = torch.zeros((TC, N), dtype=torch.float64, device=dev)
+
+    w_mean_t = torch.from_numpy(w_mean)
+    w_pole_t = torch.from_numpy(w_pole)
+    w_cr_t = torch.from_numpy(np.ascontiguousarray(w_cpx.real))
+    w_ci_t = torch.from_numpy(np.ascontiguousarray(w_cpx.imag))
+
+    for s in range(0, M, bs):
+        e = min(s + bs, M)
+        B = e - s
+        pix_b = mov_t[:, :, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float64).reshape(TC, B)
+        pix_b = torch.nan_to_num(pix_b, nan=0.0)
+        inv_b = inv_t_cpu[s:e].to(dev)
+        acc_mean.index_add_(1, inv_b, pix_b * w_mean_t[s:e].to(dev)[None, :])
+        acc_pole.index_add_(1, inv_b, pix_b * w_pole_t[s:e].to(dev)[None, :])
+        acc_cpx_r.index_add_(1, inv_b, pix_b * w_cr_t[s:e].to(dev)[None, :])
+        acc_cpx_i.index_add_(1, inv_b, pix_b * w_ci_t[s:e].to(dev)[None, :])
+
+    # Reshape to (N, T, C) on CPU
+    sum_mean = acc_mean.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
+    sum_pole = acc_pole.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
+    sum_r = acc_cpx_r.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
+    sum_i = acc_cpx_i.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
+
+    # Exact linear detrend along time (commutes identically with spatial weighting!)
+    t_lin_np = np.linspace(-1.0, 1.0, T, dtype=np.float64)
+    denom_np = max(float(np.sum(t_lin_np ** 2)), 1e-12)
+
+    def _detrend_ntc(arr_ntc: np.ndarray) -> np.ndarray:
+        c0 = arr_ntc - np.mean(arr_ntc, axis=1, keepdims=True)
+        sl = np.sum(c0 * t_lin_np[None, :, None], axis=1, keepdims=True) / denom_np
+        return c0 - sl * t_lin_np[None, :, None]
+
+    pole_ab = _detrend_ntc(sum_pole).astype(np.float32, copy=False)
+    r_det = _detrend_ntc(sum_r)
+    i_det = _detrend_ntc(sum_i)
+    # Hilbert linearity: Re(sum (w_r + i w_i) * (x + i H[x])) = sum w_r*x - H[sum w_i*x]
+    hilb_i = np.imag(hilbert(i_det, axis=1))
+    phase_aligned = (r_det - hilb_i).astype(np.float32, copy=False)
+    cell_mean = sum_mean.astype(np.float32, copy=False)
+
+    return {
+        "cell_ids": cell_ids_u.astype(np.int32, copy=False),
+        "peak_px": peak_px,
+        "phase_aligned": phase_aligned,
+        "pole_ab": pole_ab,
+        "cell_mean": cell_mean,
+        "peak_yx": peak_yx,
+        "_attrs": {
+            "carrier_channel": int(car_ch),
+            "dt_s": float(dt_s) if (dt_s is not None and float(dt_s) > 0) else 1.0,
+            "n_cells": int(N),
+            "n_frames": int(T),
+            "n_channels": int(C),
+            "format": "cellstream_cell_traces_v1",
+        },
+    }

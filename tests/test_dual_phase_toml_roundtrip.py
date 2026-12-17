@@ -390,3 +390,15 @@ seat_2_angle_deg = -34.0
     assert any("queried_amplitude" in c for c in cols), f"Missing queried_amplitude columns: {sorted(cols)}"
     assert any("frequencies_mhz" in c for c in cols), f"Missing frequencies_mhz columns: {sorted(cols)}"
     assert {"seat_1_amp", "seat_2_amp", "seat_1_dff_pct", "seat_2_dff_pct", "vif"} <= cols
+
+    # Verify all 4 single-cell Pixel Inspector trace views are stapled into the compact Zarr!
+    assert "cell_traces" in root
+    ct = root["cell_traces"]
+    cids = np.asarray(ct["cell_ids"][:])
+    assert len(cids) == len(df_zarr)
+    for k in ("peak_px", "phase_aligned", "pole_ab", "cell_mean"):
+        assert k in ct
+        arr_k = np.asarray(ct[k][:])
+        assert arr_k.shape == (len(cids), 64, 3)
+        assert np.all(np.isfinite(arr_k))
+    assert np.asarray(ct["peak_yx"][:]).shape == (len(cids), 2)

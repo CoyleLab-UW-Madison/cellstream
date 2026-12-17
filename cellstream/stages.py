@@ -1033,6 +1033,8 @@ def run_segment_domains_stage(
     rag_merge: bool = True,
     save_masks_tif: bool = False,
     fallback_foreground: bool = True,
+    save_cell_traces: bool = True,
+    use_gpu: bool = True,
 ) -> Dict[str, Any]:
     """Segment 2D or 3D iso-frequency oscillatory domains (or foreground) in Zarr store(s)."""
     tables: List[str] = []
@@ -1158,6 +1160,7 @@ def run_segment_domains_stage(
         if "fft" in root:
             try:
                 from .fft.process import extract_fft_cell_table_from_store
+                from .utils import get_compute_device
 
                 extract_fft_cell_table_from_store(
                     root,
@@ -1165,6 +1168,9 @@ def run_segment_domains_stage(
                     output=output,
                     acq_meta=meta.to_dict(),
                     carrier_index=car_ch,
+                    image_tensor=ts,
+                    device=str(get_compute_device(use_gpu=bool(use_gpu))),
+                    save_cell_traces=bool(save_cell_traces),
                 )
             except Exception as exc:
                 logger.warning(f"Could not extract deferred fft_cells table after segment_domains for {sp}: {exc}")
@@ -2153,6 +2159,8 @@ def run_dual_phase_unmix_stage(
     seat_2_offset_deg: float = 0.0,
     min_sep_deg: float = 10.0,
     save_pixel_maps: bool = True,
+    save_cell_traces: bool = True,
+    use_gpu: bool = True,
 ) -> Dict[str, Any]:
     """
     Apply closed-form 2x2 oblique phase-division unmixing (`cellstream.unmix_dual_phase`)
@@ -2279,12 +2287,15 @@ def run_dual_phase_unmix_stage(
         if "fft" in root and "masks" in root and ("tables" not in root or "fft_cells" not in root["tables"]):
             try:
                 from .fft.process import extract_fft_cell_table_from_store
+                from .utils import get_compute_device
 
                 extract_fft_cell_table_from_store(
                     root,
                     sp,
                     output=output,
                     acq_meta=meta.to_dict(),
+                    device=str(get_compute_device(use_gpu=bool(use_gpu))),
+                    save_cell_traces=bool(save_cell_traces),
                 )
             except Exception as exc:
                 logger.warning(f"Could not build fft_cells table before dual_phase_unmix for {sp}: {exc}")
