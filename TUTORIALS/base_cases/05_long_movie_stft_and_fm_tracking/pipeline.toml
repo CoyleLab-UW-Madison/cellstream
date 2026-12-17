@@ -1,0 +1,28 @@
+# Base Case 05: Long-Movie Streaming, Windowed Vocoder Scout, STFT & FM Tracking
+# Built-in preset equivalent: `long_movie_stft_fm`
+
+[defaults]
+images = "./u2os_nls_minde_22h.ome.tif"
+output = "./outputs/long_movie_stft"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "ingest"
+downsample_by = 0.5
+
+[[jobs]]
+type = "windowed_vocoder"
+window_s = 360.0
+step_s = 180.0
+min_freq_mhz = 10.0
+max_freq_mhz = 62.0
+
+[[jobs]]
+type = "stft"
+min_freq_mhz = 10.0
+max_freq_mhz = 62.0
+n_fft = 256
+hop_length = 4
+detrend_window = 15
+lock_in = true

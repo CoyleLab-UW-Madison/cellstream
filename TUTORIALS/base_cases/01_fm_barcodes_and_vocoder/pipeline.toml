@@ -1,0 +1,18 @@
+# Base Case 01: Mask-Free FM Barcodes + Phase Vocoder
+# Built-in preset equivalent: `fm_barcodes_vocoder`
+
+[defaults]
+images = "./example_timeseries_mini_0.tif"
+output = "./outputs/fm_barcodes"
+output_mode = "compact"
+carrier_channel = 1
+
+[[jobs]]
+type = "fft"
+min_freq_mhz = 16.0
+max_freq_mhz = 85.0
+vocoder = true
+lock_in = true
+
+[[jobs]]
+type = "segment_domains"

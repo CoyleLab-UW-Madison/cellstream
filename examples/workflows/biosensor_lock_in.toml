@@ -1,0 +1,19 @@
+# CellStream Preset: biosensor_lock_in
+# Auto channel lag-align -> Phase Vocoder + Carrier-Weighted Spatial Lock-In on external or Cellpose masks.
+
+[defaults]
+images = "./images"
+masks = "./masks"
+output = "./outputs/biosensor_lock_in"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "fft"
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+vocoder = true
+lock_in = true

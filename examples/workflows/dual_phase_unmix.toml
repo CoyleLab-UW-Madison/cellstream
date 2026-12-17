@@ -1,0 +1,23 @@
+# CellStream Preset: dual_phase_unmix
+# Auto lag-align -> Phase Vocoder + Lock-In -> closed-form 2x2 front/back-seat unmixing (0 deg & -34 deg).
+
+[defaults]
+images = "./images"
+output = "./outputs/dual_phase_unmix"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "fft"
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+vocoder = true
+lock_in = true
+
+[[jobs]]
+type = "dual_phase_unmix"
+readout_channel = 1
+seat_2_angle_deg = -34.0

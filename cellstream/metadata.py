@@ -960,6 +960,7 @@ def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
         voxel_um: Dict[str, Optional[float]] = {"z": None, "y": None, "x": None}
         dt_s: Optional[float] = None
         channel_names: List[str] = []
+        channel_delays_opt: Optional[List[float]] = None
 
         ij_meta = getattr(tf, "imagej_metadata", None) or {}
         if isinstance(ij_meta, dict):
@@ -998,6 +999,13 @@ def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
                         cname = elem.attrib.get("Name") or elem.attrib.get("ID")
                         if cname:
                             channel_names.append(str(cname))
+                    elif tag == "Description" and elem.text and "channel_delays_s" in elem.text:
+                        try:
+                            desc_j = json.loads(elem.text.strip())
+                            if isinstance(desc_j, dict) and isinstance(desc_j.get("channel_delays_s"), list):
+                                channel_delays_opt = [float(x) for x in desc_j["channel_delays_s"]]
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -1006,6 +1014,10 @@ def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
         Z = sizes["Z"]
         if len(channel_names) != C:
             channel_names = [f"channel_{i}" for i in range(C)]
+        if channel_delays_opt is not None and len(channel_delays_opt) == C:
+            channel_delays_s = channel_delays_opt
+        else:
+            channel_delays_s = [0.0] * C
 
         if dt_s is not None and dt_s > 0:
             fs_hz = 1.0 / dt_s
@@ -1042,7 +1054,7 @@ def _inspect_tiff(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
             timestamps_s=timestamps_s,
             voxel_um=voxel_um,
             channel_names=channel_names,
-            channel_delays_s=[0.0] * C,
+            channel_delays_s=channel_delays_s,
             epochs=epochs,
             warnings=warnings_list,
         )

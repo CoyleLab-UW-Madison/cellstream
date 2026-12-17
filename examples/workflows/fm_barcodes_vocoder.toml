@@ -1,0 +1,18 @@
+# CellStream Preset: fm_barcodes_vocoder
+# Phase Vocoder + Spatial Lock-In -> mask-free iso-frequency FM domain segmentation -> single-cell table.
+
+[defaults]
+images = "./images"
+output = "./outputs/fm_barcodes_vocoder"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "fft"
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+vocoder = true
+lock_in = true
+
+[[jobs]]
+type = "segment_domains"

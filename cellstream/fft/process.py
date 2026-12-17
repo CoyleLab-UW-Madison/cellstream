@@ -1115,12 +1115,14 @@ def extract_fft_cell_table_from_store(
 def process_zarr_store(
     zarr_path: str,
     force: bool = False,
-    process_full_field: bool = False,
+    process_full_field: bool | None = None,
     **kwargs: Any,
 ) -> bool | None:
     """
     Compute FFT features across all cropped cells (`process_full_field=False`) or
     the full-field `(T, C, Y, X)` movie (`process_full_field=True`) of a Zarr store.
+    When `process_full_field=None` (default), automatically selects full-field mode
+    for uncropped movie stores and cropped-cell mode when a `cells/` group exists.
 
     Parameters
     ----------
@@ -1141,6 +1143,11 @@ def process_zarr_store(
     from ..io import open_pipeline_zarr
 
     store = open_pipeline_zarr(zarr_path, mode='a')
+
+    if process_full_field is None:
+        process_full_field = ("cells" not in store) and (
+            ("processed" in store) or ("raw_timeseries" in store)
+        )
     
     if process_full_field:
         raw_save_spec = kwargs.get("save_full_spectra", kwargs.get("save_spectra", False))
@@ -1177,9 +1184,12 @@ def process_zarr_store(
             "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
             "channel_names", "save_cell_table", "save_cell_traces", "save_full_spectra", "save_spectra",
         ]}
-        if kwargs_no_device.get("vocoder", False) and "return_timeseries" not in kwargs_no_device:
-            # Automatically pass timeseries to Phase Vocoder in Zarr full-field mode
-            kwargs_no_device["return_timeseries"] = True
+        if kwargs_no_device.get("vocoder", False):
+            # Preserve physical ADU units, linear detrending, and Hann tapering by default for Phase Vocoder runs
+            kwargs_no_device.setdefault("return_timeseries", True)
+            kwargs_no_device.setdefault("normalize_histogram", False)
+            kwargs_no_device.setdefault("detrend_degree", 1)
+            kwargs_no_device.setdefault("window", "hann")
         if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
             from ..metadata import freq_mhz_to_fft_bins
 

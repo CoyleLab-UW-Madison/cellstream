@@ -1,0 +1,33 @@
+# CellStream Preset: volumetric_3d_waves
+# 5D SPIM ingest -> 3D wave-safe register -> Fourier lag-align -> 3D Vocoder -> 3D anisotropic FM domains.
+
+[defaults]
+images = "./images"
+output = "./outputs/volumetric_3d_waves"
+output_mode = "compact"
+carrier_channel = 1
+
+[[jobs]]
+type = "ingest"
+z_policy = "keep"
+auto_crop_tissue = true
+
+[[jobs]]
+type = "register"
+reg_channel = 0
+temporal_block_s = 30.0
+
+[[jobs]]
+type = "lag_align"
+align_to_channel = 0
+
+[[jobs]]
+type = "vocoder"
+z_policy = "keep"
+min_freq_mhz = 12.0
+max_freq_mhz = 48.0
+
+[[jobs]]
+type = "segment_domains"
+z_thresh = 4.5
+freq_cliff_mhz = 2.0

@@ -1,0 +1,37 @@
+# Base Case 06: 3D Volumetric Spheroid Registration, Lag-Align, Vocoder & FM Domains
+# Built-in preset equivalent: `volumetric_3d_waves`
+
+[defaults]
+images = "./d10_s2_starved_EGF_spim"
+output = "./outputs/volumetric_3d"
+output_mode = "compact"
+carrier_channel = 1
+
+[[jobs]]
+type = "ingest"
+z_policy = "keep"
+auto_crop_tissue = true
+margin_xy_px = 12
+dark_offset_percentile = 1.0
+
+[[jobs]]
+type = "register"
+reg_channel = 0
+temporal_block_s = 30.0
+upsample_factor = 6
+
+[[jobs]]
+type = "lag_align"
+align_to_channel = 0
+
+[[jobs]]
+type = "vocoder"
+z_policy = "keep"
+min_freq_mhz = 33.0
+max_freq_mhz = 46.5
+
+[[jobs]]
+type = "segment_domains"
+z_thresh = 4.5
+freq_cliff_mhz = 2.0
+min_voxels = 18

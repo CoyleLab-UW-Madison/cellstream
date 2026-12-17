@@ -1033,7 +1033,7 @@ def run_segment_domains_stage(
     min_object_radius_px: float = 0.0,
     fill_holes: bool = True,
     rag_merge: bool = True,
-    save_masks_tif: bool = False,
+    save_masks_tif: bool = True,
     fallback_foreground: bool = True,
     save_cell_traces: bool = True,
     use_gpu: bool = True,

@@ -1026,18 +1026,25 @@ def process_cell(
 def process_zarr_store(
     zarr_path: str,
     force: bool = False,
-    process_full_field: bool = False,
+    process_full_field: Optional[bool] = None,
     **kwargs: Any,
 ) -> Optional[bool]:
     """
     Process an existing Zarr store with CWT feature extraction across either all
     per-cell spatial crops (`process_full_field=False`) or the full-field `(T, C, Y, X)`
     movie (`process_full_field=True`), exporting a tidy summary table alongside the store.
+    When `process_full_field=None` (default), selects full-field mode automatically for
+    uncropped movie stores and cropped-cell mode when a `cells/` group exists.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
     from ..io import open_pipeline_zarr
 
     store = open_pipeline_zarr(zarr_path, mode='a')
+
+    if process_full_field is None:
+        process_full_field = ("cells" not in store) and (
+            ("processed" in store) or ("raw_timeseries" in store)
+        )
     
     if process_full_field:
         if "processed" in store:
@@ -1061,17 +1068,18 @@ def process_zarr_store(
             or kwargs.get("return_lock_in", False)
             or kwargs.get("return_lock_in_phase", False)
         )
-        car_ch_cwt = int(kwargs.get("carrier_channel", 0) or 0)
+        n_ch_cwt = int(image_tensor.shape[1])
+        car_ch_cwt = min(max(0, int(kwargs.get("carrier_channel", 0) or 0)), max(0, n_ch_cwt - 1))
         if "channel_outputs" not in kwargs:
-            channel_outputs = {0: ["amp", "freq", "phase", "z_score"]}
-            # default to all channels if image has more
-            if image_tensor.shape[1] > 1:
-                for i in range(1, image_tensor.shape[1]):
+            channel_outputs = {car_ch_cwt: ["amp", "freq", "phase", "z_score"]}
+            # Populate all remaining channels relative to the carrier channel
+            for i in range(n_ch_cwt):
+                if i != car_ch_cwt:
                     channel_outputs[i] = ["amp", "phase", "z_score", "phase_difference"]
             kwargs["channel_outputs"] = channel_outputs
         if want_li_cwt:
             co_mut = {k: list(v) for k, v in kwargs["channel_outputs"].items()}
-            for ch_i in range(int(image_tensor.shape[1])):
+            for ch_i in range(n_ch_cwt):
                 feats_i = list(co_mut.get(ch_i, ["amp", "phase"]))
                 for req_k in ("amp", "lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"):
                     if req_k not in feats_i:
@@ -1097,6 +1105,21 @@ def process_zarr_store(
             "min_area", "min_mask_size", "min_freq_mhz", "max_freq_mhz", "sampling", "z_policy",
             "lock_in", "return_lock_in", "return_lock_in_phase", "save_cell_table",
         ]}
+        if "split_at_frame" in kwargs_no_device:
+            saf = kwargs_no_device.pop("split_at_frame")
+            if "split_at" not in kwargs_no_device and saf is not None and int(saf) > 0:
+                kwargs_no_device["split_at"] = int(saf)
+        if isinstance(kwargs_no_device.get("wavelet"), str) and kwargs_no_device["wavelet"].strip().startswith("("):
+            import ast
+            try:
+                kwargs_no_device["wavelet"] = ast.literal_eval(kwargs_no_device["wavelet"])
+            except Exception:
+                pass
+        kwargs_no_device.setdefault("blocks", "auto")
+        if want_li_cwt:
+            # Preserve physical ADU units for phase-sensitive lock-in unless explicitly overridden
+            kwargs_no_device.setdefault("normalize_histogram", False)
+            kwargs_no_device.setdefault("mean_center", True)
         if acq_meta is not None and "metadata" not in kwargs_no_device:
             kwargs_no_device["metadata"] = acq_meta
         if sampling is not None:
@@ -1114,6 +1137,7 @@ def process_zarr_store(
             )
             kwargs_no_device["min_scale"] = lo_s
             kwargs_no_device["max_scale"] = hi_s
+            kwargs_no_device.setdefault("freq_unit", "mhz")
         
         import contextlib
         if RICH_AVAILABLE:

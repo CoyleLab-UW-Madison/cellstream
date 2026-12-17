@@ -1,0 +1,24 @@
+# CellStream Preset: dual_phase_unmix_live_3ch
+# Auto lag-align -> Phase Vocoder + Lock-In -> live per-cell 2x2 unmixing using Ch2 (e.g. EBFP-MinE).
+
+[defaults]
+images = "./images"
+output = "./outputs/dual_phase_unmix_live_3ch"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "fft"
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+vocoder = true
+lock_in = true
+
+[[jobs]]
+type = "dual_phase_unmix"
+readout_channel = 1
+seat_2_source = "carrier_channel"
+seat_2_channel = 2

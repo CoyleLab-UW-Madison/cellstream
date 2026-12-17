@@ -1,0 +1,18 @@
+# CellStream Preset: dynamic_cwt_lock_in
+# Auto lag-align -> seam-safe time-resolved CWT frequency & Spatial Lock-In trajectories.
+
+[defaults]
+images = "./images"
+masks = "./masks"
+output = "./outputs/dynamic_cwt_lock_in"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "cwt"
+min_freq_mhz = 12.0
+max_freq_mhz = 65.0
+lock_in = true

@@ -1,0 +1,20 @@
+# CellStream Preset: long_movie_stft_fm
+# Auto lag-align -> high-pass sliding-window STFT frequency & dual-phase Lock-In for multi-hour movies.
+
+[defaults]
+images = "./images"
+output = "./outputs/long_movie_stft_fm"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "stft"
+min_freq_mhz = 8.0
+max_freq_mhz = 65.0
+n_fft = 128
+hop_length = 4
+detrend_window = 15
+lock_in = true

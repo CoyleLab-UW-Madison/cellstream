@@ -576,6 +576,61 @@ def _dir_size_mb(path: Path) -> float:
     return float(total) / (1024.0 * 1024.0)
 
 
+def _maybe_prepend_implicit_ingest(
+    jobs: List[Dict[str, Any]],
+    defaults: Dict[str, Any],
+    eff_output_mode: str,
+) -> List[Dict[str, Any]]:
+    """
+    Prepend an implicit `ingest` stage when `[defaults].images` is provided and the
+    pipeline omits boilerplate `[[jobs]] type = "ingest"` while running Zarr-chained
+    or compact/tables-streamed stages.
+    """
+    if not jobs or not defaults.get("images"):
+        return list(jobs)
+
+    first = jobs[0]
+    first_type = str(first.get("type", "")).lower()
+    if first.get("input") or first.get("images"):
+        return list(jobs)
+    if first_type in {
+        "ingest",
+        "preprocess",
+        "manifest",
+        "coupling",
+        "opto_triage",
+        "navigator",
+        "volumetric_3d",
+        "pixels",
+        "custom",
+    }:
+        return list(jobs)
+
+    first_dispatch = JOB_DISPATCH.get(first_type, {})
+    needs_zarr_first = first_dispatch.get("folder") is None and first_dispatch.get("zarr") is not None
+    compact_streamable = eff_output_mode in ("compact", "tables") and first_dispatch.get("zarr") is not None
+    chained_zarr_downstream = (
+        len(jobs) >= 2
+        and first_dispatch.get("zarr") is not None
+        and any(
+            JOB_DISPATCH.get(str(j.get("type", "")).lower(), {}).get("folder") is None
+            and JOB_DISPATCH.get(str(j.get("type", "")).lower(), {}).get("zarr") is not None
+            for j in jobs[1:]
+        )
+    )
+    if not (needs_zarr_first or compact_streamable or chained_zarr_downstream):
+        return list(jobs)
+
+    implicit_ingest: Dict[str, Any] = {
+        "type": "ingest",
+        "name": "ingest_movie",
+        "z_policy": str(defaults.get("z_policy", "max")),
+        "normalize_histogram": False,
+        "_implicit": True,
+    }
+    return [implicit_ingest] + list(jobs)
+
+
 def _split_streamable_ingest_prefix(jobs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     If `jobs` starts with `ingest`, return `(per_movie_stages_after_ingest, trailing_jobs)`.
@@ -627,7 +682,8 @@ def run_pipeline(
     eff_output_mode = resolve_output_mode(defaults, cli_override=output_mode)
     defaults.pop("keep_raw_timeseries", None)
     defaults.pop("output_mode", None)
-    jobs = config.get("jobs", [])
+    raw_jobs = config.get("jobs", [])
+    jobs = _maybe_prepend_implicit_ingest(raw_jobs, defaults, eff_output_mode)
 
     mode_desc = {
         "compact": "compact (in-memory per-movie streaming -> tables/masks + compact .zarr without timeseries)",
@@ -647,7 +703,7 @@ def run_pipeline(
         {
             "type": str(je.get("type", "")).lower(),
             "name": str(je.get("name") or je.get("type", "")),
-            "params": {k: v for k, v in je.items() if k not in ("type", "name")},
+            "params": {k: v for k, v in je.items() if k not in ("type", "name", "_implicit")},
         }
         for je in jobs
     ]
@@ -671,7 +727,7 @@ def run_pipeline(
         )
         from .stages import _clean_stem, discover_image_and_mask_pairs
 
-        ingest_entry = dict(jobs[0])
+        ingest_entry = {k: v for k, v in jobs[0].items() if k != "_implicit"}
         _, _, ingest_resolved = resolve_job_params(ingest_entry, defaults, None)
         images_src = ingest_resolved.get("images")
         masks_src = ingest_resolved.get("masks")
@@ -782,9 +838,12 @@ def run_pipeline(
     touched_zarr_roots: List[str] = []
 
     for idx, job_entry in enumerate(jobs, start=1):
-        console.print(f"[bold blue]Step [{idx}/{total_jobs}]:[/] Processing job type='[yellow]{job_entry.get('type')}[/]'...")
+        is_implicit = bool(job_entry.get("_implicit", False))
+        clean_entry = {k: v for k, v in job_entry.items() if k != "_implicit"}
+        suffix = " (implicit from [defaults].images)" if is_implicit else ""
+        console.print(f"[bold blue]Step [{idx}/{total_jobs}]:[/] Processing job type='[yellow]{clean_entry.get('type')}[/]'{suffix}...")
 
-        job_type, mode, resolved_params = resolve_job_params(job_entry, defaults, previous_output)
+        job_type, mode, resolved_params = resolve_job_params(clean_entry, defaults, previous_output)
         step_output = run_job(job_type, mode, resolved_params, dry_run=dry_run)
         if step_output is not None:
             previous_output = step_output

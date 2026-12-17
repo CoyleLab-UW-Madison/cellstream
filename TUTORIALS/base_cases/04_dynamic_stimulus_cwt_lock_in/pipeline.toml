@@ -1,0 +1,19 @@
+# Base Case 04: Dynamic Stimulus CWT + Spatial Lock-In
+# Built-in preset equivalent: `dynamic_cwt_lock_in`
+
+[defaults]
+images = "./timeseries_for_cwt.tif"
+masks = "./timeseries_masks_for_cwt.tif"
+output = "./outputs/dynamic_cwt"
+output_mode = "compact"
+carrier_channel = 0
+
+[[jobs]]
+type = "lag_align"
+
+[[jobs]]
+type = "cwt"
+min_freq_mhz = 30.0
+max_freq_mhz = 95.0
+split_at = 61
+lock_in = true

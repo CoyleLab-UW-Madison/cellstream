@@ -512,8 +512,12 @@ max_grid_size = 64
     )
     assert montage_p.exists() and montage_p.stat().st_size > 1000
 
-    # Check shipped spheroid_3d_lightsheet.toml loads cleanly
+    # Check both canonical volumetric_3d_waves.toml and legacy spheroid_3d_lightsheet.toml load cleanly
     from cellstream.runner import load_job_config
 
-    ex_cfg = load_job_config(Path(__file__).resolve().parents[1] / "examples" / "workflows" / "spheroid_3d_lightsheet.toml")
-    assert ex_cfg["jobs"][-1]["type"] == "volumetric_3d"
+    ex_canon = load_job_config(Path(__file__).resolve().parents[1] / "examples" / "workflows" / "volumetric_3d_waves.toml")
+    assert ex_canon["jobs"][-1]["type"] == "segment_domains"
+    ex_legacy = load_job_config(
+        Path(__file__).resolve().parents[1] / "examples" / "legacy" / "workflows" / "spheroid_3d_lightsheet.toml"
+    )
+    assert ex_legacy["jobs"][-1]["type"] == "volumetric_3d"

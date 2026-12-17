@@ -1,0 +1,33 @@
+# Case Study 01: Extending Base Case 01 (fm_barcodes_vocoder) with a custom Python hook.
+# Dry-run: cellstream run pipeline_with_hook.toml --dry-run
+# Execute: cellstream run pipeline_with_hook.toml
+
+[defaults]
+images = "../../base_cases/01_fm_barcodes_and_vocoder/example_timeseries_mini_0.tif"
+output = "./outputs/toml_hook"
+output_mode = "compact"
+carrier_channel = 1
+
+# Step 1 (Base Case 01): Phase Vocoder FM barcode extraction on Ch1 (MinD) & Ch0 (MinE)
+[[jobs]]
+type = "vocoder"
+d_channel = 1
+e_channel = 0
+min_freq_mhz = 10.0
+max_freq_mhz = 85.0
+
+# Step 2 (Base Case 01): Mask-free iso-frequency domain segmentation & single-cell table
+[[jobs]]
+type = "segment_domains"
+d_channel = 1
+e_channel = 0
+
+# Step 3 (Extended Case Study): Custom Python hook for 2D manifold demodulation & aclonal coherence
+[[jobs]]
+type = "custom"
+callable = "./manifold_hook.py:attach_manifold_and_coherence"
+table_name = "manifold_coherence_cells"
+z_min = 4.0
+pixel_um = 0.65
+radius_um = 35.0
+min_stoich_diff = 0.35

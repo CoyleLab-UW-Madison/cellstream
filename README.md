@@ -2,7 +2,7 @@
 
 Fast, PyTorch-accelerated digital signal processing, spectral restoration, and declarative workflows for single-cell and tissue microscopy.
 
-`cellstream` provides GPU/CPU-accelerated tools for extracting frequency-domain and time-frequency features from live-cell and 3D volumetric fluorescence microscopy data. Originally developed for [programmable reaction-diffusion systems](https://www.cell.com/cell/fulltext/S0092-8674(23)01339-9?uuid=uuid%3Ab0fd3eba-81d4-4a72-86ea-1f65d8adf288) and [genetically-encoded oscillator circuits](https://www.biorxiv.org/content/10.1101/2025.02.28.640587v1) (GEOs), its modular pure-PyTorch DSP core (FFT, CWT, STFT, Hilbert, temporal filtering, and wave-safe registration) scales seamlessly from 2D monolayer movies to multi-gigabyte 5D lightsheet time-series across CUDA, Apple Silicon (MPS), and CPU.
+`cellstream` provides GPU/CPU-accelerated tools for extracting frequency-domain and time-frequency features from live-cell and 3D volumetric fluorescence microscopy data. Originally developed for [programmable reaction-diffusion systems](https://www.cell.com/cell/fulltext/S0092-8674(23)01339-9?uuid=uuid%3Ab0fd3eba-81d4-4a72-86ea-1f65d8adf288) and [genetically-encoded oscillator circuits](https://www.biorxiv.org/content/10.1101/2025.02.28.640587v1) (GEOs), its modular pure-PyTorch DSP core (FFT, CWT, STFT, Hilbert, temporal filtering, and wave-safe registration) scales directly from 2D monolayer movies to multi-gigabyte 5D lightsheet time-series across CUDA, Apple Silicon (MPS), and CPU.
 
 ---
 
@@ -29,7 +29,7 @@ img = cs.register_wave_safe(img)                             # auto-uses dt_s, k
 # 2. Sub-bin Phase Vocoder FFT (or classic CUDA batched FFT when vocoder=False)
 df_fft = cs.fft.process_image_cellstreams(img, masks=None, carrier_index=0, min_freq_mhz=10, max_freq_mhz=80, vocoder=True)
 
-# 3. Seam-safe stimulus-coupled CWT with Spatial Lock-In (no cross-jump wavelet bleed!)
+# 3. Seam-safe stimulus-coupled CWT with Spatial Lock-In (no cross-jump wavelet bleed)
 #    Use `split_at=150` (or `split_at="auto"`) for one movie, or `{"pre": pre, "post": post}` for separate files:
 df_cwt = cs.cwt.process_cwt_image_cellstreams(
     img, masks=masks, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=65,
@@ -38,14 +38,14 @@ df_cwt = cs.cwt.process_cwt_image_cellstreams(
 )
 cs.plot_trace_kymograph(df_cwt, channel=1, feature="lock_in", split_at_s=150 * img.dt_s)
 
-# 4. Dynamic FM masks over time + lightweight 2D+T / 3D+T in-house FM tracking (custom masks/tracks always supported!)
+# 4. Dynamic FM masks over time + lightweight 2D+T / 3D+T in-house FM tracking (custom masks/tracks always supported)
 win_masks, win_info = cs.segment_fm_barcodes_timeseries(img, window_s=600, step_s=300)
 tracks, tracks_df   = cs.track_fm_barcodes(win_masks, win_info, expand_to_frames=len(img))
 ```
 
 *(Working with synthetic or custom arrays? Plain `torch.Tensor` and NumPy arrays pass cleanly into every function with zero boilerplate—metadata is always optional. External masks/tracks from Cellpose, Ultrack, or TrackMate are 100% first-class everywhere.)*
 
-> **Interactive Tutorials:** Ready-to-run executed Jupyter notebooks (with embedded plots on real 2D, pre/post signaling, 3D SPIM spheroid, and 22-hour live-cell datasets) live in [`TUTORIALS/`](TUTORIALS/README.md).
+> **Interactive Tutorials & Case Studies:** The [`TUTORIALS/`](TUTORIALS/README.md) guide is organized into **6 Base-Case Workflows** ([`TUTORIALS/base_cases/`](TUTORIALS/base_cases/)) with exact 4-way Napari / preset / CLI / Jupyter parity and **5 Extended Biological Case Studies** ([`TUTORIALS/case_studies/`](TUTORIALS/case_studies/)) covering stoichiometry manifolds, responder statistics, DMD optogenetic triage, nuclear/cytoplasmic limit-cycle isochrons, and 3D Beer-Lambert raycasting.
 
 ---
 
@@ -105,30 +105,32 @@ cellstream inspect path/to/dataset_folder -o manifest.parquet
 
 # List built-in workflow presets and scaffold a ready-to-run pipeline.toml
 cellstream templates
-cellstream init volumetric_3d --images ./spim_dir --results-dir ./results -o pipeline.toml
+cellstream init volumetric_3d_waves --images ./spim_dir --results-dir ./results -o pipeline.toml
 
 # Dry-run validation (checks inputs and memory budget), then execute
 cellstream run pipeline.toml --dry-run
 cellstream run pipeline.toml
 ```
 
-### Built-In Workflow Presets
+### Canonical Built-In Workflow Presets
 
-| Preset (`.toml` workflow) | Example Config | Purpose |
-|---|---|---|
-| `fm_segment` *(aliases: `fft_auto_segment`, `auto_fm`, `fm_barcodes`)* | [fm_auto_segment.toml](examples/workflows/fm_auto_segment.toml) | Mask-free 2D/3D FM-barcode auto-segmentation and single-cell FFT/Vocoder profiling without Cellpose |
-| `glp1r_coupling` | [glp1r_coupling.toml](examples/workflows/glp1r_coupling.toml) | Identify downstream cellular signaling responses coupled to a dynamic oscillatory carrier |
-| `opto_dmd_triage` | [opto_dmd_triage.toml](examples/workflows/opto_dmd_triage.toml) | Partition optogenetic DMD stimulation regions, screen out focal drift, and classify pre/on/post responses |
-| `stemcell_vocoder` | [stemcell_vocoder.toml](examples/workflows/stemcell_vocoder.toml) | Profile dual-channel oscillators, segment spatial frequency domains, map stoichiometry-to-frequency relationships, and measure neighborhood coherence |
-| `nls_wave_navigator` | [nls_wave_navigator.toml](examples/workflows/nls_wave_navigator.toml) | Stream long movies in rolling windows, separate nuclear vs. cytoplasmic dynamics, and trace oscillation phase portraits |
-| `zstack_3d_waves` | [zstack_3d_waves.toml](examples/workflows/zstack_3d_waves.toml) | Quantify oscillations across 5D Z-stacks without averaging away out-of-phase 3D wave activity across focal planes |
-| `volumetric_3d` *(aliases: `spheroid_3d`, `lightsheet_3d`)* | [spheroid_3d_lightsheet.toml](examples/workflows/spheroid_3d_lightsheet.toml) | Process multi-channel 3D lightsheet time-series from drift and channel-lag correction through 4D domain tracking and volumetric rendering |
+These 7 minimal, `mHz`-calibrated starter presets are defined once in `cellstream.workflows.templates` and shared identically by `cellstream init`, `examples/workflows/*.toml`, `TUTORIALS/base_cases/`, and `napari-cellstream`'s `Load / Apply .toml` dropdown:
 
-Classic job-chain configurations (`cwt`, `fft`, `stft`, `phase`, `crop`) remain supported alongside presets; see `examples/tomls/`.
+| Preset ID | Example Config | Matching Base Case | Purpose |
+| :--- | :--- | :--- | :--- |
+| `fm_barcodes_vocoder` | [fm_barcodes_vocoder.toml](examples/workflows/fm_barcodes_vocoder.toml) | [Base Case 01](TUTORIALS/base_cases/01_fm_barcodes_and_vocoder/) | Phase Vocoder + Spatial Lock-In followed by mask-free iso-frequency FM domain segmentation and single-cell table export |
+| `biosensor_lock_in` | [biosensor_lock_in.toml](examples/workflows/biosensor_lock_in.toml) | [Base Case 02](TUTORIALS/base_cases/02_biosensor_lock_in_with_masks/) | Auto channel lag alignment followed by Phase Vocoder and Carrier-Weighted Spatial Lock-In on external or Cellpose masks |
+| `dual_phase_unmix` | [dual_phase_unmix.toml](examples/workflows/dual_phase_unmix.toml) | [Base Case 03](TUTORIALS/base_cases/03_dual_phase_unmixing/) | Auto lag alignment + Phase Vocoder Lock-In followed by closed-form 2x2 front/back-seat unmixing (`0 deg` and `-34 deg`) |
+| `dual_phase_unmix_live_3ch` | [dual_phase_unmix_live_3ch.toml](examples/workflows/dual_phase_unmix_live_3ch.toml) | [Base Case 03](TUTORIALS/base_cases/03_dual_phase_unmixing/) | Auto lag alignment + Phase Vocoder Lock-In followed by live per-cell 2x2 unmixing using a second carrier channel (`Ch2`) |
+| `dynamic_cwt_lock_in` | [dynamic_cwt_lock_in.toml](examples/workflows/dynamic_cwt_lock_in.toml) | [Base Case 04](TUTORIALS/base_cases/04_dynamic_stimulus_cwt_lock_in/) | Auto lag alignment followed by seam-safe time-resolved CWT frequency and Carrier-Weighted Spatial Lock-In trajectories |
+| `long_movie_stft_fm` | [long_movie_stft_fm.toml](examples/workflows/long_movie_stft_fm.toml) | [Base Case 05](TUTORIALS/base_cases/05_long_movie_stft_and_fm_tracking/) | Auto lag alignment followed by high-pass sliding-window STFT frequency and dual-phase Lock-In for multi-hour movies |
+| `volumetric_3d_waves` | [volumetric_3d_waves.toml](examples/workflows/volumetric_3d_waves.toml) | [Base Case 06](TUTORIALS/base_cases/06_volumetric_3d_spheroid/) | 5D SPIM ingest, 3D wave-safe registration, Fourier channel lag alignment, 3D Phase Vocoder, and anisotropic 3D FM domains |
+
+Extended application presets (`fm_segment`, `glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d`) remain available through `cellstream init` for backwards compatibility. Archived legacy configs, classic job-chain templates, and older tutorials live in [`examples/legacy/`](examples/legacy/) (`examples/legacy/workflows/` and `examples/legacy/tomls/`).
 
 ### Designing Custom Workflows (Composable Stages)
 
-Workflows can be assembled freely in `.toml` from modular Zarr-backed building blocks—and even extended with your own Python functions—without editing `cellstream`:
+Workflows can be assembled freely in `.toml` from modular Zarr-backed building blocks—and extended with your own Python functions—without editing `cellstream`:
 
 ```bash
 # List every available stage brick and its inputs/outputs
@@ -138,7 +140,7 @@ cellstream stages
 cellstream init volumetric_3d --composable -o my_pipeline.toml
 ```
 
-Mix restoration, compartment splitting, spectral transforms, 4D tracking, 3D visualization, or a `custom` Python hook (`callable = "my_metrics.py:score"`) directly inside `[[jobs]]` (see [composable_hybrid_pipeline.toml](examples/workflows/composable_hybrid_pipeline.toml)):
+Mix restoration, compartment splitting, spectral transforms, 4D tracking, 3D visualization, or a `custom` Python hook (`callable = "my_metrics.py:score"`) directly inside `[[jobs]]` (see [pipeline_with_hook.toml](TUTORIALS/case_studies/01_stoichiometry_manifold_and_coherence/pipeline_with_hook.toml) and [composable_hybrid_pipeline.toml](examples/legacy/workflows/composable_hybrid_pipeline.toml)):
 
 ```toml
 [defaults]
@@ -193,7 +195,7 @@ When your cells carry a frequency-modulated oscillatory carrier (e.g., polyclona
 
 | Use Case | Recommended Mode |
 |---|---|
-| **Oscillating cells only** (dense monolayers, touching cells, hollow-nucleus neurons, multi-resolution or downsampled movies, 3D spheroids) | **Mask-Free FM Segmentation** (`cs.segment_fm_barcodes`, `masks=None` in FFT/CWT/STFT, `fm_segment` `.toml` preset, or `FM Auto-Segment (2D)` / `3D FM Barcode` in `napari-cellstream`). Scale-adaptive (`"auto"` thresholds) with frequency-cliff splitting, standing-wave node bridging, hollow-nucleus filling, and optional `min_object_radius_px` neurite filtering. |
+| **Oscillating cells only** (dense monolayers, touching cells, hollow-nucleus neurons, multi-resolution or downsampled movies, 3D spheroids) | **Mask-Free FM Segmentation** (`cs.segment_fm_barcodes`, `masks=None` in FFT/CWT/STFT, `fm_barcodes_vocoder` `.toml` preset, or `FM Auto-Segment (2D)` / `3D FM Barcode` in `napari-cellstream`). Scale-adaptive (`"auto"` thresholds) with frequency-cliff splitting, standing-wave node bridging, hollow-nucleus filling, and optional `min_object_radius_px` neurite filtering. |
 | **Counting silent/non-oscillating cells** (responder-fraction denominators, tracking cells before waves turn on, or morphology-only compartments) | **Cellpose / External Masks** (pass `masks=...` / `masks_directory=...` as usual). You can also inspect and touch up auto-generated `FM_Auto_Masks` directly as an editable `Labels` layer in `napari-cellstream`. |
 
 ```python
@@ -207,7 +209,7 @@ masks_3d = cs.segment_fm_barcodes(movie_tzcyx, carrier_channel=0, dt_s=2.0, z_po
 df, auto_masks = cs.fft.process_image_cellstreams(movie_tcyx, masks=None, carrier_index=1, return_masks=True)
 ```
 
-Complete runnable scripts and sample data live under `examples/` (`examples/fft/`, `examples/cwt/`, `examples/stft/`, `examples/phase/`, `examples/pixels/`, `examples/spatial/`, `examples/tomls/`, and `examples/workflows/`), including [cellstream_fft_example___auto_fm_segmentation.py](examples/fft/cellstream_fft_example___auto_fm_segmentation.py).
+Complete runnable scripts and sample data live under `examples/` (`examples/fft/`, `examples/cwt/`, `examples/stft/`, `examples/phase/`, `examples/pixels/`, `examples/spatial/`, `examples/workflows/`, and archived configs in `examples/legacy/`), including [cellstream_fft_example___auto_fm_segmentation.py](examples/fft/cellstream_fft_example___auto_fm_segmentation.py). End-to-end tutorials and biological case studies live under [`TUTORIALS/base_cases/`](TUTORIALS/base_cases/) and [`TUTORIALS/case_studies/`](TUTORIALS/case_studies/).
 
 An interactive Google Colab notebook demonstrating core `cellstream` DSP features with example data is available [here](https://colab.research.google.com/drive/1IKTQLDbRJS1Yl-Au3Fsxp6Y7WZNqAvjs?usp=sharing).
 

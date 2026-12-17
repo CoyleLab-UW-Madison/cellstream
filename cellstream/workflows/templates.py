@@ -1,8 +1,16 @@
 """
 cellstream.workflows.templates
 
-Declarative TOML presets mapping multi-channel and volumetric live-cell
-oscillation assays directly to concise pipeline configurations.
+Single canonical preset registry shared by the CLI (`cellstream init`),
+declarative TOML pipelines (`cellstream run`), and the `napari-cellstream`
+`Load / Apply .toml` dropdown.
+
+Presets fall into two tiers:
+  1. `BASE_WORKFLOW_PRESETS`: minimal, physically calibrated (mHz) starter
+     workflows that map 1-to-1 to `TUTORIALS/base_cases/` and the Napari GUI.
+  2. Extended application presets (`glp1r_coupling`, `opto_dmd_triage`,
+     `stemcell_vocoder`, `nls_wave_navigator`, `volumetric_3d`, `fm_segment`,
+     `zstack_3d_waves`) preserved for CLI workflows and backwards compatibility.
 """
 
 from __future__ import annotations
@@ -11,7 +19,183 @@ import copy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+BASE_WORKFLOW_PRESETS: List[Dict[str, Any]] = [
+    {
+        "id": "fm_barcodes_vocoder",
+        "label": "01 - Mask-Free FM Barcodes + Phase Vocoder",
+        "description": "Phase Vocoder + Spatial Lock-In -> mask-free iso-frequency FM domain segmentation -> single-cell table.",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {
+                "type": "fft",
+                "min_freq_mhz": 8.0,
+                "max_freq_mhz": 65.0,
+                "vocoder": True,
+                "lock_in": True,
+            },
+            {
+                "type": "segment_domains",
+            },
+        ],
+    },
+    {
+        "id": "biosensor_lock_in",
+        "label": "02 - Biosensor Lock-In (Attached Masks)",
+        "description": "Auto channel lag-align -> Phase Vocoder + Carrier-Weighted Spatial Lock-In on external or Cellpose masks.",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {"type": "lag_align"},
+            {
+                "type": "fft",
+                "min_freq_mhz": 8.0,
+                "max_freq_mhz": 65.0,
+                "vocoder": True,
+                "lock_in": True,
+            },
+        ],
+    },
+    {
+        "id": "dual_phase_unmix",
+        "label": "03 - Dual-Phase 2x2 Unmix (Fixed -34 deg)",
+        "description": "Auto lag-align -> Phase Vocoder + Lock-In -> closed-form 2x2 front/back-seat unmixing (0 deg & -34 deg).",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {"type": "lag_align"},
+            {
+                "type": "fft",
+                "min_freq_mhz": 8.0,
+                "max_freq_mhz": 65.0,
+                "vocoder": True,
+                "lock_in": True,
+            },
+            {
+                "type": "dual_phase_unmix",
+                "readout_channel": 1,
+                "seat_2_angle_deg": -34.0,
+            },
+        ],
+    },
+    {
+        "id": "dual_phase_unmix_live_3ch",
+        "label": "03b - Dual-Phase 2x2 Unmix (Live 2nd Carrier Ch2)",
+        "description": "Auto lag-align -> Phase Vocoder + Lock-In -> live per-cell 2x2 unmixing using Ch2 (e.g. EBFP-MinE).",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {"type": "lag_align"},
+            {
+                "type": "fft",
+                "min_freq_mhz": 8.0,
+                "max_freq_mhz": 65.0,
+                "vocoder": True,
+                "lock_in": True,
+            },
+            {
+                "type": "dual_phase_unmix",
+                "readout_channel": 1,
+                "seat_2_source": "carrier_channel",
+                "seat_2_channel": 2,
+            },
+        ],
+    },
+    {
+        "id": "dynamic_cwt_lock_in",
+        "label": "04 - Dynamic Stimulus CWT + Lock-In",
+        "description": "Auto lag-align -> seam-safe time-resolved CWT frequency & Spatial Lock-In trajectories.",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {"type": "lag_align"},
+            {
+                "type": "cwt",
+                "min_freq_mhz": 12.0,
+                "max_freq_mhz": 65.0,
+                "lock_in": True,
+            },
+        ],
+    },
+    {
+        "id": "long_movie_stft_fm",
+        "label": "05 - Long Movie STFT + Lock-In",
+        "description": "Auto lag-align -> high-pass sliding-window STFT frequency & dual-phase Lock-In for multi-hour movies.",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 0,
+        },
+        "jobs": [
+            {"type": "lag_align"},
+            {
+                "type": "stft",
+                "min_freq_mhz": 8.0,
+                "max_freq_mhz": 65.0,
+                "n_fft": 128,
+                "hop_length": 4,
+                "detrend_window": 15,
+                "lock_in": True,
+            },
+        ],
+    },
+    {
+        "id": "volumetric_3d_waves",
+        "label": "06 - 3D Volumetric Spheroid Waves",
+        "description": "5D SPIM ingest -> 3D wave-safe register -> Fourier lag-align -> 3D Vocoder -> 3D anisotropic FM domains.",
+        "defaults": {
+            "output_mode": "compact",
+            "carrier_channel": 1,
+        },
+        "jobs": [
+            {
+                "type": "ingest",
+                "z_policy": "keep",
+                "auto_crop_tissue": True,
+            },
+            {
+                "type": "register",
+                "reg_channel": 0,
+                "temporal_block_s": 30.0,
+            },
+            {
+                "type": "lag_align",
+                "align_to_channel": 0,
+            },
+            {
+                "type": "vocoder",
+                "z_policy": "keep",
+                "min_freq_mhz": 12.0,
+                "max_freq_mhz": 48.0,
+            },
+            {
+                "type": "segment_domains",
+                "z_thresh": 4.5,
+                "freq_cliff_mhz": 2.0,
+            },
+        ],
+    },
+]
+
+# Extended / case-study presets plus legacy CLI names
 WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
+    **{
+        p["id"]: {
+            "description": p["description"],
+            "defaults": copy.deepcopy(p["defaults"]),
+            "jobs": copy.deepcopy(p["jobs"]),
+        }
+        for p in BASE_WORKFLOW_PRESETS
+    },
     "fm_segment": {
         "description": "Mask-free 2D/3D FM-barcode auto-segmentation and single-cell FFT/Vocoder profiling (no Cellpose required).",
         "defaults": {
@@ -141,10 +325,18 @@ WORKFLOW_PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-PRESET_ALIASES = {
+PRESET_ALIASES: Dict[str, str] = {
+    "fm_vocoder_autoseg": "fm_barcodes_vocoder",
     "fft_auto_segment": "fm_segment",
     "auto_fm": "fm_segment",
-    "fm_barcodes": "fm_segment",
+    "fm_barcodes": "fm_barcodes_vocoder",
+    "lock_in_masks": "biosensor_lock_in",
+    "dual_phase_unmix_fixed": "dual_phase_unmix",
+    "dual_phase": "dual_phase_unmix",
+    "dynamic_cwt": "dynamic_cwt_lock_in",
+    "stimulus_cwt": "dynamic_cwt_lock_in",
+    "dynamic_stft_waves": "long_movie_stft_fm",
+    "stft_waves": "long_movie_stft_fm",
     "spheroid_3d": "volumetric_3d",
     "lightsheet_3d": "volumetric_3d",
 }
@@ -221,7 +413,61 @@ def _format_toml_value(val: Any) -> str:
         return str(val)
     if isinstance(val, list):
         return "[" + ", ".join(_format_toml_value(v) for v in val) + "]"
-    return f'"{val}"'
+    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _render_preset_toml(
+    title: str,
+    description: str,
+    defaults: Dict[str, Any],
+    jobs: List[Dict[str, Any]],
+) -> str:
+    """Serialize a preset's header, `[defaults]`, and `[[jobs]]` into clean canonical TOML."""
+    lines = [
+        f"# CellStream Preset: {title}",
+        f"# {description}",
+        "",
+        "[defaults]",
+    ]
+    for k, v in defaults.items():
+        if v is not None:
+            lines.append(f"{k} = {_format_toml_value(v)}")
+    lines.append("")
+    for job in jobs:
+        lines.append("[[jobs]]")
+        for jk, jv in job.items():
+            if jv is not None:
+                lines.append(f"{jk} = {_format_toml_value(jv)}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def get_gui_starter_presets() -> List[Dict[str, str]]:
+    """
+    Return the canonical ordered starter workflow presets for `napari-cellstream`'s
+    `Load / Apply .toml` dropdown. Every preset is serialized from the same
+    single-source-of-truth definitions used by `cellstream init` and `TUTORIALS/base_cases/`.
+    """
+    out: List[Dict[str, str]] = []
+    for p in BASE_WORKFLOW_PRESETS:
+        defaults = dict(p["defaults"])
+        defaults.setdefault("use_gpu", True)
+        toml_str = _render_preset_toml(
+            title=p["label"],
+            description=p["description"],
+            defaults=defaults,
+            jobs=p["jobs"],
+        )
+        out.append(
+            {
+                "id": p["id"],
+                "label": p["label"],
+                "description": p["description"],
+                "toml": toml_str,
+            }
+        )
+    return out
 
 
 def get_workflow_template(
@@ -239,32 +485,22 @@ def get_workflow_template(
         raise ValueError(f"Unknown workflow preset '{name}'. Valid presets: {valid}")
 
     spec = WORKFLOW_PRESETS[key]
-    defaults = {"images": images, "output": output}
+    defaults: Dict[str, Any] = {"images": images}
     if masks:
         defaults["masks"] = masks
+    defaults["output"] = output
     defaults.update(spec["defaults"])
     if overrides:
         defaults.update(overrides)
 
     mode_tag = " (composable stages)" if composable else ""
-    lines = [
-        f"# cellstream workflow preset: {key}{mode_tag}",
-        f"# {spec['description']}",
-        "",
-        "[defaults]",
-    ]
-    for k, v in defaults.items():
-        if v is not None:
-            lines.append(f"{k} = {_format_toml_value(v)}")
-    lines.append("")
     jobs = COMPOSABLE_PRESET_JOBS.get(key, spec["jobs"]) if composable else spec["jobs"]
-    for job in jobs:
-        lines.append("[[jobs]]")
-        for jk, jv in job.items():
-            if jv is not None:
-                lines.append(f"{jk} = {_format_toml_value(jv)}")
-        lines.append("")
-    return "\n".join(lines)
+    return _render_preset_toml(
+        title=f"{key}{mode_tag}",
+        description=spec["description"],
+        defaults=defaults,
+        jobs=jobs,
+    )
 
 
 def write_workflow_template(
