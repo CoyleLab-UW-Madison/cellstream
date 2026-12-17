@@ -31,6 +31,5 @@ dependencies:
   - pip
   - pip:
       - nd2
-      - pystackreg  # Registration backend
       - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2-torch-cwt
       - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2-torch-cwt

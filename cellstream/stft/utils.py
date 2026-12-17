@@ -8,14 +8,17 @@ Biological Concept: Sliding-Window Spectral Tracking
 ----------------------------------------------------
 For multi-hour recordings where cellular oscillation frequencies drift across
 cell-cycle phases or pharmacological treatments, `generate_stft_image_cellstreams`
-slides a Hann window of length `n_fft` (frequency resolution `df = fs / n_fft`)
-in steps of `hop_length` frames across each pixel's trace, optionally subtracting
-a rolling baseline of `detrend_window` frames first to remove slow photobleaching
-or nuclear accumulation drift.
+slides a Hann window of length `n_fft` (frequency resolution `df = fs / n_fft`
+in `Hz`) in steps of `hop_length` frames across each pixel's trace, optionally
+subtracting a rolling baseline of `detrend_window` frames first to remove slow
+photobleaching or nuclear accumulation drift.
 """
+
+from __future__ import annotations
 
 import logging
 import warnings
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -34,26 +37,33 @@ logger = logging.getLogger(__name__)
 
 
 def query_stft_block(
-    data,
-    min_bin=0,
-    max_bin=100,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    carrier_channel=None,
-    channel_outputs=None,
-    use_gpu=False,
-    bank_method="max_pool",
-    sampling=None,
-    n_fft=256,
-    win_length=None,
-    hop_length=1,
-    freq_unit="hz",
-    **torch_stft_kwargs,
-):
+    data: torch.Tensor,
+    min_bin: int = 0,
+    max_bin: int = 100,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    carrier_channel: int | None = None,
+    channel_outputs: Mapping[int, Sequence[str]] | None = None,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    sampling: Mapping[str, Any] | None = None,
+    n_fft: int = 256,
+    win_length: int | None = None,
+    hop_length: int = 1,
+    freq_unit: str = "hz",
+    **torch_stft_kwargs: Any,
+) -> dict[int, dict[str, torch.Tensor]]:
     """
-    Compute windowed STFT spectra on a `(N, C, T)` pixel block and extract
-    carrier-locked amplitude, normalized amplitude, z-score, phase, phase
-    difference (`[0, 2*pi)`), and dominant frequency across `num_filter_banks`.
+    Compute Hann-windowed STFT spectrograms on an `(N_pixels, C, T)` pixel batch and
+    extract carrier-locked amplitude, normalized amplitude, spectral SNR `z_score`,
+    phase (`[-pi, pi]` rad), cross-channel phase difference (`[0, 2*pi)` rad),
+    Cartesian lock-in projections, and dominant frequency (`Hz` or `mHz`) across
+    `num_filter_banks`.
+
+    Returns
+    -------
+    dict[int, dict[str, torch.Tensor]]
+        Mapping `{channel_idx: {feature_name: tensor_of_shape_(N_pixels, num_filter_banks, T_out)}}`.
     """
     if channel_outputs is None:
         channel_outputs = {0: ["amp", "freq", "phase"]}
@@ -81,20 +91,23 @@ def query_stft_block(
     win_len = win_length if win_length is not None else n_fft
 
     def _make_window(dev: torch.device) -> torch.Tensor:
+        """Build or move the STFT Hann taper window onto the active compute device."""
         if raw_window is None:
             return torch.hann_window(win_len, dtype=torch.float32, device=dev)
         return raw_window.to(device=dev, dtype=torch.float32)
 
     window = _make_window(target_device)
 
-    channels_to_compute = []
+    # Ensure the carrier channel is evaluated first so follower channels can lock onto its ridge
+    channels_to_compute: list[int] = []
     if carrier_channel is not None:
         channels_to_compute.append(carrier_channel)
     for ch in channel_outputs.keys():
         if ch not in channels_to_compute:
             channels_to_compute.append(ch)
 
-    def _extract_carrier(twx_sub):
+    def _extract_carrier(twx_sub: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Locate the dominant frequency bin(s), magnitude, and phase across `[min_bin, max_bin)` at each time window."""
         amp = twx_sub.abs()
         k_banks = max(1, min(int(num_filter_banks), amp.shape[1]))
         if bank_method == "max_pool":
@@ -113,6 +126,7 @@ def query_stft_block(
         phase = torch.gather(twx_sub, 1, freq).angle()
         return amp, freq, phase
 
+    # Precompute physical frequency lookup table (Hz or mHz) from sampling rate fs
     freqs_lookup_tensor = None
     if sampling is not None:
         fs = float(sampling["fs"])
@@ -122,7 +136,7 @@ def query_stft_block(
             freqs_lookup = freqs_lookup * 1000.0
         freqs_lookup_tensor = torch.from_numpy(freqs_lookup)
 
-    results = {c: {} for c in range(C)}
+    results: dict[int, dict[str, torch.Tensor]] = {c: {} for c in range(C)}
     global_carrier_amp, global_carrier_freq, global_carrier_phase = None, None, None
     T_out = None
 
@@ -166,6 +180,7 @@ def query_stft_block(
         if T_out is None:
             T_out = int(Twx.shape[-1])
 
+        # Compute full-spectrum amplitude sum and mean/std per time step before slicing to [min_bin:max_bin]
         need_psum = bool(
             normalize_amplitudes
             or ("normalized_amp" in returns)
@@ -191,16 +206,18 @@ def query_stft_block(
             if carrier_channel is None:
                 ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = _extract_carrier(Twx_sub)
             else:
+                assert global_carrier_amp is not None and global_carrier_freq is not None and global_carrier_phase is not None
                 ch_carrier_amp, ch_carrier_freq, ch_carrier_phase = (
                     global_carrier_amp,
                     global_carrier_freq,
                     global_carrier_phase,
                 )
 
-            if sampling is not None:
+            if sampling is not None and freqs_lookup_tensor is not None:
                 fl = freqs_lookup_tensor.to(ch_carrier_freq.device)
                 ch_carrier_freq_converted = fl[ch_carrier_freq + min_bin]
 
+            # Gather complex STFT coefficients at the instantaneous carrier frequency ridge
             twx_sel = torch.gather(Twx_sub, 1, ch_carrier_freq)
             lock_in_tokens = ("lock_in", "lock_in_phase", "lock_in_x", "lock_in_y")
             has_lock_in = any(tok in returns for tok in lock_in_tokens)
@@ -215,7 +232,7 @@ def query_stft_block(
             )
             if need_amp:
                 ch_p_raw = twx_sel.abs()
-                if need_psum:
+                if need_psum and psum is not None:
                     ch_p_norm = ch_p_raw / psum
                 ch_p = ch_p_norm if normalize_amplitudes else ch_p_raw
 
@@ -225,6 +242,7 @@ def query_stft_block(
             if "phase" in returns:
                 results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
 
+            # Correct cross-channel phase lags for sequential filter-turret exposure delays (seconds)
             rel_delay_s = 0.0
             if (
                 carrier_channel is not None
@@ -237,7 +255,7 @@ def query_stft_block(
             eff_offset_sec = phase_offset_sec + rel_delay_s
 
             if "phase_difference" in returns:
-                if carrier_channel is None:
+                if carrier_channel is None or ch_carrier_phase is None:
                     results[channel]["phase_difference"] = torch.zeros_like(
                         ch_ph[:, :num_filter_banks, :]
                     ).cpu()
@@ -250,10 +268,11 @@ def query_stft_block(
                         dphi_pd = dphi_pd - (2.0 * torch.pi * rel_delay_s) * freq_hz_pd
                     results[channel]["phase_difference"] = ((dphi_pd % (2 * torch.pi)).abs()).cpu()
 
+            # Compute instantaneous Cartesian lock-in projections relative to the carrier phase
             if has_lock_in:
                 from ..utils import smooth_temporal_1d
 
-                if carrier_channel is None:
+                if carrier_channel is None or ch_carrier_phase is None:
                     dphi = torch.zeros_like(ch_ph[:, :num_filter_banks, :])
                 else:
                     dphi = (ch_ph - ch_carrier_phase)[:, :num_filter_banks, :]
@@ -298,7 +317,7 @@ def query_stft_block(
                 if "normalized_amplitude" in returns:
                     results[channel]["normalized_amplitude"] = ch_p_norm[:, :num_filter_banks, :].cpu()
 
-            if "z_score" in returns:
+            if "z_score" in returns and fmean is not None and fstd is not None:
                 z = (ch_p - fmean) / fstd
                 results[channel]["z_score"] = z[:, :num_filter_banks, :].cpu()
 
@@ -312,15 +331,17 @@ def query_stft_block(
 
     return results
 
+
 def _infer_blocks(
-    img_shape,
-    use_gpu,
-    channel_outputs,
-    buffer_fraction=0.5,
-    n_fft=256,
-    hop_length=1,
-    **torch_stft_kwargs,
-):
+    img_shape: Sequence[int],
+    use_gpu: bool,
+    channel_outputs: Mapping[int, Sequence[str]],
+    buffer_fraction: float = 0.5,
+    n_fft: int = 256,
+    hop_length: int = 1,
+    **torch_stft_kwargs: Any,
+) -> int:
+    """Estimate the number of spatial pixel blocks required to keep STFT spectrogram buffers within free memory."""
     T, C, X, Y = img_shape
     total_pixels = X * Y
     hop_len = max(1, int(hop_length))
@@ -343,6 +364,7 @@ def _infer_blocks(
             )
         try:
             import psutil
+
             available_mem = psutil.virtual_memory().available
             mem_to_use = available_mem * buffer_fraction
         except ImportError:
@@ -358,46 +380,62 @@ def _infer_blocks(
     if use_gpu and T_eff > 1500:
         max_pixels_in_block = min(max_pixels_in_block, 256 if T_eff > 4000 else 1024)
     num_blocks = total_pixels / (max_pixels_in_block + 1e-9)
-    num_blocks = max(1, num_blocks)
+    num_blocks = max(1.0, num_blocks)
 
     return int(np.ceil(num_blocks))
 
 
 def generate_stft_image_cellstreams(
-    img,
-    n_fft=256,
-    min_bin=0,
-    max_bin=100,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    blocks=10,
-    use_gpu=False,
-    bank_method="max_pool",
-    downsample_by=None,
-    normalize_histogram=True,
-    mean_center=False,
-    carrier_channel=None,
-    channel_names=None,
-    channel_outputs=None,
-    sampling=None,
-    return_timeseries=False,
-    hop_length=1,
-    detrend_window=None,
-    freq_unit="hz",
-    **torch_stft_kwargs,
-):
+    img: Any,
+    n_fft: int = 256,
+    min_bin: int = 0,
+    max_bin: int = 100,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    blocks: int | str = 10,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    downsample_by: float | None = None,
+    normalize_histogram: bool = True,
+    mean_center: bool = False,
+    carrier_channel: int | None = None,
+    channel_names: Sequence[str] | str | None = None,
+    channel_outputs: Mapping[int, Sequence[str]] | None = None,
+    sampling: Mapping[str, Any] | None = None,
+    return_timeseries: bool = False,
+    hop_length: int = 1,
+    detrend_window: int | None = None,
+    freq_unit: str = "hz",
+    **torch_stft_kwargs: Any,
+) -> dict[Any, Any]:
     """
-    Process image in blocks with selective outputs and kwargs forwarding
-    Args:
-        img: Input array or tensor of shape `(T, Y, X)` or `(T, C, Y, X)`.
-        hop_length: STFT stride along time axis (`1` keeps full temporal resolution).
-        detrend_window: Optional rolling-mean filter width (in frames) subtracted
-            prior to STFT to remove slow baseline drift.
-        freq_unit: ``"hz"`` (default) or ``"mhz"``.
-        return_timeseries: If True, adds the preprocessed timeseries to the results dictionary.
-        **torch_stft_kwargs: Forwarded to `torch.stft`.
-    Returns:
-        Dictionary of requested channel outputs as tensors, plus `"_attrs"` provenance metadata.
+    Compute block-streamed Short-Time Fourier Transform (STFT) feature movies
+    `(T_out, num_filter_banks, Y, X)` across a `(T, Y, X)` or `(T, C, Y, X)`
+    microscopy recording.
+
+    Parameters
+    ----------
+    img : Any
+        Input array, tensor, or stream normalized to `(T, C, Y, X)`.
+    n_fft : int, default 256
+        Sliding STFT window length in frames (sets frequency bin spacing `df = fs / n_fft`).
+    hop_length : int, default 1
+        Temporal step size in frames (`1` retains full frame-rate temporal resolution).
+    detrend_window : int or None, default None
+        Optional reflection-padded rolling-mean width (in frames) subtracted per pixel
+        before STFT to remove slow photobleaching or baseline drift.
+    freq_unit : {'hz', 'mhz'}, default 'hz'
+        Physical unit for output `'freq'` maps (`Hz` or `mHz`).
+    return_timeseries : bool, default False
+        If True, includes the preprocessed `(T, C, Y, X)` movie under `'timeseries'`.
+    **torch_stft_kwargs : Any
+        Additional options forwarded to `query_stft_block` / `torch.stft`.
+
+    Returns
+    -------
+    dict[Any, Any]
+        Mapping of channel keys (indices or `channel_names`) to `{feature: (T_out, B, Y, X)}`
+        tensors, plus `'_attrs'` provenance and timing metadata (`dt_s`, `effective_dt_s` in `s`).
     """
     progress_cb = torch_stft_kwargs.pop("progress_cb", None)
     rich_progress = torch_stft_kwargs.pop("rich_progress", None)
@@ -452,6 +490,7 @@ def generate_stft_image_cellstreams(
         resolved_meta.sizes["Y"] = int(src.shape[2])
         resolved_meta.sizes["X"] = int(src.shape[3])
 
+    # Translate physical frequency bounds (mHz) into discrete STFT bin indices for window length n_fft
     if min_freq_mhz is not None or max_freq_mhz is not None:
         if sampling is None:
             raise ValueError(
@@ -480,16 +519,20 @@ def generate_stft_image_cellstreams(
 
     if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
         if resolved_meta is not None and len(resolved_meta.channel_names) == int(src.shape[1]):
-            channel_names = list(resolved_meta.channel_names)
+            resolved_ch_names: Sequence[str] | None = list(resolved_meta.channel_names)
         else:
-            channel_names = None
+            resolved_ch_names = None
+    else:
+        resolved_ch_names = channel_names
 
+    # Preprocess full movie up front or defer per-frame normalization/detrending into compact pixel blocks
     if not use_compact_stft:
         if normalize_histogram is not False:
             logger.info("Performing histogram normalization on image ...")
             src = norm_hist(src)
 
         if detrend_window is not None and int(detrend_window) >= 3:
+            # Subtract reflection-padded rolling baseline to remove slow photobleaching drift
             T_len, C_len, X_len, Y_len = src.shape
             pad = min(int(detrend_window) // 2, max(0, T_len - 1))
             if pad >= 1:
@@ -504,7 +547,7 @@ def generate_stft_image_cellstreams(
             src = src - src.mean(axis=0)
 
         frame_means_blk, frame_stds_blk = None, None
-        preprocessed_timeseries = src
+        preprocessed_timeseries: Any = src
     else:
         if normalize_histogram is not False:
             logger.info("Computing compact histogram normalization stats for STFT ...")
@@ -516,15 +559,17 @@ def generate_stft_image_cellstreams(
         preprocessed_timeseries = None
 
     if blocks == "auto":
-            blocks = _infer_blocks(
-                src.shape,
-                use_gpu=use_gpu,
-                channel_outputs=channel_outputs,
-                n_fft=n_fft,
-                hop_length=hop_len,
-                **torch_stft_kwargs,
-            )
-            logger.info(f"Automatically determined block size: {blocks}")
+        n_blocks = _infer_blocks(
+            src.shape,
+            use_gpu=use_gpu,
+            channel_outputs=channel_outputs,
+            n_fft=n_fft,
+            hop_length=hop_len,
+            **torch_stft_kwargs,
+        )
+        logger.info(f"Automatically determined block size: {n_blocks}")
+    else:
+        n_blocks = int(blocks)
 
     T, C, X, Y = src.shape
     if hop_len == 1:
@@ -535,24 +580,23 @@ def generate_stft_image_cellstreams(
         T_out = int(torch.stft(torch.zeros(T), n_fft=n_fft, hop_length=hop_len, win_length=win_len, window=dummy_w, center=True, pad_mode="reflect", return_complex=True).shape[-1])
     src_flat = src.reshape(T, C, X * Y)
 
-    # pre-allocate outputs
     logger.info("Pre-allocating output arrays...")
-    final = {c: {} for c in channel_outputs}
+    final: dict[int, dict[str, torch.Tensor]] = {c: {} for c in channel_outputs}
     for c in channel_outputs:
         for k in channel_outputs[c]:
             final[c][k] = torch.zeros((X * Y, num_filter_banks, T_out), dtype=torch.float32)
 
-    # setup blocked processing loop parameters
+    # Partition flattened pixels into balanced blocks so peak spectrogram memory stays bounded
     total_pixels = X * Y
-    blocks = min(blocks, total_pixels)
-    block_size = total_pixels // blocks
-    remainder = total_pixels % blocks
+    n_blocks = min(n_blocks, total_pixels)
+    block_size = total_pixels // n_blocks
+    remainder = total_pixels % n_blocks
 
     logger.info("Generating STFT cellstreams")
-    cursor = 0  # position in block to process
+    cursor = 0
     is_src_tensor = isinstance(src_flat, torch.Tensor)
 
-    for b in tqdm(range(blocks), desc="STFT Blocks", leave=False, dynamic_ncols=True, disable=(rich_progress is not None)):
+    for b in tqdm(range(n_blocks), desc="STFT Blocks", leave=False, dynamic_ncols=True, disable=(rich_progress is not None)):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
         if is_src_tensor:
@@ -590,27 +634,25 @@ def generate_stft_image_cellstreams(
             freq_unit=freq_unit,
             **torch_stft_kwargs,
         )
-        # Fill in preallocated tensors
         for c in channel_outputs:
             for k in channel_outputs[c]:
                 val = block_result[c][k]  # (this_block_size, num_filter_banks, T_out)
                 final[c][k][cursor:end] = val
         cursor = end
         if progress_cb is not None:
-            progress_cb(b + 1, blocks)
+            progress_cb(b + 1, n_blocks)
 
-    # reshape
+    # Reshape flattened pixel outputs back into 4D (T_out, num_filter_banks, Y, X) feature movies
     for c in channel_outputs:
         for k in channel_outputs[c]:
             final[c][k] = (
                 final[c][k].permute(2, 1, 0).reshape(T_out, num_filter_banks, X, Y)
             )
 
-    # adjust to match channel names if need be
-    if channel_names is not None:
-        result = {channel_names[idx]: outdict for idx, outdict in final.items()}
+    if resolved_ch_names is not None:
+        result: dict[Any, Any] = {resolved_ch_names[idx]: outdict for idx, outdict in final.items()}
     else:
-        result = final
+        result = dict(final)
 
     if return_timeseries:
         result["timeseries"] = (
@@ -619,7 +661,7 @@ def generate_stft_image_cellstreams(
             else preprocessed_timeseries
         )
 
-    attrs = {
+    attrs: dict[str, Any] = {
         "n_fft": n_fft,
         "hop_length": hop_len,
         "detrend_window": detrend_window,
@@ -628,14 +670,14 @@ def generate_stft_image_cellstreams(
         "max_bin": max_bin,
         "num_filter_banks": num_filter_banks,
         "normalize_amplitudes": normalize_amplitudes,
-        "blocks": blocks,
+        "blocks": n_blocks,
         "use_gpu": use_gpu,
         "bank_method": bank_method,
         "downsample_by": downsample_by,
         "normalize_histogram": normalize_histogram,
         "mean_center": mean_center,
         "carrier_channel": carrier_channel,
-        "channel_names": channel_names,
+        "channel_names": resolved_ch_names,
         "channel_outputs": channel_outputs,
         "sampling": sampling,
         "return_timeseries": return_timeseries,
@@ -662,19 +704,20 @@ def generate_stft_image_cellstreams(
 
 
 def extract_stft_cellstreams(
-    features,
-    track_masks,
-    nan_for_missing=False,
-    time_chunk_size=64,
-    weights=None,
-    circular=False,
-    circular_wrap="signed",
-):
+    features: torch.Tensor | np.ndarray,
+    track_masks: torch.Tensor | np.ndarray,
+    nan_for_missing: bool = False,
+    time_chunk_size: int = 64,
+    weights: torch.Tensor | np.ndarray | None = None,
+    circular: bool = False,
+    circular_wrap: str = "signed",
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Aggregate per-pixel STFT feature movies `(T_out, B, Y, X)` into single-cell
-    trajectories `(num_masks, B, T_out)` using 2D static or 3D tracked label masks
-    (label `0` corresponds to background). Supports optional carrier weights and
-    circular angle statistics (`circular=True`).
+    trajectories `(num_masks, B, T_out)` of spatial mean and standard deviation using
+    2D static `(Y, X)` or 3D tracked `(T_out, Y, X)` integer masks (label `0` is
+    background). Supports optional carrier amplitude weights and circular radian
+    statistics (`circular=True`).
     """
     from ..cwt.utils import extract_cwt_cellstreams
 
@@ -690,18 +733,23 @@ def extract_stft_cellstreams(
 
 
 def extract_stft_lock_in_cellstreams(
-    lock_in_x,
-    lock_in_y,
-    track_masks,
-    carrier_amp=None,
-    phase_mode="dual_phase",
-    phase_offset_deg=0.0,
-    spatial_weight="carrier",
-    lock_in_smooth_frames=3,
-    nan_for_missing=False,
-    time_chunk_size=64,
-):
-    """Carrier-Weighted Spatial Lock-In single-cell aggregation for STFT feature maps."""
+    lock_in_x: torch.Tensor | np.ndarray,
+    lock_in_y: torch.Tensor | np.ndarray,
+    track_masks: torch.Tensor | np.ndarray,
+    carrier_amp: torch.Tensor | np.ndarray | None = None,
+    phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
+    spatial_weight: str = "carrier",
+    lock_in_smooth_frames: int = 3,
+    nan_for_missing: bool = False,
+    time_chunk_size: int = 64,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Aggregate pixelwise STFT Cartesian lock-in components `(lock_in_x, lock_in_y)` of
+    shape `(T_out, B, Y, X)` into carrier-weighted single-cell lock-in trajectories
+    `(num_masks, B, T_out)` for `'lock_in'`, `'lock_in_phase'` (radians), `'lock_in_x'`,
+    and `'lock_in_y'`.
+    """
     from ..cwt.utils import extract_lock_in_cellstreams
 
     return extract_lock_in_cellstreams(

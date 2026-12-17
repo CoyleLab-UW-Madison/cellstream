@@ -45,7 +45,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "list_workflows",
-        "description": "List available built-in Coyle Lab workflow presets and their default parameters.",
+        "description": "List available built-in CellStream workflow presets and their default parameters.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {

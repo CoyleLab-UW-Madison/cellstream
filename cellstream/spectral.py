@@ -202,7 +202,7 @@ def generate_vocoder_features(
     phase_offset_deg: float = 0.0,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
-    rich_progress=None,
+    rich_progress: Any = None,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -407,7 +407,7 @@ def generate_vocoder_features(
 
         # Main-lobe, 2nd-harmonic, and sub-band drift excluded background stats.
         # For pixels pinned on a monotonic 1/f left shoulder at k_min (mag[pk-1] > mag[pk]),
-        # keep sub-band bins (< k_min) in the background so drift tails self-suppress!
+        # keep sub-band bins (< k_min) in the background so drift tails self-suppress.
         pos_mag = mag_full[1:]  # (n_f - 1, C, B)
         k_prev_chk = (pk_bin - 1).clamp(min=1, max=n_f - 1).unsqueeze(0)
         mag_prev_chk = torch.gather(mag_full, 0, k_prev_chk).squeeze(0)
@@ -496,6 +496,9 @@ def generate_vocoder_features(
 
             zs_min = torch.minimum(_sub_z(mag_s1), _sub_z(mag_s2))
 
+            # 2-subwindow phase vocoder refinement: compare phase advance (ph2 - ph1) across `hop`
+            # frames against the nominal DFT bin phase advance `dphi_exp` to measure fractional-bin
+            # frequency offset `delta_voc` well below the `1 / (T * dt_s)` Fourier resolution limit.
             dphi_exp = (2.0 * math.pi * pk_bin.float() * float(hop)) / float(T)
             dphi_res = ph2 - ph1 - dphi_exp
             dphi_wrapped = torch.atan2(torch.sin(dphi_res), torch.cos(dphi_res))
@@ -1195,6 +1198,8 @@ def unmix_dual_phase(
         t1 = t1_deg * deg2rad
         t2 = t2_deg * deg2rad
 
+        # Invert the 2x2 oblique phase-projection matrix [[cos(t1), cos(t2)], [sin(t1), sin(t2)]]
+        # whose determinant sin(t2 - t1) sets the variance inflation factor (VIF = 1 / |sin(t2 - t1)|).
         det = torch.sin(t2 - t1)
         valid = torch.isfinite(det) & (det.abs() >= min_det)
         safe_det = torch.where(valid, det, torch.ones_like(det))
@@ -1388,7 +1393,7 @@ def extract_cell_inspector_trace_bank(
     denom_t_d = float(torch.sum(t_lin_d * t_lin_d).item()) or 1e-12
     win_d = torch.from_numpy(np.hanning(T).astype(np.float32)).to(dev)
 
-    mov_car_cpu = mov_t[:, car_ch]  # (T, H, W) view — zero copy!
+    mov_car_cpu = mov_t[:, car_ch]  # (T, H, W) view without copying memory
     fg_ys_t = torch.from_numpy(fg_ys)
     fg_xs_t = torch.from_numpy(fg_xs)
     inv_t_cpu = torch.from_numpy(inv_idx)
@@ -1522,7 +1527,7 @@ def extract_cell_inspector_trace_bank(
     sum_r = acc_cpx_r.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
     sum_i = acc_cpx_i.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
 
-    # Exact linear detrend along time (commutes identically with spatial weighting!)
+    # Exact linear detrend along time (commutes identically with spatial weighting)
     t_lin_np = np.linspace(-1.0, 1.0, T, dtype=np.float64)
     denom_np = max(float(np.sum(t_lin_np ** 2)), 1e-12)
 

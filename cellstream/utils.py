@@ -1,18 +1,25 @@
 """
 cellstream.utils
 
-General utility functions for image processing and tensor manipulation.
+Core tensor coercion, dimension standardization, pure-PyTorch spatial scatter
+reductions, single-cell trace adapters, and hardware memory helpers.
 """
 
+from __future__ import annotations
+
 import logging
-logger = logging.getLogger(__name__)
+from typing import Any, Mapping, Sequence
+
+import numpy as np
 import torch
 import torch.nn.functional as F
-import numpy as np
 from tqdm.auto import tqdm
 
+logger = logging.getLogger(__name__)
+
+
 def _promote_unsupported_uint(tensor: torch.Tensor, float_for_dsp: bool = False) -> torch.Tensor:
-    """Promote PyTorch unsigned int types >=16-bit whose kernels lack math ops (e.g. mean/unique)."""
+    """Promote PyTorch unsigned integer dtypes (`>= 16-bit`, e.g. camera `uint16`) that lack native reduction kernels."""
     uint_dtypes = tuple(
         dt for name in ("uint16", "uint32", "uint64") if (dt := getattr(torch, name, None)) is not None
     )
@@ -26,8 +33,8 @@ def _promote_unsupported_uint(tensor: torch.Tensor, float_for_dsp: bool = False)
     return tensor
 
 
-def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
-    """Convert MovieStream, LazyMovieStream, CellStreamTensor, numpy/zarr array, or tensor into a kernel-safe torch.Tensor."""
+def _coerce_tensor(image: Any, float_for_dsp: bool = False) -> torch.Tensor:
+    """Coerce a `MovieStream`, `LazyMovieStream`, `CellStreamTensor`, NumPy/Zarr array, or tensor into a kernel-safe `torch.Tensor`."""
     from .tensor import CellStreamTensor
 
     if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
@@ -49,6 +56,7 @@ def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
         return _promote_unsupported_uint(image, float_for_dsp=float_for_dsp)
 
     arr = np.asarray(image)
+    # Swap big-endian microscope TIFF buffers to native byte order before wrapping in PyTorch
     if arr.dtype.byteorder not in ("=", "|"):
         arr = arr.astype(arr.dtype.newbyteorder("="))
     if float_for_dsp:
@@ -62,15 +70,29 @@ def _coerce_tensor(image, float_for_dsp: bool = False) -> torch.Tensor:
     return torch.as_tensor(arr)
 
 
-def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
+def normalize_dims(
+    image: Any,
+    channel_dim: int = 1,
+    axes: str | None = None,
+    z_policy: str = "max",
+    **z_kwargs: Any,
+) -> torch.Tensor:
     """
-    Normalize an input array/tensor/stream into canonical 4D `(T, C, Y, X)` layout
-    (or 5D `(T, Z, C, Y, X)` when `z_policy='keep'`), preserving attached `AcquisitionMetadata`.
-    - 3D `(T, Y, X)` adds a singleton channel dimension at `channel_dim`.
+    Standardize an input array, tensor, or stream into canonical 4D `(T, C, Y, X)`
+    layout (frames x channels x height x width), or 5D `(T, Z, C, Y, X)` when
+    `z_policy='keep'`, preserving attached `AcquisitionMetadata` (`dt_s` in `s`,
+    `voxel_um` in `µm`).
+
+    - 3D `(T, Y, X)` inserts a singleton channel dimension at `channel_dim`.
     - 4D `(T, C, Y, X)` is returned unchanged unless `axes` specifies another order.
-    - 5D `(T, Z, C, Y, X)` is reduced along `Z` via `z_policy` (default `'max'`).
+    - 5D `(T, Z, C, Y, X)` is projected along `Z` via `z_policy` (default `'max'`).
     - Explicit `axes` (e.g. `'TZCYX'`, `'TZYX'`, `'ZCYX'`, `'TCYX'`, `'TYX'`, `'CYX'`, `'YX'`)
-      permutes and normalizes arbitrary axis orderings deterministically.
+      permutes and expands arbitrary axis orderings deterministically.
+
+    Returns
+    -------
+    torch.Tensor
+        Normalized 4D `(T, C, Y, X)` or 5D `(T, Z, C, Y, X)` tensor (or `CellStreamTensor`).
     """
     from .tensor import attach_metadata, extract_metadata
 
@@ -85,7 +107,7 @@ def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
         ax = str(axes).upper().replace("H", "Y").replace("W", "X")
         if len(ax) != image.dim():
             raise ValueError(f"axes='{axes}' length ({len(ax)}) does not match tensor ndim ({image.dim()}).")
-        # Map canonical target order T, Z, C, Y, X
+        # Permute present axes into canonical (T, Z, C, Y, X) order and insert missing singleton dims
         present = {ch: i for i, ch in enumerate(ax)}
         if "Y" not in present or "X" not in present:
             raise ValueError(f"axes='{axes}' must include spatial axes 'Y' and 'X'.")
@@ -135,19 +157,26 @@ def normalize_dims(image, channel_dim=1, axes=None, z_policy="max", **z_kwargs):
 
 
 def scatter_mean_std(
-    src,
-    index,
-    dim=-1,
-    dim_size=None,
-    unbiased=True,
-    empty_fill=0.0,
-):
+    src: torch.Tensor | np.ndarray,
+    index: torch.Tensor | np.ndarray,
+    dim: int = -1,
+    dim_size: int | None = None,
+    unbiased: bool = True,
+    empty_fill: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Pure-PyTorch drop-in replacement for `torch_scatter.scatter_mean` + `scatter_std`.
+    Compute grouped spatial mean and standard deviation along `dim` natively in pure
+    PyTorch (`scatter_add_`), replacing legacy `torch_scatter` reductions without
+    requiring any external compiled C++/CUDA extensions.
 
-    Supports broadcastable `index` tensors of any integer dtype (`uint16`, `int32`, `int64`)
-    without forcing a full-tensor `int64` copy up front, and supports custom `empty_fill`
-    (e.g., `float('nan')` for missing tracking frames).
+    Supports broadcastable integer mask `index` tensors (`uint16`, `int32`, `int64`)
+    and custom `empty_fill` values (such as `float('nan')` for frames where a tracked
+    cell is absent).
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        `(mean, std)` tensors with `shape[dim] == dim_size`.
     """
     if not isinstance(src, torch.Tensor):
         src = torch.as_tensor(src)
@@ -177,6 +206,7 @@ def scatter_mean_std(
         empty = torch.full(out_shape, empty_fill, dtype=src_f.dtype, device=src_f.device)
         return empty, empty.clone()
 
+    # First pass: accumulate per-label pixel sums and pixel counts
     ones = torch.ones((), dtype=src_f.dtype, device=src_f.device).expand_as(src_f)
     sums.scatter_add_(dim, idx_exp, src_f)
     counts.scatter_add_(dim, idx_exp, ones)
@@ -184,6 +214,7 @@ def scatter_mean_std(
     safe_counts = counts.clamp(min=1.0)
     mean = sums / safe_counts
 
+    # Second pass: accumulate centered squared residuals for numerical stability on high-offset intensities
     centered_sq = (src_f - mean.gather(dim, idx_exp)).square()
     var_sum = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
     var_sum.scatter_add_(dim, idx_exp, centered_sq)
@@ -207,20 +238,26 @@ def scatter_mean_std(
 
 
 def scatter_weighted_mean_std(
-    src,
-    weights,
-    index,
-    dim=-1,
-    dim_size=None,
-    empty_fill=0.0,
-):
+    src: torch.Tensor | np.ndarray,
+    weights: torch.Tensor | np.ndarray | None,
+    index: torch.Tensor | np.ndarray,
+    dim: int = -1,
+    dim_size: int | None = None,
+    empty_fill: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Pure-PyTorch weighted spatial mean and standard deviation grouped by integer mask `index`.
+    Compute non-negatively weighted spatial mean and standard deviation grouped by
+    integer mask `index` natively in pure PyTorch without external compiled extensions.
 
-    Used by Carrier-Weighted Spatial Lock-In to weight cortical carrier-wave pixels by
-    their instantaneous carrier amplitude `|W_carrier|` while suppressing non-oscillating
-    nuclear or interior pixels without requiring hard threshold cutoffs. Falls back to
-    uniform unweighted mean on any label/frame whose weights sum to zero.
+    Used by carrier-weighted spatial lock-in to weight cortical wave pixels by their
+    local carrier oscillation amplitude `|W_carrier|` while down-weighting quiescent
+    nuclear or interior pixels without hard threshold cutoffs. Falls back to the
+    unweighted mean on any label whose weights sum to zero.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        `(weighted_mean, weighted_std)` tensors with `shape[dim] == dim_size`.
     """
     if weights is None:
         return scatter_mean_std(src, index, dim=dim, dim_size=dim_size, unbiased=True, empty_fill=empty_fill)
@@ -254,6 +291,7 @@ def scatter_weighted_mean_std(
         empty = torch.full(out_shape, empty_fill, dtype=src_f.dtype, device=src_f.device)
         return empty, empty.clone()
 
+    # Accumulate both weighted and unweighted sums so zero-weight cells fall back cleanly
     ones = torch.ones((), dtype=src_f.dtype, device=src_f.device).expand_as(src_f)
     counts = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
     w_sums = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
@@ -270,6 +308,7 @@ def scatter_weighted_mean_std(
     mean_u = u_sums / counts.clamp(min=1.0)
     mean = torch.where(has_w, mean_w, mean_u)
 
+    # Accumulate weighted and unweighted squared deviations around the group mean
     diff_sq = (src_f - mean.gather(dim, idx_exp)).square()
     w_var = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
     u_var = torch.zeros(out_shape, dtype=src_f.dtype, device=src_f.device)
@@ -296,26 +335,33 @@ def scatter_weighted_mean_std(
 
 
 def scatter_circular_mean_std(
-    angles,
-    index,
-    weights=None,
-    dim=-1,
-    dim_size=None,
-    wrap="signed",
-    empty_fill=0.0,
-):
+    angles: torch.Tensor | np.ndarray,
+    index: torch.Tensor | np.ndarray,
+    weights: torch.Tensor | np.ndarray | None = None,
+    dim: int = -1,
+    dim_size: int | None = None,
+    wrap: str = "signed",
+    empty_fill: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Circular directional mean `atan2(<sin>, <cos>)` and circular standard deviation
-    `sqrt(-2 * ln(R))` (radians) grouped by integer mask `index`.
+    Compute circular directional mean `atan2(<sin>, <cos>)` and circular standard
+    deviation `sqrt(-2 * ln(R))` (both in radians) grouped by integer mask `index`.
 
-    Prevents wrap-around averaging artifacts near `0` / `2*pi` radians (for example,
-    pixels at `0.01` and `6.27` rad correctly average to `0.00` rad rather than `pi`).
-    `wrap="2pi"` maps the mean into `[0, 2*pi)`; `wrap="signed"` keeps `(-pi, pi]`.
+    Averaging unit vectors `(cos(theta), sin(theta))` prevents wrap-around artifacts
+    near `0` / `2*pi` radians (for example, pixels at `0.01` and `6.27` rad average
+    to `0.00` rad rather than `pi`). `wrap="2pi"` maps the mean into `[0, 2*pi)`;
+    `wrap="signed"` keeps `(-pi, pi]`.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        `(circular_mean_rad, circular_std_rad)` tensors with `shape[dim] == dim_size`.
     """
     if not isinstance(angles, torch.Tensor):
         angles = torch.as_tensor(angles)
     ang_f = angles if angles.is_floating_point() else angles.float()
 
+    # Average Cartesian unit-circle projections (cos, sin) across each cell mask
     cos_m, _ = scatter_weighted_mean_std(
         torch.cos(ang_f), weights, index, dim=dim, dim_size=dim_size, empty_fill=float("nan")
     )
@@ -328,6 +374,7 @@ def scatter_circular_mean_std(
     if str(wrap).lower() in ("2pi", "unsigned", "positive"):
         mean_ang = mean_ang % (2.0 * torch.pi)
 
+    # Resultant vector length R in [0, 1] measures phase coherence across the cell (R=1: locked, R->0: dispersed)
     r_len = torch.hypot(cos_m, sin_m).clamp(min=1e-8, max=1.0)
     circ_std = torch.sqrt((-2.0 * torch.log(r_len)).clamp(min=0.0))
 
@@ -337,10 +384,11 @@ def scatter_circular_mean_std(
     return mean_ang, circ_std
 
 
-def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int) -> torch.Tensor:
+def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int | None) -> torch.Tensor:
     """
-    Apply reflection-padded, NaN-safe 1D boxcar smoothing along the trailing time axis `T`
-    of a `(N, B, T)` float32 tensor. Returns the input unchanged if `window_frames <= 1`.
+    Apply reflection-padded, NaN-safe 1D boxcar smoothing along the trailing time
+    axis `T` of a `(N, B, T)` float32 tensor. Returns the input unchanged when
+    `window_frames <= 1`.
     """
     w = int(window_frames) if window_frames is not None else 1
     if w <= 1 or tensor_nbt.numel() == 0 or tensor_nbt.shape[-1] < 2:
@@ -353,6 +401,7 @@ def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int) -> torch.Te
     orig_shape = tensor_nbt.shape
     flat = tensor_nbt.reshape(-1, 1, t_len)
     if torch.isnan(flat).any():
+        # Normalize by the local fraction of finite frames so missing tracking gaps do not bleed NaNs
         valid = torch.isfinite(flat)
         clean = torch.where(valid, flat, torch.zeros_like(flat))
         num = F.avg_pool1d(F.pad(clean, (half, half), mode="reflect"), kernel_size=k_eff, stride=1)
@@ -364,11 +413,20 @@ def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int) -> torch.Te
     return smoothed.reshape(orig_shape)
 
 
-def traces_to_4d(traces, time_dim=-1):
+def traces_to_4d(
+    traces: torch.Tensor | np.ndarray | Sequence[Any],
+    time_dim: int = -1,
+) -> tuple[torch.Tensor, dict[str, int]]:
     """
-    Adapt 1D (T,), 2D (N_cells, T) / (T, N_cells), or 3D (N_cells, C, T) / (T, C, N_cells)
-    single-cell traces into a canonical 4D (T, C, N_cells, 1) float32 tensor so any
-    cellstream spectral/filter/hilbert transform can execute directly on extracted traces.
+    Reshape 1D `(T,)`, 2D `(N_cells, T)` / `(T, N_cells)`, or 3D `(N_cells, C, T)` /
+    `(T, C, N_cells)` single-cell ROI traces into a pseudo-movie `(T, C, N_cells, 1)`
+    float32 tensor so any pixel-oriented spectral, FIR filter, or Hilbert function can
+    run directly on extracted cell traces.
+
+    Returns
+    -------
+    tuple[torch.Tensor, dict[str, int]]
+        `(traces_4d, trace_meta)` where `trace_meta` records the original layout for `traces_from_4d`.
     """
     t = torch.as_tensor(traces, dtype=torch.float32)
     orig_ndim = t.dim()
@@ -408,11 +466,11 @@ def traces_to_4d(traces, time_dim=-1):
     raise ValueError(f"traces_to_4d expects 1D, 2D, or 3D traces, got {orig_ndim}D.")
 
 
-def traces_from_4d(output, trace_meta):
+def traces_from_4d(output: Any, trace_meta: Mapping[str, int]) -> Any:
     """
-    Invert `traces_to_4d` over a tensor or nested feature dictionary produced by
+    Invert `traces_to_4d` across a tensor or nested feature dictionary produced by
     `generate_fft_features`, `query_fft_features`, `generate_cwt_image_cellstreams`,
-    `hilbert_transform`, or `apply_fir_filter`.
+    `hilbert_transform`, or `apply_fir_filter`, restoring the caller's original trace axes.
     """
     orig_ndim = trace_meta["orig_ndim"]
     time_dim = trace_meta["time_dim"]
@@ -420,6 +478,7 @@ def traces_from_4d(output, trace_meta):
     n_channels = trace_meta["n_channels"]
 
     def _unpack_tensor(val: torch.Tensor) -> torch.Tensor:
+        """Squeeze the dummy width axis and permute cell/channel/time axes back to original layout."""
         if not isinstance(val, torch.Tensor):
             return val
         if val.dim() >= 2 and val.shape[-1] == 1 and val.shape[-2] == n_cells:
@@ -456,7 +515,8 @@ def traces_from_4d(output, trace_meta):
                 v = v.permute(1, 0).contiguous()  # (N, C)
         return v
 
-    def _walk(obj):
+    def _walk(obj: Any) -> Any:
+        """Recursively unpack tensors inside nested feature dictionaries or tuples."""
         if isinstance(obj, torch.Tensor):
             return _unpack_tensor(obj)
         if isinstance(obj, dict):
@@ -467,10 +527,14 @@ def traces_from_4d(output, trace_meta):
 
     return _walk(output)
 
-def downsample(tensor, scale, is_mask=False):
+
+def downsample(tensor: Any, scale: float, is_mask: bool = False) -> torch.Tensor:
     """
-    Spatially downsample an image or mask tensor, automatically scaling `voxel_um`
-    when `AcquisitionMetadata` is attached.
+    Spatially resize a 2D `(Y, X)`, 3D `(T, Y, X)`, or 4D `(T, C, Y, X)` image or
+    segmentation mask by factor `scale` (e.g. `0.5` halves `Y` and `X`), using area
+    averaging for intensity images (to boost pixel SNR without aliasing) and
+    nearest-neighbor sampling for integer label masks (`is_mask=True`). Automatically
+    rescales `voxel_um` (`µm`) when `AcquisitionMetadata` is attached.
     """
     from .tensor import attach_metadata, extract_metadata
 
@@ -479,7 +543,7 @@ def downsample(tensor, scale, is_mask=False):
     original_dim = tensor.dim()
     dtype = tensor.dtype
 
-    # Standardize shape to (B, C, H, W)
+    # Standardize shape to 4D (B, C, H, W) for PyTorch 2D spatial pooling/interpolation
     if tensor.dim() == 2:
         tensor = tensor.unsqueeze(0).unsqueeze(0)
     elif tensor.dim() == 3:
@@ -491,13 +555,15 @@ def downsample(tensor, scale, is_mask=False):
     target_size = (new_H, new_W)
 
     if is_mask:
+        # Preserve exact integer cell IDs without blending adjacent cell labels at boundaries
         tensor = tensor.float()
         out = F.interpolate(tensor, size=target_size, mode="nearest")
         out = out.to(dtype)
     else:
+        # Bin neighboring camera pixels by local mean to suppress photon shot noise
         out = F.adaptive_avg_pool2d(tensor, output_size=target_size)
 
-    # Restore original shape
+    # Restore original dimensionality
     if original_dim == 2:
         out = out.squeeze(0).squeeze(0)
     elif original_dim == 3:
@@ -510,40 +576,44 @@ def downsample(tensor, scale, is_mask=False):
         return attach_metadata(out, m_out, copy_metadata=False)
     return out
 
-def filter_masks_by_area(masks, min_area):
+
+def filter_masks_by_area(
+    masks: torch.Tensor | np.ndarray,
+    min_area: int | float | None,
+) -> torch.Tensor | np.ndarray:
     """
-    Remove cells (set label to 0) from mask tensor whose area is < min_area.
-    Assumes masks is a 2D or 3D tensor where labels are > 0.
+    Remove small debris regions (setting their label to `0`) from a 2D `(Y, X)` or
+    3D `(T, Y, X)` integer segmentation mask whose pixel count is `< min_area`,
+    returning the same container type and dtype as the input.
     """
     if min_area is None or min_area <= 0:
         return masks
-        
+
     is_numpy = not isinstance(masks, torch.Tensor)
     orig_dtype = np.asarray(masks).dtype if is_numpy else masks.dtype
-    masks = _coerce_tensor(masks, float_for_dsp=False)
-        
-    unique, counts = torch.unique(masks, return_counts=True)
-    # Mask out background
+    masks_t = _coerce_tensor(masks, float_for_dsp=False)
+
+    unique, counts = torch.unique(masks_t, return_counts=True)
+    # Exclude background label 0 from area filtering
     valid = unique != 0
     unique = unique[valid]
     counts = counts[valid]
-    
-    # Find labels to remove
+
     to_remove = unique[counts < min_area]
     if len(to_remove) > 0:
         logger.info(f"Removing {len(to_remove)} cells with area < {min_area}")
-        # Create boolean mask of labels to zero out
-        mask_to_zero = torch.isin(masks, to_remove)
-        masks[mask_to_zero] = 0
-        
-    if is_numpy:
-        return masks.cpu().numpy().astype(orig_dtype, copy=False)
-    if masks.dtype != orig_dtype:
-        return masks.to(dtype=orig_dtype)
-    return masks
+        mask_to_zero = torch.isin(masks_t, to_remove)
+        masks_t[mask_to_zero] = 0
 
-def _normalize_compact_4d(image, channel_dim: int = 1):
-    """Return a 4D `(T, C, X, Y)` numpy array or plain Tensor without expanding compact uint16 to float32."""
+    if is_numpy:
+        return masks_t.cpu().numpy().astype(orig_dtype, copy=False)
+    if masks_t.dtype != orig_dtype:
+        return masks_t.to(dtype=orig_dtype)
+    return masks_t
+
+
+def _normalize_compact_4d(image: Any, channel_dim: int = 1) -> np.ndarray | torch.Tensor:
+    """Return a 4D `(T, C, Y, X)` NumPy array or Tensor while keeping compact camera dtypes (e.g. `uint16`) intact."""
     from .tensor import CellStreamTensor
 
     if getattr(image, "is_lazy", False) and hasattr(image, "extract_roi"):
@@ -560,7 +630,7 @@ def _normalize_compact_4d(image, channel_dim: int = 1):
             return arr
         if arr.ndim == 3:
             return np.expand_dims(arr, axis=channel_dim)
-        # 5D or unusual shapes fall back cleanly to normalize_dims
+        # 5D Z-stacks or non-standard layouts delegate to normalize_dims
         out = normalize_dims(arr, channel_dim)
         return out.as_tensor() if isinstance(out, CellStreamTensor) else out
     if not isinstance(image, torch.Tensor):
@@ -569,8 +639,11 @@ def _normalize_compact_4d(image, channel_dim: int = 1):
     return out.as_tensor() if isinstance(out, CellStreamTensor) else out
 
 
-def compute_frame_norm_stats(image, chunk_t: int = 32):
-    """Compute per-frame, per-channel spatial `(means, stds)` of shape `(T, C, 1)` without a full float32 copy."""
+def compute_frame_norm_stats(
+    image: np.ndarray | torch.Tensor,
+    chunk_t: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-frame, per-channel spatial `(means, stds)` of shape `(T, C, 1)` in streaming time chunks without allocating a full float32 movie copy."""
     T, C, X, Y = image.shape
     means = torch.empty((T, C, 1), dtype=torch.float32)
     stds = torch.empty((T, C, 1), dtype=torch.float32)
@@ -592,10 +665,11 @@ def compute_frame_norm_stats(image, chunk_t: int = 32):
     return means, stds
 
 
-def normalize_histogram(image):
+def normalize_histogram(image: Any) -> torch.Tensor:
     """
-    Normalize image intensity per-frame to zero mean and unit variance,
-    preserving attached `AcquisitionMetadata`.
+    Standardize fluorescence intensity per frame and per channel `(frame - mean) / std`
+    across a `(T, C, Y, X)` movie to compensate for global photobleaching or lamp
+    flicker, preserving attached `AcquisitionMetadata`.
     """
     from .tensor import attach_metadata, extract_metadata
 
@@ -603,6 +677,7 @@ def normalize_histogram(image):
     src = _normalize_compact_4d(image, 1)
     T, C, X, Y = src.shape
     total = int(T * C * X * Y)
+    # Fast single-pass standardization for compact stacks
     if total <= 4_000_000 and isinstance(src, torch.Tensor):
         src_f = _promote_unsupported_uint(src, float_for_dsp=True)
         image_flat = src_f.reshape(T, C, X * Y)
@@ -612,6 +687,7 @@ def normalize_histogram(image):
         out_small = normed.reshape(T, C, X, Y)
         return attach_metadata(out_small, src_meta, copy_metadata=False) if src_meta is not None else out_small
 
+    # Chunked frame standardization for large movies to avoid peak float32 duplication
     is_t = isinstance(src, torch.Tensor)
     dev = src.device if is_t else torch.device("cpu")
     out = torch.empty((T, C, X, Y), dtype=torch.float32, device=dev)
@@ -628,9 +704,15 @@ def normalize_histogram(image):
         out[s:e] = ((flat - means) / (stds + 1e-8)).reshape(e - s, C, X, Y)
     return attach_metadata(out, src_meta, copy_metadata=False) if src_meta is not None else out
 
-def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
+
+def convolve_along_timeseries(
+    video_tensor: Any,
+    kernel_weights: Sequence[float] | torch.Tensor | np.ndarray,
+    batch_size: int = 512,
+) -> torch.Tensor:
     """
-    Apply a 1D convolution along the time axis (dimension 0), preserving `AcquisitionMetadata`.
+    Convolve a 1D temporal kernel `kernel_weights` along the frame axis (`dim=0`)
+    of a `(T, C, Y, X)` movie in pixel batches, preserving `AcquisitionMetadata`.
     """
     from .tensor import attach_metadata, extract_metadata
 
@@ -638,7 +720,7 @@ def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
     video_tensor = _coerce_tensor(video_tensor, float_for_dsp=True)
     video_tensor = normalize_dims(video_tensor, 1)
     T, C, H, W = video_tensor.shape
-    # Reshape to (N, 1, T) for Conv1d
+    # Flatten spatial and channel axes to (N_traces, 1, T) for batched 1D convolution
     input_reshaped = video_tensor.permute(1, 2, 3, 0).reshape(-1, 1, T)
 
     kernel_size = len(kernel_weights)
@@ -655,15 +737,28 @@ def convolve_along_timeseries(video_tensor, kernel_weights, batch_size=512):
         output_chunks.append(output_chunk)
 
     output = torch.cat(output_chunks, dim=0)
-    # Reshape back to (T_out, C, H, W)
+    # Restore convolved traces back to (T_out, C, Y, X)
     T_out = output.shape[-1]
     out_4d = output.reshape(C, H, W, T_out).permute(3, 0, 1, 2)
     return attach_metadata(out_4d, src_meta, copy_metadata=False) if src_meta is not None else out_4d
 
-def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
+
+def corr_along_axis(
+    series_a: Any,
+    series_b: Any,
+    window: int = 10,
+    step: int = 1,
+    norm_histogram: bool = True,
+) -> torch.Tensor:
     """
-    Compute sliding window Pearson correlation between two image timeseries.
-    Assumes (T, 1, H, W) shape.
+    Compute pixelwise sliding-window temporal Pearson correlation `r` in `[-1, 1]`
+    between two `(T, 1, Y, X)` (or `(T, C, Y, X)`) fluorescence movies over windows
+    of `window` frames advancing by `step` frames.
+
+    Returns
+    -------
+    torch.Tensor
+        Correlation tensor of shape `(num_windows, C, Y, X)`.
     """
     if norm_histogram:
         series_a = normalize_histogram(series_a)
@@ -671,30 +766,30 @@ def corr_along_axis(series_a, series_b, window=10, step=1, norm_histogram=True):
     else:
         series_a = _coerce_tensor(series_a, float_for_dsp=True)
         series_b = _coerce_tensor(series_b, float_for_dsp=True)
-    
-    # Unfold into windows
-    a_unfold = series_a.unfold(0, window, step) # (num_windows, 1, H, W, window_size)
+
+    # Extract overlapping temporal windows along axis 0: (num_windows, C, Y, X, window)
+    a_unfold = series_a.unfold(0, window, step)
     b_unfold = series_b.unfold(0, window, step)
 
-    # Center within windows
+    # Mean-center each local window before evaluating Pearson covariance / std product
     a_centered = a_unfold - a_unfold.mean(dim=-1, keepdim=True)
     b_centered = b_unfold - b_unfold.mean(dim=-1, keepdim=True)
-    
-    # Pearson numerator
+
     pearson_num = (a_centered * b_centered).sum(dim=-1)
-    
-    # Pearson denominator
-    a_var = torch.sum(a_centered**2, dim=-1)
-    b_var = torch.sum(b_centered**2, dim=-1)
+
+    a_var = torch.sum(a_centered ** 2, dim=-1)
+    b_var = torch.sum(b_centered ** 2, dim=-1)
     pearson_denom = torch.sqrt(a_var * b_var)
-    
+
     corr = pearson_num / (pearson_denom + 1e-8)
     return corr
 
-def hann_image_series(img, norm_histogram=False):
+
+def hann_image_series(img: Any, norm_histogram: bool = False) -> torch.Tensor:
     """
-    Taper a `(T, C, Y, X)` image time-series along time (`T`) with a Hann window
-    to reduce spectral leakage at recording boundaries, preserving `AcquisitionMetadata`.
+    Taper a `(T, C, Y, X)` movie along time (`T`) with a smooth Hann bell window
+    to suppress spectral leakage from abrupt start/end frame discontinuities,
+    preserving `AcquisitionMetadata`.
     """
     from .tensor import attach_metadata, extract_metadata
 
@@ -718,12 +813,16 @@ def is_mps_available() -> bool:
         return False
 
 
-def get_compute_device(use_gpu: bool = True, preferred=None) -> torch.device:
+def get_compute_device(
+    use_gpu: bool = True,
+    preferred: str | torch.device | None = None,
+) -> torch.device:
     """
     Resolve the active PyTorch compute device (`cuda` -> `mps` -> `cpu`).
 
-    If `preferred` is an explicit device string/object (other than `'auto'`), validates
-    availability and falls back cleanly rather than raising on machines without CUDA/MPS.
+    If `preferred` is an explicit device string or `torch.device` (other than `'auto'`),
+    checks hardware availability and falls back cleanly rather than raising on systems
+    without CUDA or Apple MPS.
     """
     if preferred is not None and str(preferred).strip().lower() not in ("", "auto"):
         req = torch.device(preferred)
@@ -744,8 +843,8 @@ def get_compute_device(use_gpu: bool = True, preferred=None) -> torch.device:
     return torch.device("cpu")
 
 
-def empty_device_cache(device=None) -> None:
-    """Release cached allocator blocks on CUDA and/or Apple MPS safely."""
+def empty_device_cache(device: str | torch.device | None = None) -> None:
+    """Release cached GPU memory blocks on CUDA and/or Apple MPS safely."""
     dev_type = None if device is None else torch.device(device).type
     if dev_type in (None, "cuda") and torch.cuda.is_available():
         try:
@@ -760,10 +859,10 @@ def empty_device_cache(device=None) -> None:
             pass
 
 
-def query_hardware_telemetry(use_gpu: bool = True) -> dict:
+def query_hardware_telemetry(use_gpu: bool = True) -> dict[str, Any]:
     """
-    Query live accelerator availability (`CUDA` / `MPS` / `CPU`) and memory usage
-    (`VRAM`, `MPS` unified allocation, and system `RAM`).
+    Query accelerator availability (`CUDA` / `MPS` / `CPU`) and live memory usage
+    in bytes (`VRAM`, `MPS` unified allocation, and host `RAM`).
     """
     cuda_ok = bool(torch.cuda.is_available())
     mps_ok = is_mps_available()
@@ -843,14 +942,16 @@ def query_hardware_telemetry(use_gpu: bool = True) -> dict:
 
 
 def get_auto_batch_size(
-    tensor_shape,
-    dtype=torch.float32,
-    device='cpu',
-    buffer_fraction=0.5,
-    bytes_per_element_multiplier=10
-):
+    tensor_shape: Sequence[int],
+    dtype: torch.dtype = torch.float32,
+    device: str | torch.device = "cpu",
+    buffer_fraction: float = 0.5,
+    bytes_per_element_multiplier: int = 10,
+) -> int:
     """
-    Estimate a safe pixel batch size for memory-intensive temporal operations.
+    Estimate a safe flattened-pixel batch size for temporal transforms (FIR filtering,
+    Hilbert transform) so intermediate buffers stay within `buffer_fraction` of free
+    GPU VRAM or host RAM.
     """
     T = tensor_shape[0] if len(tensor_shape) > 0 else 1
     element_size = 4 if dtype == torch.float32 else 8
@@ -859,7 +960,7 @@ def get_auto_batch_size(
 
     bytes_per_pixel = max(1, T * element_size * bytes_per_element_multiplier)
 
-    if str(device).startswith('cuda') and torch.cuda.is_available():
+    if str(device).startswith("cuda") and torch.cuda.is_available():
         torch.cuda.empty_cache()
         dev_idx = 0
         if isinstance(device, torch.device) and device.index is not None:
@@ -873,9 +974,10 @@ def get_auto_batch_size(
         empty_device_cache(device)
         try:
             import psutil
+
             available_mem = psutil.virtual_memory().available
         except ImportError:
-            available_mem = 2 * (1024 ** 3)  # conservative 2 GiB fallback when psutil is absent
+            available_mem = 2 * (1024 ** 3)  # Conservative 2 GiB fallback when psutil is absent
 
     mem_to_use = available_mem * buffer_fraction
     return max(1, int(mem_to_use / bytes_per_pixel))

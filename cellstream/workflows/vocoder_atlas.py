@@ -15,7 +15,7 @@ import logging
 import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 
 
 def run_vocoder_atlas_workflow(
-    images_directory,
-    masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     d_channel: int = 0,
     e_channel: Optional[int] = 1,
     min_freq_mhz: float = 8.0,

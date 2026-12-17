@@ -2,53 +2,81 @@
 cellstream.stft.process
 
 High-level Short-Time Fourier Transform (STFT) processing pipelines for
-tracking slow frequency drift and oscillatory amplitude across long recordings.
+tracking slow oscillation frequency drift and amplitude trajectories across
+single cells in long live-cell recordings.
 """
 
+from __future__ import annotations
+
 import logging
-logger = logging.getLogger(__name__)
 import os
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
 try:
-    from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn
     from rich.console import Console
+    from rich.progress import (
+        BarColumn,
+        Progress,
+        SpinnerColumn,
+        TaskProgressColumn,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
+
     console = Console()
     RICH_AVAILABLE = True
 except ImportError:
     RICH_AVAILABLE = False
-import pandas as pd
-import numpy as np
 
 from ..io import load_image, load_masks, save_dataframe_safely
 from ..utils import downsample, normalize_dims
-from .utils import generate_stft_image_cellstreams, extract_stft_cellstreams
+from .utils import extract_stft_cellstreams, generate_stft_image_cellstreams
+
 
 def process_stft_image_cellstreams(
-    image,
-    masks=None,
-    min_bin=0,
-    max_bin=100,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    blocks=10,
-    use_gpu=False,
-    bank_method="max_pool",
-    downsample_by=None,
-    normalize_histogram=True,
-    mean_center=True,
-    carrier_channel=None,
-    channel_names=None,
-    channel_outputs=None,
-    sampling=None,
-    image_filename=None,
-    masks_filename=None,
-    **torch_stft_kwargs,
-):
+    image: Any,
+    masks: Any = None,
+    min_bin: int = 0,
+    max_bin: int = 100,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    blocks: int | str = 10,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    downsample_by: float | None = None,
+    normalize_histogram: bool = True,
+    mean_center: bool = True,
+    carrier_channel: int | None = None,
+    channel_names: Sequence[str] | str | None = None,
+    channel_outputs: Mapping[int, Sequence[str]] | None = None,
+    sampling: Mapping[str, Any] | None = None,
+    image_filename: str | None = None,
+    masks_filename: str | None = None,
+    **torch_stft_kwargs: Any,
+) -> pd.DataFrame | tuple[Any, ...]:
     """
-    Full STFT-based processing pipeline for a single image stack (or `{epoch: image}`
-    mapping) and optional mask set.
-    When `masks` is `None`, automatically segments oscillating cells via FM barcodes
-    (`cellstream.segment_fm_barcodes`) before extracting single-cell STFT trajectories.
+    Full STFT-based single-cell trajectory pipeline for a `(T, C, Y, X)` movie
+    (or `{epoch: image}` dictionary) and optional 2D `(Y, X)` or 3D `(T, Y, X)`
+    cell segmentation masks.
+
+    When `masks` is `None`, automatically segments oscillating cells via spatial
+    FM barcodes (`cellstream.segment_fm_barcodes`) before aggregating per-cell
+    sliding-window STFT trajectories (`mean` and `std` over `frame` and `time_s` in `s`).
+
+    Returns
+    -------
+    pandas.DataFrame or tuple
+        Tidy long-form `DataFrame` with columns `cell_id`, `frame`, optional `time_s`,
+        `channel`, `feature`, `filter_bank`, `mean`, and `std` (or a tuple appending
+        `crop_root` and/or `masks` when requested).
     """
+    # Multi-epoch dispatch: analyze each epoch independently without filter bleeding across epoch boundaries
     if isinstance(image, dict):
         if len(image) == 0:
             return pd.DataFrame()
@@ -127,6 +155,7 @@ def process_stft_image_cellstreams(
         if ret_masks_outer:
             return df_all, (shared_auto_mask if shared_auto_mask is not None else ep_masks[ep_items[0][0]])
         return df_all
+
     save_full_field = torch_stft_kwargs.pop("save_full_field", False)
     save_raw_timeseries = torch_stft_kwargs.pop("save_raw_timeseries", False)
     save_processed_timeseries = torch_stft_kwargs.pop("save_processed_timeseries", False)
@@ -148,6 +177,7 @@ def process_stft_image_cellstreams(
     torch_stft_kwargs.pop("output", None)
     from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
     from ..tensor import extract_metadata, sampling_from_metadata
+
     auto_seg_kw = pop_auto_segment_kwargs(torch_stft_kwargs)
 
     explicit_meta = metadata_arg if metadata_arg is not None else acquisition_metadata
@@ -171,10 +201,17 @@ def process_stft_image_cellstreams(
         acquisition_metadata = resolved_meta.to_dict()
 
     if isinstance(channel_names, str) and channel_names.strip().lower() == "auto":
-        channel_names = list(resolved_meta.channel_names) if (resolved_meta is not None and len(resolved_meta.channel_names) == C_in) else None
+        resolved_ch_names: Sequence[str] | None = (
+            list(resolved_meta.channel_names)
+            if (resolved_meta is not None and len(resolved_meta.channel_names) == C_in)
+            else None
+        )
+    else:
+        resolved_ch_names = list(channel_names) if channel_names is not None else None
 
     sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
+    # Convert physical frequency band limits (mHz) into discrete STFT bin indices for window length n_fft
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_fft_bins
 
@@ -190,8 +227,10 @@ def process_stft_image_cellstreams(
         if max_freq_mhz is not None and hi_b is not None:
             max_bin = hi_b
 
+    # Auto-segment oscillating domains from carrier FM barcodes when external cell masks are omitted
     if masks is None:
         from ..utils import get_compute_device
+
         seg_car = int(carrier_channel) if carrier_channel is not None else 0
         seg_dev = str(get_compute_device(use_gpu=use_gpu))
         masks, _ = resolve_or_auto_segment_masks(
@@ -212,6 +251,7 @@ def process_stft_image_cellstreams(
 
     if min_area is not None:
         from ..utils import filter_masks_by_area
+
         masks = filter_masks_by_area(masks, min_area)
 
     if save_processed_timeseries:
@@ -224,6 +264,8 @@ def process_stft_image_cellstreams(
         _resolve_carrier_amp_tensor,
     )
 
+    # Temporarily ensure signed Cartesian (lock_in_x, lock_in_y) and carrier amplitude maps are computed
+    # whenever spatial lock-in is requested, so averaging happens coherently over complex phasors per cell
     phase_mode_val = torch_stft_kwargs.get("phase_mode", "dual_phase")
     spatial_weight_val = torch_stft_kwargs.get("spatial_weight", "carrier")
     lock_in_smooth_val = int(torch_stft_kwargs.get("lock_in_smooth_frames", 3))
@@ -243,7 +285,7 @@ def process_stft_image_cellstreams(
         normalize_histogram=normalize_histogram,
         mean_center=mean_center,
         carrier_channel=carrier_channel,
-        channel_names=channel_names,
+        channel_names=resolved_ch_names,
         channel_outputs=exec_co,
         sampling=sampling,
         metadata=resolved_meta,
@@ -252,17 +294,17 @@ def process_stft_image_cellstreams(
     if acquisition_metadata is not None and isinstance(stft_features.get("_attrs"), dict):
         stft_features["_attrs"]["acquisition"] = acquisition_metadata
 
-    carrier_amp_tensor = _resolve_carrier_amp_tensor(stft_features, carrier_channel, channel_names)
+    carrier_amp_tensor = _resolve_carrier_amp_tensor(stft_features, carrier_channel, resolved_ch_names)
 
-    # Compile results into a tidy/long-form dataframe using vectorized ops
+    # Aggregate pixelwise STFT feature movies into tidy single-cell trajectories
     dfs = []
 
     for ch_key, features_dict in stft_features.items():
         if ch_key == "_attrs" or not isinstance(features_dict, dict):
             continue
         ch_idx_lookup = (
-            channel_names.index(ch_key)
-            if (channel_names is not None and ch_key in channel_names)
+            resolved_ch_names.index(ch_key)
+            if (resolved_ch_names is not None and ch_key in resolved_ch_names)
             else ch_key
         )
         skip_set = temp_added.get(ch_idx_lookup, set())
@@ -282,15 +324,14 @@ def process_stft_image_cellstreams(
 
             num_cells, num_banks, T_len = means_np.shape
 
-            # Grid of coordinates
             cell_ids, bank_indices, frames = np.meshgrid(
                 np.arange(num_cells),
                 np.arange(num_banks),
                 np.arange(T_len),
-                indexing='ij'
+                indexing="ij",
             )
 
-            df_cols = {
+            df_cols: dict[str, Any] = {
                 "cell_id": cell_ids.ravel(),
                 "frame": frames.ravel(),
             }
@@ -312,8 +353,8 @@ def process_stft_image_cellstreams(
 
             dfs.append(df_part)
 
-    _cleanup_temp_cwt_features(stft_features, temp_added, channel_names)
-            
+    _cleanup_temp_cwt_features(stft_features, temp_added, resolved_ch_names)
+
     if not dfs:
         df = pd.DataFrame()
     else:
@@ -323,8 +364,8 @@ def process_stft_image_cellstreams(
     eff_dt_attr = (stft_features.get("_attrs") or {}).get("effective_dt_s") or (stft_features.get("_attrs") or {}).get("dt_s")
     if eff_dt_attr is not None:
         df.attrs["dt_s"] = float(eff_dt_attr)
-        
-    # --- Optional Saving / Cropping ---
+
+    # Optionally write full-field and/or per-cell cropped STFT Zarr archives
     crop_root = None
     if crop_zarrs or save_full_field or save_raw_timeseries or save_processed_timeseries:
         from ..io import write_unified_zarr
@@ -336,24 +377,23 @@ def process_stft_image_cellstreams(
         ckw = dict(crop_kwargs or {})
         if rich_progress is not None:
             ckw["rich_progress"] = rich_progress
-            
+
         masks_2d = masks
-        if hasattr(masks_2d, 'dim'):
+        if hasattr(masks_2d, "dim"):
             while masks_2d.dim() > 2:
-                masks_2d = masks_2d.max(dim=0).values if hasattr(masks_2d.max(dim=0), 'values') else masks_2d.max(dim=0)[0] if isinstance(masks_2d.max(dim=0), tuple) else masks_2d.max(dim=0)
-        elif hasattr(masks_2d, 'ndim'):
+                masks_2d = masks_2d.max(dim=0).values if hasattr(masks_2d.max(dim=0), "values") else masks_2d.max(dim=0)[0] if isinstance(masks_2d.max(dim=0), tuple) else masks_2d.max(dim=0)
+        elif hasattr(masks_2d, "ndim"):
             while masks_2d.ndim > 2:
                 masks_2d = masks_2d.max(axis=0)
 
-        # Restructure features
         parent_key = "timeseries" if "timeseries" in stft_features else "raw_timeseries"
-        features_dict = {
+        features_dict: dict[str, Any] = {
             "stft": {
                 parent_key: {},
-                "_attrs": stft_features.get("_attrs", {})
+                "_attrs": stft_features.get("_attrs", {}),
             }
         }
-            
+
         for k, v in stft_features.items():
             if k in ["raw_timeseries", "timeseries", "_attrs"]:
                 continue
@@ -375,27 +415,35 @@ def process_stft_image_cellstreams(
             crop_kwargs=ckw,
             acquisition_metadata=acquisition_metadata,
         )
-        
-    # --- Save DataFrame ---
+
     if dataframe_output_path is not None:
         ext = os.path.splitext(dataframe_output_path)[1].lower()
         target_path = dataframe_output_path if ext in [".parquet", ".csv", ".txt", ".tsv"] else f"{dataframe_output_path}.csv"
         if ext not in [".parquet", ".csv", ".txt", ".tsv"]:
             logger.warning(f"Unsupported extension {ext} for dataframe_output_path. Defaulting to CSV.")
         save_dataframe_safely(df, target_path)
-            
-    out = [df]
+
+    out: list[Any] = [df]
     if crop_zarrs:
         out.append(crop_root)
     if return_masks:
         out.append(masks)
     return out[0] if len(out) == 1 else tuple(out)
 
-def process_folder_stft_cellstreams(images_directory, masks_directory=None, dataframe_output_path=None, **kwargs):
+
+def process_folder_stft_cellstreams(
+    images_directory: str | os.PathLike[str],
+    masks_directory: str | os.PathLike[str] | None = None,
+    dataframe_output_path: str | os.PathLike[str] | None = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
     """
-    Batch process all images (and optional masks) in a folder or single file using STFT
-    feature extraction. When `masks_directory` is `None`, oscillating-cell masks are
-    auto-generated via FM-barcode segmentation (`cellstream.segment_fm_barcodes`).
+    Batch-process all microscopy movies (and optional `<stem>_masks.tif` files) in
+    a folder or single file via STFT feature extraction, returning a combined tidy
+    long-form `pandas.DataFrame` of single-cell oscillation trajectories.
+
+    When `masks_directory` is `None`, oscillating-cell masks are auto-generated via
+    FM-barcode segmentation (`cellstream.segment_fm_barcodes`).
     """
     out_dir_opt = kwargs.pop("output", None)
     save_auto_masks = bool(kwargs.pop("save_auto_masks", True))
@@ -410,31 +458,32 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
 
     if os.path.isfile(images_directory):
         base_dir = os.path.dirname(os.path.abspath(images_directory))
-        images = [os.path.basename(images_directory)]
+        images = [os.path.basename(str(images_directory))]
     else:
-        base_dir = images_directory
+        base_dir = str(images_directory)
         images = sorted(os.listdir(images_directory))
     data = []
     progress_cb = kwargs.get("progress_callback")
     show_progress = kwargs.get("show_progress", True)
-    
+
     import contextlib
+
     if progress_cb is None and show_progress and RICH_AVAILABLE:
-        progress_ctx = Progress(
+        progress_ctx: Any = Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
             TaskProgressColumn(),
             TimeElapsedColumn(),
             TimeRemainingColumn(),
-            console=console
+            console=console,
         )
     else:
         progress_ctx = contextlib.nullcontext()
-        
+
     with progress_ctx as progress:
         if progress_cb is not None:
-            iterator = images
+            iterator: Any = images
         elif show_progress:
             if RICH_AVAILABLE:
                 task = progress.add_task("[bold green]Processing STFT folders...", total=len(images))
@@ -442,10 +491,11 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
                 kwargs["rich_progress"] = progress
             else:
                 from tqdm.auto import tqdm
+
                 iterator = tqdm(images, desc="Processing STFT folders")
         else:
             iterator = images
-            
+
         for image_filename in iterator:
             if progress_cb is not None:
                 progress_cb()
@@ -453,24 +503,25 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
                 progress.update(task, description=f"[bold green]Processing STFT: {image_filename}")
             name, ext = os.path.splitext(image_filename)
             ext = ext.lower().lstrip(".")
-            
+
             if ext in ["nd2", "tif", "tiff"]:
                 image_path = os.path.join(base_dir, image_filename)
                 mask_path = None
                 masks_filename = None
 
+                # Pair each movie with `<stem>_masks.tif(f)` when an external masks directory is given
                 if masks_directory is not None:
                     if os.path.isfile(masks_directory):
-                        mask_path = masks_directory
-                        masks_filename = os.path.basename(masks_directory)
+                        mask_path = str(masks_directory)
+                        masks_filename = os.path.basename(str(masks_directory))
                     else:
                         masks_filename = f"{name}_masks.tif"
-                        cand = os.path.join(masks_directory, masks_filename)
+                        cand = os.path.join(str(masks_directory), masks_filename)
                         if os.path.exists(cand):
                             mask_path = cand
                         else:
                             masks_filename_alt = f"{name}_masks.tiff"
-                            cand_alt = os.path.join(masks_directory, masks_filename_alt)
+                            cand_alt = os.path.join(str(masks_directory), masks_filename_alt)
                             if os.path.exists(cand_alt):
                                 mask_path = cand_alt
                                 masks_filename = masks_filename_alt
@@ -478,7 +529,7 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
                     if mask_path is None and not kwargs.get("auto_segment"):
                         logger.warning(f" Mask file not found for {image_filename} in {masks_directory}. Skipping.")
                         continue
-                    
+
                 z_policy = kwargs.get("z_policy", "max")
                 ds_by = kwargs.get("downsample_by", None)
                 image, acq_meta = load_image(
@@ -493,7 +544,7 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
                 stft_kw["acquisition_metadata"] = acq_meta
                 if masks is None and save_auto_masks and save_auto_masks_dir and "save_masks_path" not in stft_kw:
                     stft_kw["save_masks_path"] = os.path.join(save_auto_masks_dir, f"{name}_fm_masks.tif")
-                
+
                 try:
                     pos_data_for_image = process_stft_image_cellstreams(
                         image,
@@ -507,16 +558,16 @@ def process_folder_stft_cellstreams(images_directory, masks_directory=None, data
                         data.append(df_part)
                 except Exception as e:
                     logger.error(f"Error processing {image_filename}: {e}")
-                    
+
                 if RICH_AVAILABLE and progress_cb is None and show_progress:
                     progress.advance(task)
-                
+
     if not data:
         return pd.DataFrame()
-        
+
     df = pd.concat(data, ignore_index=True)
     if dataframe_output_path is not None:
-        os.makedirs(os.path.dirname(os.path.abspath(dataframe_output_path)), exist_ok=True)
-        save_dataframe_safely(df, dataframe_output_path)
+        os.makedirs(os.path.dirname(os.path.abspath(str(dataframe_output_path))), exist_ok=True)
+        save_dataframe_safely(df, str(dataframe_output_path))
 
     return df

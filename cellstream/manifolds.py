@@ -80,6 +80,8 @@ def fit_reference_manifold(
     if not np.any(valid):
         valid = cnt_g >= 1.0
 
+    # Normalized Gaussian convolution fills sparse/empty stoichiometry bins smoothly
+    # without biasing estimates toward zero (Nadaraya-Watson kernel regression on grid).
     mean_g = np.where(valid, sum_g / np.maximum(cnt_g, 1.0), 0.0)
     mask_f = valid.astype(np.float64)
     sig = max(0.5, float(smooth_sigma))
@@ -175,6 +177,9 @@ def clean_frequency_series_otsu(
     if len(valid_idx) < 4:
         return arr
 
+    # 1D Otsu bimodality test: if a cell's frequency series splits into two well-separated
+    # clusters (>= 3 mHz apart, between-class variance >= 65% of total), discard the minority
+    # cluster caused by transient spectral bleed from an adjacent faster/slower neighbor cell.
     vals = arr[valid_idx]
     tot_var = float(np.var(vals))
     if tot_var > 1e-6 and len(vals) >= 6:

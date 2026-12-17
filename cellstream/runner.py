@@ -12,7 +12,7 @@ import inspect
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import tomllib
@@ -411,7 +411,9 @@ def run_job(
     mod = importlib.import_module(module_path)
     fn = getattr(mod, fn_name)
 
-    def _filter_kwargs(target_fn, kwargs_dict: Dict[str, Any]) -> Dict[str, Any]:
+    def _filter_kwargs(
+        target_fn: Callable[..., Any], kwargs_dict: Dict[str, Any]
+    ) -> Dict[str, Any]:
         sig = inspect.signature(target_fn)
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         if has_var_kw:

@@ -7,7 +7,7 @@ Z-stack dimensionality handling, focus-weighting, and post-spectral 3D wave proj
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -235,10 +235,10 @@ def _stack_and_project_leaf_dict(
 
 
 def project_spectral_across_z(
-    per_z_features: Union[Sequence[Dict], Dict],
+    per_z_features: Union[Sequence[Dict[str, Any]], Dict[str, Any]],
     weight_key: str = "z_score",
     min_z_score: float = 0.0,
-) -> Dict:
+) -> Dict[str, Any]:
     """
     Aggregate per-Z-slice spectral feature dicts into a single 3D-wave-preserving feature dict.
 

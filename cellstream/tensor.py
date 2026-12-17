@@ -334,7 +334,7 @@ class CellStreamTensor(torch.Tensor):
         metadata: Optional[Union[AcquisitionMetadata, Dict[str, Any]]] = None,
         *,
         copy_metadata: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> "CellStreamTensor":
         if isinstance(data, CellStreamTensor):
             if metadata is None:
@@ -390,7 +390,7 @@ class CellStreamTensor(torch.Tensor):
     def with_metadata(
         self,
         metadata: Optional[Union[AcquisitionMetadata, Dict[str, Any]]] = None,
-        **updates,
+        **updates: Any,
     ) -> "CellStreamTensor":
         """Return a view of this tensor carrying updated `AcquisitionMetadata`."""
         base = self.as_tensor()
@@ -407,7 +407,9 @@ class CellStreamTensor(torch.Tensor):
         cloned = self.as_tensor().clone()
         return CellStreamTensor(cloned, metadata=self._metadata, copy_metadata=True)
 
-    def __reduce_ex__(self, protocol: int):
+    def __reduce_ex__(
+        self, protocol: int
+    ) -> Tuple[Any, Tuple[torch.Tensor, Optional[Dict[str, Any]]]]:
         meta_dict = self._metadata.to_dict() if self._metadata is not None else None
         return (_reconstruct_cellstream_tensor, (self.as_tensor(), meta_dict))
 
@@ -433,7 +435,13 @@ class CellStreamTensor(torch.Tensor):
         return f"CellStreamTensor({', '.join(parts)})"
 
     @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):
+    def __torch_function__(
+        cls,
+        func: Any,
+        types: Any,
+        args: Tuple[Any, ...] = (),
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Any:
         if kwargs is None:
             kwargs = {}
         src = _find_first_cellstream_tensor(args)

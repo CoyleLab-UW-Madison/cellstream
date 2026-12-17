@@ -4,6 +4,10 @@ cellstream
 Microscopy and single-cell signal processing analysis tools.
 """
 
+from __future__ import annotations
+
+from typing import Any
+
 __version__ = "0.2.0"
 
 # Core foundation modules
@@ -130,7 +134,8 @@ _COMPAT_EXPORTS = {
 }
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> Any:
+    """Lazily resolve backwards-compatible top-level symbol aliases on demand."""
     if name in _COMPAT_EXPORTS:
         import importlib
 

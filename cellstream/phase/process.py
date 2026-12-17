@@ -24,17 +24,21 @@ Expected Zarr layout written by ``process_cell``::
             phase_streamlines # (T, 3, Y, X) — RGB
 """
 
-import logging
-logger = logging.getLogger(__name__)
+from __future__ import annotations
 
-import torch
-import numpy as np
+import logging
 import os
 import re
-import zarr
-import pandas as pd
 import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import zarr
 from tqdm.auto import tqdm
+
+logger = logging.getLogger(__name__)
 
 try:
     from rich.console import Console
@@ -50,11 +54,11 @@ from ..io import create_zarr_array, save_dataframe_safely
 from .utils import generate_phase_features
 
 
-def _expand_to_4d(arr):
-    """Insert a singleton dim at axis=1 so (T, Y, X) → (T, 1, Y, X).
+def _expand_to_4d(arr: np.ndarray) -> np.ndarray:
+    """Insert a singleton dim at axis=1 so `(T, Y, X)` becomes `(T, 1, Y, X)`.
     
     This ensures phase-derived features share the same axis convention as
-    the CWT sibling arrays (T, num_banks, Y, X) in the same Zarr group,
+    the CWT sibling arrays `(T, num_banks, Y, X)` in the same Zarr group,
     so Napari can overlay them without shape mismatch.
     """
     if arr.ndim == 3:
@@ -64,22 +68,28 @@ def _expand_to_4d(arr):
 
 def process_cell(
     cell_group: zarr.Group,
-    device: str = None,
+    device: Optional[str] = None,
     force_recompute: bool = False,
-    parent_mask: torch.Tensor = None,
-    root_group: zarr.Group = None,
-    **kwargs
-):
+    parent_mask: Optional[torch.Tensor] = None,
+    root_group: Optional[zarr.Group] = None,
+    **kwargs: Any,
+) -> Tuple[bool, List[Dict[str, Any]]]:
     """
-    Process a single cell's phase data and write derived features into
-    the cell's Zarr group.
+    Compute phase-field kinematic features (defects, velocity, FTLE, streamlines)
+    from a single cell's `(T, 1, Y, X)` or `(T, Y, X)` radian `phase` array and
+    write derived arrays into `<cell>/defects` and `<cell>/flow`.
 
     Args:
-        cell_group: Zarr group containing at least a 'phase' array.
-        device: 'cuda', 'cpu', or None (auto-detect).
-        force_recompute: If True, overwrite existing results.
-        **kwargs: Forwarded to ``generate_phase_features``
-                  (ftle_integration_time, smooth_sigma, defect_window_size).
+        cell_group: Zarr group containing a `'phase'` array (or per-channel subgroups).
+        device: `'cuda'`, `'mps'`, `'cpu'`, or `None` (auto-detect).
+        force_recompute: Overwrite existing `flow/` and `defects/` arrays when `True`.
+        parent_mask: Optional `(Y, X)` foreground mask inherited from the parent cell group.
+        root_group: Top-level cell group where `phase_processing` and `phase_stats` attrs live.
+        **kwargs: Forwarded to `generate_phase_features` (`ftle_integration_time`,
+            `smooth_sigma`, `defect_window_size`).
+
+    Returns:
+        Tuple `(processed_any, df_rows)` of completion flag and per-frame summary records.
     """
     from ..utils import empty_device_cache, get_compute_device
     if device is None:
@@ -285,14 +295,20 @@ def process_cell(
     return True, df_rows
 
 
-def process_zarr_store(zarr_path: str, force: bool = False, **kwargs):
+def process_zarr_store(
+    zarr_path: str,
+    force: bool = False,
+    **kwargs: Any,
+) -> Optional[bool]:
     """
-    Iterate over all cells in a Zarr store and attach phase features.
+    Iterate over all cropped cells in a Zarr store, attach phase-field kinematic
+    arrays (`defects/winding_number`, `flow/velocity`, `flow/ftle_*`), and export
+    an aggregated single-cell summary table.
     
     Args:
-        zarr_path: Path to the Zarr store (directory or .zip).
-        force: If True, recompute features even if they already exist.
-        **kwargs: Forwarded to ``process_cell`` / ``generate_phase_features``.
+        zarr_path: Path to the Zarr store (directory or `.zip`).
+        force: If `True`, recompute features even if they already exist.
+        **kwargs: Forwarded to `process_cell` / `generate_phase_features`.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
     from ..io import open_pipeline_zarr

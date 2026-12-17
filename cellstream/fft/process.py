@@ -7,26 +7,31 @@ oscillation profiling.
 Functions
 ---------
 - `process_image_cellstreams`:
-    Analyzes a single `(T, C, Y, X)` movie and segmentation mask set via FFT
-    feature extraction, carrier-locked peak querying, optional SNR/amplitude
-    mask thresholding, and single-cell aggregation.
+    Analyzes a single `(T, C, Y, X)` movie (or `{epoch: movie}` dictionary) and
+    segmentation mask set via FFT feature extraction, carrier-locked peak querying,
+    optional SNR/amplitude mask thresholding, and single-cell aggregation.
 - `process_folder_cellstreams`:
     Batch-processes all matching image/mask pairs in a directory.
-- `process_cell` / `process_zarr_store`:
-    Computes FFT features on cropped cell Zarr groups or full-field Zarr stores.
+- `process_cell` / `process_zarr_store` / `extract_fft_cell_table_from_store`:
+    Computes FFT features and single-cell spatial lock-in tables on cropped cell
+    Zarr groups or full-field Zarr stores.
 """
 
-import logging
-logger = logging.getLogger(__name__)
-import os
-from tqdm.auto import tqdm
-import torch
-import pandas as pd
+from __future__ import annotations
 
-import zarr
-import numpy as np
-import time
+import logging
+import os
 import re
+import time
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+import torch
+import zarr
+from tqdm.auto import tqdm
+
+logger = logging.getLogger(__name__)
 try:
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn, TimeRemainingColumn
     from rich.tree import Tree
@@ -43,8 +48,8 @@ from ..analysis import extract_single_cell_data, create_dataframe, reshape_to_lo
 from .utils import _vocoder_to_queried_fft_features, _want_fft_lock_in, generate_fft_features, query_fft_features
 
 
-def _collapse_mask_for_static_fft(mask_t):
-    """Ensure mask is 2D `(Y, X)` for static FFT aggregation (middle frame if `(T, Y, X)`)."""
+def _collapse_mask_for_static_fft(mask_t: Any) -> torch.Tensor | None:
+    """Ensure a segmentation mask is 2D `(Y, X)` for static FFT aggregation (selecting the midpoint frame if 3D `(T, Y, X)`)."""
     if mask_t is None:
         return None
     if not isinstance(mask_t, torch.Tensor):
@@ -54,19 +59,24 @@ def _collapse_mask_for_static_fft(mask_t):
     return mask_t
 
 
-def _resolve_epoch_masks(masks, epoch_items, z_policy="max"):
-    """Resolve masks for a dict of `{epoch_name: movie}` segments."""
+def _resolve_epoch_masks(
+    masks: Any,
+    epoch_items: Sequence[tuple[str, Any]],
+    z_policy: str = "max",
+) -> dict[str, Any]:
+    """Resolve per-epoch segmentation masks for a mapping of `{epoch_name: movie}` temporal segments."""
     if masks is None:
         return {name: None for name, _ in epoch_items}
     ep_names = [name for name, _ in epoch_items]
     if isinstance(masks, dict) and set(ep_names).issubset(set(masks.keys())):
         return {name: masks[name] for name in ep_names}
     if isinstance(masks, dict):
-        # Mask-type dict like {"all": ..., "nuc": ...} -> reuse across all epochs
+        # Mask-type dict like {"all": ..., "nuc": ...} is shared across all epochs
         return {name: masks for name in ep_names}
 
     m_t = masks if isinstance(masks, torch.Tensor) else torch.as_tensor(np.asarray(masks))
     if m_t.dim() >= 3:
+        # Slice a dynamic 3D tracked mask along time to match contiguous epoch lengths
         seg_lens = [int(normalize_dims(seg, 1, z_policy=z_policy).shape[0]) for _, seg in epoch_items]
         if int(m_t.shape[0]) == sum(seg_lens):
             out = {}
@@ -79,45 +89,52 @@ def _resolve_epoch_masks(masks, epoch_items, z_policy="max"):
 
 
 def process_image_cellstreams(
-    image,
-    masks=None,
-    cutoff_frequency_bin=0,
-    carrier_index=0,
-    channel_names=None,
-    threshold_cutoffs=None,
-    return_fft_features=False,
-    image_filename=None,
-    masks_filename=None,
-    downsample_by=None,
-    crop_zarrs=False,
-    crop_output_path=None,
-    crop_kwargs=None,
-    dataframe_output_path=None,
-    min_area=None,
-    vocoder=False,
-    **kwargs,
-):
+    image: Any,
+    masks: Any = None,
+    cutoff_frequency_bin: int = 0,
+    carrier_index: int = 0,
+    channel_names: Sequence[str] | str | None = None,
+    threshold_cutoffs: Mapping[str, float] | None = None,
+    return_fft_features: bool = False,
+    image_filename: str | None = None,
+    masks_filename: str | None = None,
+    downsample_by: float | None = None,
+    crop_zarrs: bool = False,
+    crop_output_path: str | None = None,
+    crop_kwargs: Mapping[str, Any] | None = None,
+    dataframe_output_path: str | None = None,
+    min_area: int | float | None = None,
+    vocoder: bool = False,
+    **kwargs: Any,
+) -> pd.DataFrame | tuple[Any, ...]:
     """
-    Full FFT-based processing pipeline for a single image (or `{epoch: image}` mapping)
-    and optional mask set.
+    Full FFT-based single-cell profiling pipeline for a `(T, C, Y, X)` movie (or
+    `{epoch: image}` dictionary) and optional 2D/3D cell segmentation masks.
 
-    When `masks` is `None`, automatically generates oscillating-cell masks directly
-    from the carrier channel's FM barcodes (`cellstream.segment_fm_barcodes`) using
-    `auto_segment="isofreq"` (or `"foreground"`).
+    When `masks` is `None`, automatically segments oscillating cells directly from
+    the carrier channel's spatial FM barcodes (`cellstream.segment_fm_barcodes`)
+    using `auto_segment="isofreq"` (or `"foreground"`).
 
-    Parameters:
-    -----------
-    image : torch.Tensor, CellStreamTensor, or dict[str, torch.Tensor]
-        Time-resolved input image of shape `(T, C, Y, X)`, or an ordered dict of
-        named segments such as `{"pre": pre_img, "post": post_img}`. When a dict is
-        passed, each segment is transformed independently and combined into a single
-        DataFrame with an `'epoch'` column.
+    Parameters
+    ----------
+    image : torch.Tensor, CellStreamTensor, or dict[str, Any]
+        Time-resolved input movie of shape `(T, C, Y, X)`, or an ordered dict of
+        named temporal epochs such as `{"pre": pre_img, "post": post_img}`. When a
+        dict is passed, each epoch is analyzed independently and concatenated into
+        a single `pandas.DataFrame` with an `'epoch'` column.
     vocoder : bool, default False
         If True, uses the 2-subwindow Hann Phase Vocoder (`generate_vocoder_features`)
-        for sub-bin frequency estimation (`frequencies_mhz`), main-lobe/sub-band excluded
-        CFAR `queried_z_score`, physical oscillation amplitude, and automatic turret-delay
-        phase compensation.
+        for sub-bin frequency estimation (`frequencies_mhz` in `mHz`), main-lobe and
+        harmonic-excluded CFAR `queried_z_score`, physical oscillation amplitude, and
+        automatic filter-turret phase lag compensation (`dt_s` / `channel_delays_s` in `s`).
+
+    Returns
+    -------
+    pandas.DataFrame or tuple
+        Single-cell wide-form summary `DataFrame` (or a tuple appending `fft_features`,
+        `crop_root`, and/or `masks` when requested via boolean flags).
     """
+    # Multi-epoch dispatch (e.g., pre- vs. post-stimulus intervals) sharing a consistent cell mask
     if isinstance(image, dict):
         if len(image) == 0:
             return pd.DataFrame()
@@ -224,6 +241,7 @@ def process_image_cellstreams(
 
     sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
+    # Convert physical oscillation band bounds (mHz) into discrete FFT bin indices when frame rate is known
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_fft_bins
 
@@ -238,6 +256,7 @@ def process_image_cellstreams(
         if max_freq_mhz is not None and kwargs.get("max_bin") is None:
             kwargs["max_bin"] = hi_bin
 
+    # Automatically segment oscillating domains from spatial FM barcodes when no external mask is provided
     if masks is None:
         masks, _ = resolve_or_auto_segment_masks(
             image,
@@ -380,7 +399,7 @@ def process_image_cellstreams(
             fft_features, cutoff_frequency_bin, carrier_index, sampling=sampling, **kwargs
         )
 
-    # --- Normalize input mask(s) to a dictionary ---
+    # Normalize input mask(s) to a named dictionary and optionally create SNR-gated sub-cellular submasks
     if isinstance(masks, dict):
         masks_dict = {k: v.clone() for k, v in masks.items()}
     else:
@@ -398,6 +417,7 @@ def process_image_cellstreams(
             else:
                 logger.warning(f" Feature '{queried_feature_key}' not found in queried_fft_features. Skipping threshold.")
 
+    # Aggregate pixelwise spectral features and carrier-weighted lock-in phasors per segmented cell
     logger.info("Extracting single-cell data...")
     results = extract_single_cell_data(
         masks_dict,
@@ -532,34 +552,37 @@ def process_image_cellstreams(
 
 
 def process_folder_cellstreams(
-    images_directory,
-    masks_directory=None,
-    dataframe_output_path=None,
-    min_area=None,
-    **kwargs,
-):
+    images_directory: str | os.PathLike[str],
+    masks_directory: str | os.PathLike[str] | None = None,
+    dataframe_output_path: str | os.PathLike[str] | None = None,
+    min_area: int | float | None = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
     """
-    Batch process all images (and optional masks) in a folder or single file using FFT
-    feature extraction.
+    Batch-process all microscopy movies (and optional segmentation masks) in a
+    directory or single file via FFT feature extraction and single-cell aggregation.
 
     When `masks_directory` is `None` (or a movie lacks a matching mask and `auto_segment`
     is enabled), oscillating-cell masks are automatically generated via FM-barcode
     segmentation (`cellstream.segment_fm_barcodes`) and optionally saved to disk.
 
-    Parameters:
-    -----------
-    images_directory : str
-        Path to a directory containing input image files (.tif, .nd2), or a single image file.
-    masks_directory : str or None, optional
-        Path to directory containing corresponding mask files, or `None` for auto FM masks.
+    Parameters
+    ----------
+    images_directory : str or os.PathLike
+        Path to a directory containing input image files (`.tif`, `.tiff`, `.nd2`), or a single image file.
+    masks_directory : str, os.PathLike, or None, optional
+        Path to directory containing corresponding `<stem>_masks.tif` files, or `None` for auto FM masks.
+    dataframe_output_path : str, os.PathLike, or None, optional
+        Optional output table path (`.parquet`, `.csv`, `.tsv`).
+    min_area : int, float, or None, optional
+        Minimum segmented cell area in pixels.
+    **kwargs : Any
+        Forwarded to `process_image_cellstreams`.
 
-    kwargs : dict
-        Passed to `process_image_cellstreams`.
-
-    Returns:
-    --------
-    all_data : pandas.DataFrame
-        Combined DataFrame of all per-cell results from the folder.
+    Returns
+    -------
+    pandas.DataFrame
+        Combined wide-form DataFrame of per-cell oscillation summaries across all processed movies.
     """
     # Support 'min_mask_size' alias for 'min_area'
     if "min_mask_size" in kwargs:
@@ -707,19 +730,21 @@ def process_folder_cellstreams(
 
 def process_cell(
     cell_group: zarr.Group,
-    device: str = None,
+    device: str | None = None,
     force_recompute: bool = False,
-    parent_mask = None,
-    **kwargs
-):
+    parent_mask: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> tuple[bool, list[dict[str, Any]]]:
     """
-    Compute FFT spectra and carrier-queried summaries for a single cell group
-    inside a Zarr store, returning `(processed, df_rows)`.
+    Compute per-pixel FFT spectra and carrier-queried summaries for a single cropped
+    cell group inside a Zarr store, writing maps under `cell_group['fft']` and
+    returning `(processed_any, df_rows)`.
     """
     from ..utils import empty_device_cache, get_compute_device
     if device is None:
         device = str(get_compute_device(use_gpu=True))
 
+    # Discover 3D/4D time-series arrays inside the cropped cell group (recursing into nested channel subgroups if needed)
     raw_keys = [k for k, v in cell_group.items() if hasattr(v, 'shape') and len(v.shape) >= 3 and k not in ['phase', 'mask', 'thumbnail']]
     
     if not raw_keys:
@@ -884,29 +909,36 @@ FULL_SPECTRA_KEYS = ("full_amplitude", "normalized_amplitude", "phase", "z_score
 
 
 def extract_fft_cell_table_from_store(
-    store,
-    zarr_path,
+    store: zarr.Group,
+    zarr_path: str | os.PathLike[str],
     *,
-    output=None,
-    acq_meta=None,
-    channel_names=None,
-    carrier_index=None,
-    phase_mode=None,
-    phase_offset_deg=None,
-    spatial_weight=None,
-    mean_img=None,
-    queried_features=None,
-    full_fft_only=None,
-    image_tensor=None,
-    min_freq_mhz=None,
-    max_freq_mhz=None,
-    device=None,
+    output: str | os.PathLike[str] | None = None,
+    acq_meta: Mapping[str, Any] | None = None,
+    channel_names: Sequence[str] | str | None = None,
+    carrier_index: int | None = None,
+    phase_mode: str | None = None,
+    phase_offset_deg: float | None = None,
+    spatial_weight: str | None = None,
+    mean_img: torch.Tensor | None = None,
+    queried_features: Mapping[str, Any] | None = None,
+    full_fft_only: Mapping[str, Any] | None = None,
+    image_tensor: torch.Tensor | None = None,
+    min_freq_mhz: float | None = None,
+    max_freq_mhz: float | None = None,
+    device: str | torch.device | None = None,
     save_cell_traces: bool = True,
-):
+) -> pd.DataFrame | None:
     """
-    Build and persist the single-cell FFT / Carrier-Weighted Spatial Lock-In summary table
-    (`<stem>_fft_cells.parquet` + `store["tables"]["fft_cells"]`) whenever both `masks`
-    and full-field `fft` maps exist in `store` (regardless of whether `fft` or `segment_domains` ran first!).
+    Build and persist the single-cell FFT and carrier-weighted spatial lock-in summary
+    table (`<stem>_fft_cells.parquet` and `store["tables"]["fft_cells"]`) whenever both
+    `masks` and full-field `fft` maps exist in `store` (regardless of whether `fft` or
+    `segment_domains` ran first).
+
+    Returns
+    -------
+    pandas.DataFrame or None
+        Extracted foreground (`cell_id > 0`) summary DataFrame with `area_px`,
+        `centroid_y`, and `centroid_x`, or `None` when masks or FFT maps are absent.
     """
     if "masks" not in store:
         return None
@@ -915,6 +947,7 @@ def extract_fft_cell_table_from_store(
     if masks_2d is None or int(masks_2d.max().item()) <= 0:
         return None
 
+    # Reconstruct 2D carrier-queried maps from persisted Zarr arrays when not supplied in memory
     fg_attrs = {}
     if queried_features is None:
         if "fft" not in store:
@@ -1079,10 +1112,15 @@ def extract_fft_cell_table_from_store(
     return df_cells
 
 
-def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
+def process_zarr_store(
+    zarr_path: str,
+    force: bool = False,
+    process_full_field: bool = False,
+    **kwargs: Any,
+) -> bool | None:
     """
     Compute FFT features across all cropped cells (`process_full_field=False`) or
-    the full-field movie (`process_full_field=True`) of an existing Zarr store.
+    the full-field `(T, C, Y, X)` movie (`process_full_field=True`) of a Zarr store.
 
     Parameters
     ----------
@@ -1093,6 +1131,11 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         exact complex-vector single-cell tables in memory). Set `True` to also persist
         `full_amplitude`, `normalized_amplitude`, `phase`, and `z_score` 4D cubes.
         When `process_full_field=False` (cropped per-cell stores), defaults to `True`.
+
+    Returns
+    -------
+    bool or None
+        `True`/`False` in full-field mode, or `None` after batch cropped-cell processing.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
     from ..io import open_pipeline_zarr
@@ -1173,7 +1216,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             use_voc_direct = bool(kwargs_no_device.get("vocoder", False)) and (not save_spectra_eff)
 
             if use_voc_direct:
-                # Skip allocating & computing a discarded 4D full-spectrum cube when Phase Vocoder runs directly!
+                # Skip allocating and computing a discarded 4D full-spectrum cube when Phase Vocoder runs directly
                 max_b_seed = max(2, int(kwargs_no_device.get("max_bin") or (int(image_tensor.shape[0]) // 2 + 1)))
                 fft_features = {
                     "full_amplitude": torch.zeros((max_b_seed, int(image_tensor.shape[1]), 1, 1)),

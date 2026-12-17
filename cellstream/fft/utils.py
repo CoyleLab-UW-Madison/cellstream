@@ -15,27 +15,37 @@ Main Components
 2. `query_fft_features`:
     Finds the dominant oscillatory frequency bin (`>= cutoff_frequency_bin`) in
     `carrier_index` at every pixel and evaluates amplitude, normalized amplitude,
-    z-score, and cross-channel phase difference (`[0, 2*pi)`) across all channels
-    at that carrier frequency, while also recording each channel's own peak bin
-    in `argmaxes` (and physical Hz in `frequencies` when `sampling` is provided).
+    z-score, and cross-channel phase difference (`[0, 2*pi)` radians) across all
+    channels at that carrier frequency, while also recording each channel's own
+    peak bin in `argmaxes` (and physical `Hz` / `mHz` in `frequencies` /
+    `frequencies_mhz` when `sampling` or `dt_s` is provided).
 """
 
+from __future__ import annotations
+
 import logging
-logger = logging.getLogger(__name__)
 import warnings
+from typing import Any, Mapping, Sequence
+
 import numpy as np
-from tqdm.auto import tqdm
 import torch
+from tqdm.auto import tqdm
 
-from ..utils import normalize_dims, normalize_histogram as norm_hist, downsample
 from ..analysis import extract_single_cell_data
+from ..utils import downsample, normalize_dims, normalize_histogram as norm_hist
 
+logger = logging.getLogger(__name__)
 
 _FFT_LOCK_IN_TOKENS = ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "carrier_weighted_amp")
 _RAW_FFT_FEATURE_KEYS = ("full_amplitude", "normalized_amplitude", "z_score", "phase")
 
 
-def _want_fft_lock_in(fft_features_to_process, lock_in: bool = False, phase_mode: str = "dual_phase") -> bool:
+def _want_fft_lock_in(
+    fft_features_to_process: Sequence[str] | None,
+    lock_in: bool = False,
+    phase_mode: str = "dual_phase",
+) -> bool:
+    """Return True when carrier-locked Cartesian spatial lock-in maps should be computed."""
     if bool(lock_in):
         return True
     if str(phase_mode).strip().lower() != "dual_phase":
@@ -85,7 +95,7 @@ def compute_fft_lock_in_null_sigma_cell(
     car_idx = min(max(0, int(carrier_index)), C - 1)
     car_k_px = argmaxes[car_idx].to(device=dev).reshape(-1).long().clamp(0, F_bins - 1)
 
-    # Per-label representative carrier peak bin (carrier-weighted mean rounded to int)
+    # Estimate each cell's representative carrier frequency bin (carrier-weighted mean rounded to nearest integer bin)
     k_car_mean, _ = scatter_weighted_mean_std(
         car_k_px.float().unsqueeze(0),
         w_flat,
@@ -95,7 +105,7 @@ def compute_fft_lock_in_null_sigma_cell(
     )
     k_car_cell = torch.round(k_car_mean.squeeze(0)).long().clamp(0, F_bins - 1)  # (num_labels,)
 
-    # Gather each pixel's carrier spatial phase at its carrier peak bin
+    # Gather each pixel's spatial carrier phase at its dominant carrier bin to preserve wave geometry under PSF blur
     pix_arange = torch.arange(N_pix, device=dev)
     phi_car = ph_flat[car_k_px, car_idx, pix_arange].unsqueeze(0)  # (1, N_pix)
 
@@ -104,6 +114,7 @@ def compute_fft_lock_in_null_sigma_cell(
     if not k_list:
         return None
 
+    # Demodulate every candidate frequency bin against the spatial carrier template and accumulate cell-level power
     r2_bins = torch.zeros((len(k_list), C, num_labels), dtype=torch.float32, device=dev)
     ps = float(phys_scale)
     for bi, k in enumerate(k_list):
@@ -113,6 +124,7 @@ def compute_fft_lock_in_null_sigma_cell(
         yk_c, _ = scatter_weighted_mean_std(ak * torch.sin(dpk), w_flat, idx_flat, dim=-1, dim_size=num_labels)
         r2_bins[bi] = xk_c.square() + yk_c.square()
 
+    # Exclude the carrier main lobe and second harmonic so genuine signal energy does not inflate the background floor
     ks = torch.tensor(k_list, device=dev, dtype=torch.long).view(-1, 1)  # (K, 1)
     kc = k_car_cell.view(1, -1)  # (1, num_labels)
     ml = int(main_lobe_exclusion_bins)
@@ -131,17 +143,15 @@ def compute_fft_lock_in_null_sigma_cell(
 
 
 def _infer_batch_size(
-    img_shape,
-    device,
-    fft_features_to_process,
-    max_bin,
-    buffer_fraction=0.5,
-):
-    """
-    Estimate the number of pixels to process per FFT batch within available memory.
-    """
+    img_shape: Sequence[int],
+    device: str | torch.device | None,
+    fft_features_to_process: Sequence[str],
+    max_bin: int | None,
+    buffer_fraction: float = 0.5,
+) -> int | None:
+    """Estimate the maximum number of flattened pixels to process per rFFT batch within free GPU/CPU memory."""
     T, C, Y, X = img_shape
-    mem_to_use = 0
+    mem_to_use = 0.0
 
     is_cuda = str(device).startswith("cuda")
     if is_cuda and torch.cuda.is_available():
@@ -158,9 +168,10 @@ def _infer_batch_size(
     else:
         if is_cuda and not torch.cuda.is_available():
             warnings.warn("GPU not available, falling back to CPU-based batch size inference.")
-        
+
         try:
             import psutil
+
             available_mem = psutil.virtual_memory().available
             mem_to_use = available_mem * buffer_fraction
         except ImportError:
@@ -174,9 +185,8 @@ def _infer_batch_size(
     F = T // 2 + 1
     if max_bin is None:
         max_bin = F
-    
-    # Peak memory usage within the loop for a single pixel:
-    # input_batch (float32) + fft_chunk (complex64) + amp (float32)
+
+    # Per-pixel working bytes inside the rFFT loop: float32 trace + complex64 rFFT + float32 magnitude
     mem_per_pixel = (T * C * 4) + (F * C * 8) + (F * C * 4)
 
     if "normalized_amplitude" in fft_features_to_process:
@@ -192,69 +202,74 @@ def _infer_batch_size(
 
 
 def generate_fft_features(
-    image,
-    normalize_histogram=True,
-    max_bin=None,
-    batch_size=None,
-    device=None,
-    fft_features_to_process=None,
-    downsample_by=None,
-    return_timeseries=False,
-    detrend_degree=None,
-    window=None,
-    **kwargs,
-):
+    image: Any,
+    normalize_histogram: bool = True,
+    max_bin: int | None = None,
+    batch_size: int | str | None = None,
+    device: str | torch.device | None = None,
+    fft_features_to_process: Sequence[str] | None = None,
+    downsample_by: float | None = None,
+    return_timeseries: bool = False,
+    detrend_degree: int | None = None,
+    window: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
     """
-    Compute per-pixel FFT feature maps from a time-resolved microscopy stack.
+    Compute per-pixel temporal rFFT feature cubes `(F, C, Y, X)` from a 4D `(T, C, Y, X)`
+    microscopy time-series (or 5D Z-stack projected via `z_policy`).
 
     Parameters
     ----------
     image : torch.Tensor or array-like
         Time-series stack normalized to `(T, C, Y, X)`.
-    normalize_histogram : bool
+    normalize_histogram : bool, default True
         If True, standardizes each frame and channel `(frame - mean) / std` prior
-        to FFT to compensate for photobleaching or global illumination drift.
-    max_bin : int or None
+        to FFT to compensate for global photobleaching or illumination drift.
+    max_bin : int or None, default None
         Number of positive frequency bins `[:max_bin]` to retain (`None` keeps all `T // 2 + 1`).
-    batch_size : int, `'auto'`, or None
+    batch_size : int, `'auto'`, or None, default None
         Flattened pixel batch size used to bound GPU/CPU memory.
-    device : str, torch.device, or None
+    device : str, torch.device, or None, default None
         Compute device (`'cuda'`, `'mps'`, `'cpu'`); unavailable accelerators fall back automatically.
-    fft_features_to_process : list of str
+    fft_features_to_process : Sequence[str] or None, default None
         Subset of `['full_amplitude', 'normalized_amplitude', 'z_score', 'phase']`.
-    downsample_by : float or None
+    downsample_by : float or None, default None
         Optional spatial downsampling factor applied before FFT.
-    return_timeseries : bool
+    return_timeseries : bool, default False
         If True, includes the preprocessed `(T, C, Y, X)` movie under `'timeseries'`.
-    detrend_degree : int or None, optional
+    detrend_degree : int or None, default None
         If provided (e.g. `1` for linear detrend), removes an orthonormal polynomial trend
         along `T` per pixel prior to FFT instead of simple mean subtraction.
-    window : str or None, optional
-        Optional temporal taper (`None`, `'hann'`, or `'hann2'`) applied along `T` before rFFT.
+    window : str or None, default None
+        Optional temporal taper (`None`, `'hann'`, or `'hann2'`) applied along `T` before rFFT
+        to reduce spectral leakage from finite recording boundaries.
 
     Returns
     -------
-    feature_map : dict
-        Dictionary of `(F, C, Y, X)` tensors plus `'_attrs'` metadata.
+    dict[str, Any]
+        Dictionary of `(F, C, Y, X)` float32 tensors (`phase` in radians `[-pi, pi]`)
+        plus `'_attrs'` acquisition/timing metadata (`dt_s` in `s`, `fs_hz` in `Hz`, `df_mhz` in `mHz`).
     """
-
     if fft_features_to_process is None:
-        fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+        fft_features_list = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+    else:
+        fft_features_list = list(fft_features_to_process)
 
     req_lock_in = _want_fft_lock_in(
-        fft_features_to_process,
+        fft_features_list,
         lock_in=bool(kwargs.get("lock_in", False)),
         phase_mode=str(kwargs.get("phase_mode", "dual_phase")),
     )
-    raw_fft_features = [f for f in fft_features_to_process if f in _RAW_FFT_FEATURE_KEYS]
+    raw_fft_features = [f for f in fft_features_list if f in _RAW_FFT_FEATURE_KEYS]
     if req_lock_in:
         for req_k in ("full_amplitude", "phase"):
             if req_k not in raw_fft_features:
                 raw_fft_features.append(req_k)
     if not raw_fft_features:
         raw_fft_features = list(_RAW_FFT_FEATURE_KEYS)
-    fft_features_to_process = raw_fft_features
+    fft_features_list = raw_fft_features
 
+    # Validate requested accelerator device and fall back gracefully if unavailable
     if device is not None:
         from ..utils import get_compute_device, is_mps_available
 
@@ -294,6 +309,7 @@ def generate_fft_features(
     )
     eff_ds = None if already_ds else downsample_by
 
+    # Keep camera uint16 arrays unexpanded in RAM when streaming batches directly to the FFT device
     use_compact_batch = (eff_ds is None) and (not return_timeseries)
     if use_compact_batch:
         from ..utils import _normalize_compact_4d, compute_frame_norm_stats
@@ -317,6 +333,7 @@ def generate_fft_features(
         resolved_meta.sizes["Y"] = int(X)
         resolved_meta.sizes["X"] = int(Y)
 
+    # Convert physical frequency bounds (mHz) into discrete rFFT bin cutoffs using frame interval dt_s
     eff_sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling_arg)
     default_cutoff_bin = None
     if min_freq_mhz is not None or max_freq_mhz is not None:
@@ -339,24 +356,25 @@ def generate_fft_features(
             max_bin = min(F, int(hi_b))
 
     if batch_size == "auto":
-            batch_size = _infer_batch_size(
-                src.shape,
-                device,
-                fft_features_to_process,
-                max_bin,
-            )
-            logger.info(f"Automatically determined batch size: {batch_size}")
+        batch_size = _infer_batch_size(
+            src.shape,
+            device,
+            fft_features_list,
+            max_bin,
+        )
+        logger.info(f"Automatically determined batch size: {batch_size}")
 
     if max_bin is None:
         max_bin = F
 
-    feature_map = {}
+    feature_map: dict[str, Any] = {}
 
-    rich_progress = kwargs.pop('rich_progress', None)
-    rich_sub_task = kwargs.pop('rich_sub_task', None)
-    rich_cell_name = kwargs.pop('rich_cell_name', 'cell')
+    rich_progress = kwargs.pop("rich_progress", None)
+    rich_sub_task = kwargs.pop("rich_sub_task", None)
+    rich_cell_name = kwargs.pop("rich_cell_name", "cell")
     disable_tqdm = rich_progress is not None
 
+    # Prebuild optional Hann / squared-Hann temporal taper to suppress boundary spectral leakage
     win_tensor = None
     if window is not None and str(window).strip().lower() not in ("", "none", "rect", "boxcar"):
         w_mode = str(window).strip().lower()
@@ -369,8 +387,10 @@ def generate_fft_features(
             raise ValueError(f"Unsupported FFT window '{window}'. Expected None, 'hann', or 'hann2'.")
 
     def _detrend_and_window(arr_dev: torch.Tensor) -> torch.Tensor:
+        """Remove slow per-pixel baseline drift (polynomial or DC mean) and apply temporal windowing."""
         if detrend_degree is not None:
             from ..spectral import orthonormal_poly_detrend
+
             out = orthonormal_poly_detrend(arr_dev, degree=int(detrend_degree))
         else:
             out = arr_dev - arr_dev.mean(dim=0, keepdim=True)
@@ -380,18 +400,20 @@ def generate_fft_features(
         return out
 
     if batch_size is not None:
+        b_sz = int(batch_size)
         means_dev = None
         stds_dev = None
         if normalize_histogram:
             if not use_compact_batch:
                 src = norm_hist(src)
-                preprocessed_timeseries = src
+                preprocessed_timeseries: Any = src
                 src_flat = src.reshape(T, C, X * Y)
             else:
                 frame_means, frame_stds = compute_frame_norm_stats(src)
                 means_dev = frame_means.to(device)
                 stds_dev = frame_stds.to(device)
                 src_flat = src.reshape(T, C, X * Y)
+                preprocessed_timeseries = None
         else:
             src_flat = src.reshape(T, C, X * Y)
             preprocessed_timeseries = src if isinstance(src, torch.Tensor) else None
@@ -405,15 +427,15 @@ def generate_fft_features(
 
         bar = tqdm(total=X * Y, desc="FFT Blocks", leave=False, dynamic_ncols=True, disable=disable_tqdm)
 
-        # Allocate
         logger.info("Pre-allocating output arrays...")
-        buffers = {}
-        for f in fft_features_to_process:
+        buffers: dict[str, torch.Tensor] = {}
+        for f in fft_features_list:
             buffers[f] = torch.empty((max_bin, C, X * Y))
 
+        # Stream flattened pixel slices through rFFT and copy truncated spectra back to host RAM
         is_src_tensor = isinstance(src_flat, torch.Tensor)
-        for start in range(0, X * Y, batch_size):
-            end = min(start + batch_size, X * Y)
+        for start in range(0, X * Y, b_sz):
+            end = min(start + b_sz, X * Y)
             if is_src_tensor:
                 batch = src_flat[:, :, start:end].to(device=device, dtype=torch.float32)
             else:
@@ -424,22 +446,18 @@ def generate_fft_features(
             fft_chunk = torch.fft.rfft(batch, axis=0)
             amp = fft_chunk.abs()
 
-            if "full_amplitude" in fft_features_to_process:
+            if "full_amplitude" in fft_features_list:
                 buffers["full_amplitude"][:, :, start:end] = amp[:max_bin].cpu()
 
-            if "normalized_amplitude" in fft_features_to_process:
+            if "normalized_amplitude" in fft_features_list:
                 norm_amp = amp / amp.sum(axis=0)
-                buffers["normalized_amplitude"][:, :, start:end] = norm_amp[
-                    :max_bin
-                ].cpu()
+                buffers["normalized_amplitude"][:, :, start:end] = norm_amp[:max_bin].cpu()
 
-            if "z_score" in fft_features_to_process:
-                z = (amp - amp.mean(dim=0, keepdims=True)) / amp.std(
-                    dim=0, keepdims=True
-                )
+            if "z_score" in fft_features_list:
+                z = (amp - amp.mean(dim=0, keepdims=True)) / amp.std(dim=0, keepdims=True)
                 buffers["z_score"][:, :, start:end] = z[:max_bin].cpu()
 
-            if "phase" in fft_features_to_process:
+            if "phase" in fft_features_list:
                 phase = fft_chunk.angle()
                 buffers["phase"][:, :, start:end] = phase[:max_bin].cpu()
 
@@ -456,6 +474,7 @@ def generate_fft_features(
                 rich_progress.remove_task(task)
 
     else:
+        # Unbatched full-field rFFT when the entire movie fits comfortably in device memory
         image_f = src if isinstance(src, torch.Tensor) and src.is_floating_point() else normalize_dims(src, 1).float()
         if normalize_histogram:
             image_f = norm_hist(image_f)
@@ -467,25 +486,25 @@ def generate_fft_features(
                 rich_progress.update(task, description=f"[cyan]Computing FFT for {rich_cell_name}...", total=None, completed=0)
             else:
                 task = rich_progress.add_task(f"[cyan]Computing FFT for {rich_cell_name}...", total=None)
-            
+
         fft = torch.fft.rfft(centered_image, axis=0)
         amp = fft.abs()
 
-        if "full_amplitude" in fft_features_to_process:
+        if "full_amplitude" in fft_features_list:
             feature_map["full_amplitude"] = amp[:max_bin].cpu()
 
-        if "normalized_amplitude" in fft_features_to_process:
+        if "normalized_amplitude" in fft_features_list:
             norm_amp = amp / amp.sum(axis=0)
             feature_map["normalized_amplitude"] = norm_amp[:max_bin].cpu()
 
-        if "z_score" in fft_features_to_process:
+        if "z_score" in fft_features_list:
             z = (amp - amp.mean(dim=0, keepdims=True)) / amp.std(dim=0, keepdims=True)
             feature_map["z_score"] = z[:max_bin].cpu()
 
-        if "phase" in fft_features_to_process:
+        if "phase" in fft_features_list:
             phase = fft.angle()
             feature_map["phase"] = phase[:max_bin].cpu()
-            
+
         if rich_progress:
             if rich_sub_task is None:
                 rich_progress.remove_task(task)
@@ -497,13 +516,13 @@ def generate_fft_features(
             else preprocessed_timeseries
         )
 
-    attrs = {
+    attrs: dict[str, Any] = {
         "normalize_histogram": normalize_histogram,
         "max_bin": max_bin,
         "n_frames": int(T),
         "batch_size": batch_size,
         "device": str(device) if device is not None else None,
-        "fft_features_to_process": fft_features_to_process,
+        "fft_features_to_process": fft_features_list,
         "downsample_by": downsample_by,
         "return_timeseries": return_timeseries,
         "detrend_degree": detrend_degree,
@@ -530,20 +549,20 @@ def generate_fft_features(
 
 
 def _vocoder_to_queried_fft_features(
-    voc: dict,
+    voc: Mapping[str, Any],
     *,
-    fft_features_to_process,
+    fft_features_to_process: Sequence[str],
     cutoff_frequency_bin: int,
     carrier_index: int,
-    eff_sampling=None,
-    resolved_meta=None,
+    eff_sampling: Mapping[str, Any] | None = None,
+    resolved_meta: Any = None,
     want_lock_in: bool = False,
     phase_mode: str = "dual_phase",
     phase_offset_deg: float = 0.0,
     spatial_weight: str = "carrier",
-):
-    """Convert `generate_vocoder_features(..., carrier_lock_outputs=True)` into `query_fft_features` layout."""
-    queried = {}
+) -> dict[str, Any]:
+    """Adapt `generate_vocoder_features(..., carrier_lock_outputs=True)` outputs into `query_fft_features` key layout."""
+    queried: dict[str, Any] = {}
     if "full_amplitude" in fft_features_to_process or want_lock_in or "carrier_weighted_amp" in fft_features_to_process:
         queried["queried_amplitude"] = voc.get("amp_phys_locked", voc["amp_phys"])
     if "carrier_weighted_amp" in fft_features_to_process:
@@ -568,7 +587,7 @@ def _vocoder_to_queried_fft_features(
     queried["frequencies"] = voc["freq_mhz"] * 1e-3
 
     v_attrs = voc.get("_attrs") or {}
-    out_attrs = {
+    out_attrs: dict[str, Any] = {
         "cutoff_frequency_bin": int(v_attrs.get("k_min", cutoff_frequency_bin)),
         "carrier_index": int(carrier_index),
         "peak_method": "vocoder",
@@ -599,32 +618,40 @@ def _vocoder_to_queried_fft_features(
 
 
 def query_fft_features(
-    fft_features,
-    cutoff_frequency_bin=None,
-    carrier_index=0,
-    sampling=None,
-    peak_method="normalized_amplitude",
-    fft_features_to_process=None,
-    vocoder=False,
-    **kwargs,
-):
+    fft_features: Mapping[str, Any],
+    cutoff_frequency_bin: int | None = None,
+    carrier_index: int = 0,
+    sampling: Mapping[str, Any] | None = None,
+    peak_method: str = "normalized_amplitude",
+    fft_features_to_process: Sequence[str] | None = None,
+    vocoder: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
     """
-    Identify dominant frequency bins and extract corresponding FFT features.
+    Locate each pixel's dominant oscillation peak (`>= cutoff_frequency_bin`) in
+    `carrier_index` from `(F, C, Y, X)` FFT cubes and extract carrier-locked
+    `(C, Y, X)` amplitude, normalized amplitude, SNR `z_score`, cross-channel phase
+    difference (`[0, 2*pi)` radians), optional Cartesian lock-in maps, and physical
+    frequencies (`Hz` in `frequencies`, `mHz` in `frequencies_mhz`).
 
     Automatically inherits `sampling`, `acquisition` metadata, and `channel_delays_s`
-    (for turret/Z-sweep phase lag compensation) from `fft_features["_attrs"]` when
-    available. Supports physical `min_freq_mhz` in place of integer `cutoff_frequency_bin`.
+    (seconds, for sequential filter-turret or Z-sweep phase lag compensation) from
+    `fft_features["_attrs"]` when available.
 
     Parameters
     ----------
     vocoder : bool, default False
         When True, upgrades peak frequency and SNR extraction from discrete FFT bins
-        to sub-bin precision with main-lobe/2nd-harmonic/sub-band excluded Rayleigh-CFAR
-        `z_score`:
+        to sub-bin precision with main-lobe and 2nd-harmonic excluded CFAR `z_score`:
         - If raw movie `image=` is supplied (or `fft_features` contains `'timeseries'`),
           runs the full 2-subwindow Hann Phase Vocoder (`generate_vocoder_features`).
         - Otherwise, applies 3-point log-parabolic sub-bin interpolation and CFAR
-          background exclusion directly to `fft_features` with zero re-FFT overhead.
+          background exclusion directly to `fft_features` without recomputing FFTs.
+
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary of `(C, Y, X)` spatial feature tensors plus `'_attrs'` metadata.
     """
     from ..tensor import extract_metadata, sampling_from_metadata
 
@@ -663,14 +690,16 @@ def query_fft_features(
     phase_offset_deg = float(kwargs.pop("phase_offset_deg", 0.0))
 
     if fft_features_to_process is None:
-        fft_features_to_process = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+        fft_features_list = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
+    else:
+        fft_features_list = list(fft_features_to_process)
 
-    want_lock_in = _want_fft_lock_in(fft_features_to_process, lock_in=lock_in_flag, phase_mode=phase_mode)
+    want_lock_in = _want_fft_lock_in(fft_features_list, lock_in=lock_in_flag, phase_mode=phase_mode)
 
-    if peak_method not in fft_features_to_process or peak_method not in fft_features:
+    if peak_method not in fft_features_list or peak_method not in fft_features:
         requested = peak_method
         fallback = next(
-            (k for k in ("normalized_amplitude", "z_score", "full_amplitude") if k in fft_features_to_process and k in fft_features),
+            (k for k in ("normalized_amplitude", "z_score", "full_amplitude") if k in fft_features_list and k in fft_features),
             None,
         )
         if fallback is None:
@@ -692,13 +721,14 @@ def query_fft_features(
     )
     F_avail = int(fft_features[peak_method].shape[0])
     n_frames_est = int(src_attrs.get("n_frames") or (2 * max(F_avail - 1, 1)))
-    eff_sampling = sampling if sampling is not None else src_attrs.get("sampling")
-    if eff_sampling is None:
+    eff_sampling_raw = sampling if sampling is not None else src_attrs.get("sampling")
+    if eff_sampling_raw is None:
         eff_sampling = sampling_from_metadata(resolved_meta, n_frames_est, dt_s=dt_s_arg)
     else:
-        eff_sampling = dict(eff_sampling)
+        eff_sampling = dict(eff_sampling_raw)
         eff_sampling.setdefault("N", n_frames_est)
 
+    # Resolve the low-frequency high-pass bin cutoff so slow baseline drift is ignored during peak picking
     if cutoff_frequency_bin is None:
         if min_freq_mhz is not None:
             if eff_sampling is None:
@@ -723,7 +753,7 @@ def query_fft_features(
 
     cutoff_frequency_bin = max(0, min(cutoff_frequency_bin, max(0, F_avail - 1)))
 
-    # --- Optional full 2-subwindow Phase Vocoder path when raw timeseries is available ---
+    # Full 2-subwindow Hann Phase Vocoder path when the time-series frames are directly accessible
     if vocoder:
         raw_ts = image_arg if image_arg is not None else fft_features.get("timeseries")
         if raw_ts is not None:
@@ -766,7 +796,7 @@ def query_fft_features(
             )
             return _vocoder_to_queried_fft_features(
                 voc,
-                fft_features_to_process=fft_features_to_process,
+                fft_features_to_process=fft_features_list,
                 cutoff_frequency_bin=cutoff_frequency_bin,
                 carrier_index=int(carrier_index),
                 eff_sampling=eff_sampling,
@@ -779,21 +809,20 @@ def query_fft_features(
     num_channels = fft_features[peak_method].shape[1]
     _, argmaxes = torch.max(fft_features[peak_method][cutoff_frequency_bin:], dim=0)
 
-    # Evaluate amplitude, z-score, and phase difference across all channels at the
-    # carrier channel's dominant frequency bin (`carrier_index`), while keeping each
-    # channel's independent dominant bin in `argmaxes` / `frequencies` below.
+    # Lock amplitude, SNR, and phase queries across all channels to the carrier channel's
+    # dominant frequency bin (`carrier_index`), while keeping each channel's own peak bin in `argmaxes`
     query_image = argmaxes.unsqueeze(0).clone().contiguous()
     carrier_argmax = query_image[:, carrier_index : carrier_index + 1, :, :].clone()
     non_carrier_mask = torch.ones(num_channels, dtype=torch.bool)
     non_carrier_mask[carrier_index] = False
     query_image[:, non_carrier_mask, :, :] = carrier_argmax.expand(
-        -1, non_carrier_mask.sum().item(), -1, -1
+        -1, int(non_carrier_mask.sum().item()), -1, -1
     )
     query_image = query_image + cutoff_frequency_bin
 
     adjusted_argmaxes = argmaxes + cutoff_frequency_bin
 
-    # Optional log-parabolic sub-bin interpolation + CFAR background-excluded z-score on precomputed FFT tensors
+    # Sub-bin log-parabolic peak refinement and peak-excluded CFAR background Z-score on precomputed FFT cubes
     subbin_all = None
     cfar_z_locked = None
     if vocoder:
@@ -810,11 +839,12 @@ def query_fft_features(
         delta_p = torch.where(can_interp, 0.5 * (a_log - g_log) / denom, torch.zeros_like(denom)).clamp(-0.5, 0.5)
         subbin_all = pk_idx.float() + delta_p
 
-        if "z_score" in fft_features_to_process:
+        if "z_score" in fft_features_list:
+            # Exclude neighboring main-lobe and 2nd-harmonic bins so strong oscillations do not bias background noise upward
             bg_start = max(1, cutoff_frequency_bin) if (F_tot - max(1, cutoff_frequency_bin)) >= 8 else 1
             pos_mag = amp_src[bg_start:]
             bins_p = torch.arange(bg_start, F_tot, device=amp_src.device).view(-1, 1, 1, 1)
-            car_pk_4d = query_image  # (1, C, H, W)
+            car_pk_4d = query_image  # (1, C, Y, X)
             bm = ((bins_p - car_pk_4d).abs() > main_lobe_exclusion_bins) & ((bins_p - 2 * car_pk_4d).abs() > 1)
             cnt = bm.float().sum(dim=0)
             bm = torch.where(cnt.unsqueeze(0) >= 2.0, bm, bins_p != car_pk_4d)
@@ -824,24 +854,24 @@ def query_fft_features(
             lk_mag = torch.gather(amp_src, 0, query_image).squeeze(0)
             cfar_z_locked = (lk_mag - mu) / (sd + 1e-8)
 
-    queried_features = {}
+    queried_features: dict[str, Any] = {}
 
-    if ("full_amplitude" in fft_features_to_process or want_lock_in or "carrier_weighted_amp" in fft_features_to_process) and "full_amplitude" in fft_features:
+    if ("full_amplitude" in fft_features_list or want_lock_in or "carrier_weighted_amp" in fft_features_list) and "full_amplitude" in fft_features:
         queried_features["queried_amplitude"] = torch.gather(
             fft_features["full_amplitude"], 0, query_image
         ).squeeze(0)
-        if "carrier_weighted_amp" in fft_features_to_process:
+        if "carrier_weighted_amp" in fft_features_list:
             queried_features["carrier_weighted_amp"] = queried_features["queried_amplitude"]
 
     if (
-        "normalized_amplitude" in fft_features_to_process
+        "normalized_amplitude" in fft_features_list
         and "normalized_amplitude" in fft_features
     ):
         queried_features["queried_normalized_amplitude"] = torch.gather(
             fft_features["normalized_amplitude"], 0, query_image
         ).squeeze(0)
 
-    if "z_score" in fft_features_to_process:
+    if "z_score" in fft_features_list:
         if cfar_z_locked is not None:
             queried_features["queried_z_score"] = cfar_z_locked
         elif "z_score" in fft_features:
@@ -849,9 +879,10 @@ def query_fft_features(
                 fft_features["z_score"], 0, query_image
             ).squeeze(0)
 
+    # Compute cross-channel phase lag relative to the carrier channel and correct for sequential turret acquisition delays
     delays_compensated = False
     queried_pd_signed = None
-    if ("phase" in fft_features_to_process or want_lock_in) and "phase" in fft_features:
+    if ("phase" in fft_features_list or want_lock_in) and "phase" in fft_features:
         phase_raw = fft_features["phase"]
         phase_diff = phase_raw - phase_raw[:, carrier_index, :, :].unsqueeze(1)
         queried_pd = torch.gather(phase_diff, 0, query_image).squeeze(0)
@@ -888,6 +919,7 @@ def query_fft_features(
         queried_pd_signed = queried_pd
         queried_features["queried_phase_difference"] = (queried_pd % (2 * torch.pi)).abs()
 
+    # Project carrier-locked amplitude and phase offset into signed Cartesian lock-in maps (X = A*cos(dphi), Y = A*sin(dphi))
     if want_lock_in and "queried_amplitude" in queried_features and queried_pd_signed is not None:
         from ..spectral import project_lock_in_phasor
 
@@ -901,7 +933,7 @@ def query_fft_features(
         queried_features["lock_in"] = li_val
         queried_features["lock_in_phase"] = torch.atan2(li_y, li_x)
 
-        # Off-carrier pixelwise 1D lock-in noise floor sigma_1d
+        # Estimate off-carrier pixelwise 1D lock-in noise floor sigma_1d from background bins
         amp_src_li = fft_features.get("full_amplitude", fft_features[peak_method]).float()
         F_tot_li = int(amp_src_li.shape[0])
         bg_s = max(1, cutoff_frequency_bin) if (F_tot_li - max(1, cutoff_frequency_bin)) >= 8 else 1
@@ -921,6 +953,7 @@ def query_fft_features(
 
     queried_features["argmaxes"] = adjusted_argmaxes
 
+    # Map integer or sub-bin peak indices into physical oscillation frequencies (Hz and mHz)
     if eff_sampling is not None:
         fs = float(eff_sampling["fs"])
         N = int(eff_sampling["N"])
@@ -931,7 +964,7 @@ def query_fft_features(
             queried_features["frequencies"] = freqs[adjusted_argmaxes]
         queried_features["frequencies_mhz"] = queried_features["frequencies"] * 1000.0
 
-    out_attrs = {
+    out_attrs: dict[str, Any] = {
         "cutoff_frequency_bin": int(cutoff_frequency_bin),
         "carrier_index": int(carrier_index),
         "peak_method": peak_method,

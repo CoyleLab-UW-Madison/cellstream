@@ -1,7 +1,8 @@
 """
 cellstream.workflows.templates
 
-Declarative TOML presets mapping Coyle Lab analysis patterns directly to concise configs.
+Declarative TOML presets mapping multi-channel and volumetric live-cell
+oscillation assays directly to concise pipeline configurations.
 """
 
 from __future__ import annotations

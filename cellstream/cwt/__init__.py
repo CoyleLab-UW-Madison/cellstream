@@ -1,8 +1,12 @@
 """
 cellstream.cwt
 
-Continuous Wavelet Transform (CWT) processing and single-cell feature extraction.
+Continuous Wavelet Transform (CWT) time-frequency decomposition, carrier-locked
+multi-channel block streaming, and single-cell trajectory extraction for live-cell
+and volumetric microscopy movies.
 """
+
+from __future__ import annotations
 
 from .engine import (
     CellStreamCWT,

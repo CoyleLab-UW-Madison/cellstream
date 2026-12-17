@@ -318,7 +318,9 @@ def _rag_merge_isofreq_2d(
         else (float(np.nanpercentile(i_arr, 10.0)) if (has_int and i_arr is not None) else 0.0)
     )
 
-    def _collect_pairs(label_img: np.ndarray):
+    def _collect_pairs(
+        label_img: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         eh = (label_img[:, 1:] != label_img[:, :-1]) & (label_img[:, 1:] > 0) & (label_img[:, :-1] > 0)
         ev = (label_img[1:, :] != label_img[:-1, :]) & (label_img[1:, :] > 0) & (label_img[:-1, :] > 0)
         pa = np.concatenate([label_img[:, :-1][eh], label_img[:-1, :][ev]])
@@ -662,7 +664,8 @@ def segment_isofreq_objects(
                     next_new += 1
         lbl = refined
 
-    # Per-object enclosed hollow-nucleus filling (before final min_area_px filter!)
+    # Per-object enclosed hollow-nucleus filling (applied before final min_area_px filtering
+    # so cortical/perinuclear oscillatory rings include their non-oscillating nuclear interior).
     if fill_holes and lbl.max() > 0:
         slices = ndi.find_objects(lbl)
         hole_min_a = max(6, min_a // 3)
@@ -1031,7 +1034,7 @@ def segment_fm_barcodes_timeseries(
     window_mode: str = "hann",
     device: Optional[str] = None,
     return_maps: bool = True,
-    **seg_kwargs,
+    **seg_kwargs: Any,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
     Generate time-resolved FM-barcode segmentation masks `(N_win, Y, X)` (or

@@ -736,6 +736,7 @@ class CellStreamCWT(nn.Module):
             self.register_buffer("freqs_hz", torch.from_numpy(f_np))
 
     def resolve_scales(self, n_samples: int) -> np.ndarray:
+        """Resolve the 1D float32 wavelet scale grid for a trace of length `n_samples`."""
         if self._scales_preset is not None:
             return process_scales(
                 self._scales_preset,
@@ -754,7 +755,11 @@ class CellStreamCWT(nn.Module):
         rpadded: bool = False,
     ) -> torch.Tensor:
         """
-        Compute CWT of real input tensor `x` of shape `(..., T)` -> `(..., n_scales, T)`.
+        Compute the Continuous Wavelet Transform of real fluorescence traces `x`
+        of shape `(..., T)` -> `(..., n_scales, T)`.
+
+        For `output="complex"`, `|Wx|` measures instantaneous oscillation amplitude
+        and `angle(Wx)` (in `[-pi, pi]` radians) tracks instantaneous cycle phase.
         """
         if x.ndim < 1 or x.shape[-1] < 2:
             raise ValueError(f"Expected input shape `(..., T)` with T >= 2; got {tuple(x.shape)}")
@@ -814,14 +819,18 @@ class CellStreamCWT(nn.Module):
             wx_full = wx_buf[:b_len]
 
             if psih_full is None:
+                # Analytic wavelets vanish at negative frequencies: multiply half-spectrum rfft
+                # and invert via complex ifft to obtain the complex analytic wavelet response Wx.
                 xh = torch.fft.rfft(xp, n=n_fft, dim=-1)
                 torch.mul(xh.unsqueeze(1), psih_pos.unsqueeze(0), out=cur_spec[:, :, : xh.shape[-1]])
                 torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
             else:
+                # Wavelets with residual negative-frequency support require full-spectrum FFT convolution.
                 xh = torch.fft.fft(xp, n=n_fft, dim=-1)
                 torch.mul(xh.unsqueeze(1), psih_full.unsqueeze(0), out=cur_spec)
                 torch.fft.ifft(cur_spec, n=n_fft, dim=-1, out=wx_full)
 
+            # Trim symmetric boundary padding so output frames align 1:1 with input movie frames.
             wx = wx_full if rpadded else wx_full[..., pad_left : pad_left + n_samples]
 
             if output == "magnitude":

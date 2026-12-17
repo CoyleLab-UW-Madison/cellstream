@@ -1,20 +1,25 @@
 """
 cellstream.cli
 
-Command Line Interface entry point for cellstream.
+Command-line interface entry point for running declarative microscopy pipelines,
+inspecting acquisition metadata, generating workflow templates, and serving MCP tools.
 """
+
+from __future__ import annotations
 
 import argparse
 import sys
 
 
 def _get_version() -> str:
+    """Return the installed cellstream package version string."""
     from . import __version__
 
     return __version__
 
 
-def main():
+def main() -> None:
+    """Parse command-line arguments and dispatch the requested cellstream subcommand."""
     parser = argparse.ArgumentParser(
         prog="cellstream",
         description="cellstream: PyTorch-accelerated single-cell signal processing tools",
@@ -95,6 +100,7 @@ def main():
 
     args = parser.parse_args()
 
+    # Dispatch subcommand handlers with lazy imports to keep CLI startup lightweight
     if args.command == "run":
         from .runner import run_pipeline
 
@@ -116,6 +122,7 @@ def main():
             print(f"Path not found: {target}", file=sys.stderr)
             sys.exit(1)
 
+        # Build a tabular manifest for image folders, or print header metadata for a single dataset
         if target.is_dir() and target.suffix.lower() != ".zarr":
             df = build_folder_manifest(target, output_path=args.output)
             print(f"Manifested {len(df)} dataset(s) under {target}")

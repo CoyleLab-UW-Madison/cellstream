@@ -1,21 +1,36 @@
 """
 cellstream.phase.utils
 
-Phase analysis utilities: winding number (topological charge) computation
-and unified phase-field feature generation (defects, velocity, FTLE).
+Phase-field analysis utilities: topological winding-number (spiral defect charge)
+detection and unified phase-kinematic feature generation (velocity, wavenumber,
+forward/backward FTLE ridges, and particle streamlines).
 """
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
-def winding_number(phase_img, n=5, mode="replicate", row_blocks=1, device='cpu', disable_tqdm=False):
+
+def winding_number(
+    phase_img: torch.Tensor,
+    n: int = 5,
+    mode: str = "replicate",
+    row_blocks: Union[int, str] = 1,
+    device: Union[str, torch.device] = "cpu",
+    disable_tqdm: bool = False,
+) -> torch.Tensor:
     """
     Compute the topological winding number (charge) around each pixel's `n x n`
-    clockwise perimeter:
+    clockwise perimeter on a `(Y, X)`, `(T, Y, X)`, or `(..., Y, X)` phase tensor
+    (in radians):
         $W = \\frac{1}{2\\pi} \\oint \\mathrm{wrap}(\\Delta\\phi)$
     Spiral wave cores (phase singularities) appear as integer $+1$ or $-1$
     topological charges, whereas smooth traveling plane waves evaluate to $0$.
+    Returns a tensor of the exact same shape as `phase_img`.
     """
     assert n % 2 == 1, "Window size n must be odd"
     pad = n // 2
@@ -106,18 +121,18 @@ PHASE_FEATURES = [
 
 def generate_phase_features(
     phase: torch.Tensor,
-    mask: torch.Tensor = None,
-    device: str = None,
+    mask: Optional[torch.Tensor] = None,
+    device: Optional[str] = None,
     ftle_integration_time: int = 20,
     smooth_sigma: float = 1.0,
     defect_window_size: int = 5,
-    phase_features_to_process: list = None,
+    phase_features_to_process: Optional[Sequence[str]] = None,
     stream_particles: int = 20000,
     stream_decay: float = 0.85,
     stream_inject_rate: float = 0.05,
     use_mask: bool = True,
-    **kwargs
-):
+    **kwargs: Any,
+) -> Dict[str, Any]:
     """
     Generate all relevant features from a phase field (defects, velocity, FTLE).
     

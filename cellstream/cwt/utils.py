@@ -21,19 +21,25 @@ cross-channel amplitude, z-score, and phase difference (`[0, 2*pi)` radians)
 are measured at a matched instantaneous frequency.
 """
 
-import logging
-logger = logging.getLogger(__name__)
-import warnings
-import numpy as np
-from tqdm.auto import tqdm
-import torch
+from __future__ import annotations
 
-from ..utils import downsample, normalize_dims, normalize_histogram as norm_hist
+import logging
+import warnings
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+from tqdm.auto import tqdm
+
 from ..analysis import extract_single_cell_data
+from ..utils import downsample, normalize_dims, normalize_histogram as norm_hist
 from .engine import cwt_subband_and_stats, p2up, process_scales, scale_to_freq
+
+logger = logging.getLogger(__name__)
 
 
 def _select_cwt_device(use_gpu: bool, fallback_device: torch.device) -> torch.device:
+    """Resolve the execution device (`cuda`, `mps`, or `fallback_device`) for block CWT evaluation."""
     if not use_gpu:
         return fallback_device
     if torch.cuda.is_available():
@@ -44,31 +50,49 @@ def _select_cwt_device(use_gpu: bool, fallback_device: torch.device) -> torch.de
 
 
 def query_cwt_block(
-    data,
-    min_scale=80,
-    max_scale=180,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    carrier_channel=None,
-    channel_outputs=None,
-    use_gpu=False,
-    bank_method="max_pool",
-    sampling=None,
-    freqs_lookup=None,
-    freq_unit="hz",
-    **cwt_kwargs,
-):
+    data: torch.Tensor,
+    min_scale: int = 80,
+    max_scale: int = 180,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    carrier_channel: Optional[int] = None,
+    channel_outputs: Optional[Dict[int, Sequence[str]]] = None,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    sampling: Optional[Dict[str, Any]] = None,
+    freqs_lookup: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    freq_unit: str = "hz",
+    **cwt_kwargs: Any,
+) -> Dict[int, Dict[str, torch.Tensor]]:
     """
-    Process a block of data using the pure-PyTorch CWT engine with selective outputs.
+    Evaluate Continuous Wavelet Transform features and optional carrier-locked
+    demodulation on a block of pixel fluorescence traces.
+
     Args:
-        data: Input tensor of shape (N, C, T) where N=number of pixels, T=timepoints
-        bank_method: describes how filterbanks will be constructed from the carrier signal
-                'max_pool' -> applies adaptive max pooling to collapse the scales down to num_filter_banks
-                'sort' -> take the top num_filter_banks amplitude peaks
-        freq_unit: ``"hz"`` (default) or ``"mhz"``.
-        **cwt_kwargs: Wavelet/scale options (`wavelet`, `scales`, `nv`, `l1_norm`, `padtype`, `batch_chunk`).
+        data: Pixel trace tensor of shape `(N, C, T)` (`N` pixels, `C` channels, `T` frames).
+        min_scale: Lower CWT scale index bounding the biological frequency passband.
+        max_scale: Upper CWT scale index bounding the biological frequency passband.
+        num_filter_banks: Number of dominant oscillatory subband ridges to extract.
+        normalize_amplitudes: Divide subband amplitude by total broadband CWT amplitude.
+        carrier_channel: Optional reference oscillator channel index (`0..C-1`) used
+            to lock instantaneous scale and phase across all other channels.
+        channel_outputs: Mapping `{channel_idx: [feature_names, ...]}` requesting any of
+            `"amp"`, `"freq"`, `"phase"` (`[-pi, pi]` rad), `"phase_difference"` (`[0, 2*pi)` rad),
+            `"z_score"`, `"normalized_amp"`, `"lock_in"`, `"lock_in_phase"`, `"lock_in_x"`, `"lock_in_y"`.
+        use_gpu: Evaluate FFT filter banks on CUDA or Apple MPS when available.
+        bank_method: Ridge selection policy across `[min_scale, max_scale]`:
+            `"max_pool"` partitions scales into `num_filter_banks` subbands;
+            `"sort"` selects the top `num_filter_banks` amplitude peaks globally.
+        sampling: Optional timing dictionary `{"fs": fs_hz, "N": n_frames}` for physical
+            frequency conversion (`Hz` or `mHz`) and sequential channel-delay compensation (`s`).
+        freqs_lookup: Optional precomputed 1D scale-to-frequency lookup table.
+        freq_unit: Physical frequency unit when `sampling` is provided (`"hz"` or `"mhz"`).
+        **cwt_kwargs: Wavelet and lock-in parameters (`wavelet`, `scales`, `nv`, `l1_norm`,
+            `padtype`, `batch_chunk`, `phase_mode`, `lock_in_smooth_frames`, `phase_offset_deg`).
+
     Returns:
-        Dictionary of requested outputs
+        Nested dictionary `{channel_idx: {feature_name: tensor}}` where each feature tensor
+        has shape `(N, num_filter_banks, T)` on CPU.
     """
     cwt_kwargs.pop("show_progress", None)
 
@@ -107,7 +131,16 @@ def query_cwt_block(
         if ch not in channels_to_compute:
             channels_to_compute.append(ch)
 
-    def _compute_channel_subband(channel):
+    def _compute_channel_subband(
+        channel: int,
+    ) -> Tuple[
+        torch.Tensor,
+        np.ndarray,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]:
+        """Evaluate the complex CWT subband `[min_scale, max_scale]` and optional broadband stats for `channel`."""
         nonlocal target_device
         returns_ch = channel_outputs.get(channel, ())
         need_power_sum = bool(
@@ -152,8 +185,10 @@ def query_cwt_block(
                 )
             raise
 
-    def _extract_carrier(twx_sub):
-        """Return `(amp, scale_idx, phase)` at the dominant subband ridge(s); `scale_idx` indexes axis 1 of `twx_sub`."""
+    def _extract_carrier(
+        twx_sub: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Locate `(amp, scale_idx, phase)` along the dominant oscillatory ridge(s) of `twx_sub`."""
         amp = twx_sub.abs()
         k_banks = max(1, min(int(num_filter_banks), amp.shape[1]))
         if bank_method == "max_pool":
@@ -213,6 +248,8 @@ def query_cwt_block(
                 fl = freqs_lookup_tensor.to(ch_carrier_freq.device)
                 ch_carrier_freq_converted = fl[ch_carrier_freq + scale_offset]
 
+            # Sample this channel's complex CWT at the exact instantaneous scale ridge
+            # selected by the carrier channel (carrier-locked demodulation).
             twx_sel = torch.gather(twx_sub, 1, ch_carrier_freq)
 
             lock_in_tokens = ("lock_in", "lock_in_phase", "lock_in_x", "lock_in_y")
@@ -239,6 +276,8 @@ def query_cwt_block(
             if "phase" in returns:
                 results[channel]["phase"] = ch_ph[:, :num_filter_banks, :].cpu()
 
+            # Subtract sequential multi-channel camera/filter-wheel delay so hardware acquisition
+            # offset does not masquerade as a biological signaling phase lag.
             rel_delay_s = 0.0
             if (
                 carrier_channel is not None
@@ -281,6 +320,8 @@ def query_cwt_block(
                             freq_hz_sel = freq_hz_sel * 1e-3
                         dphi = dphi - (2.0 * torch.pi * eff_offset_sec) * freq_hz_sel
 
+                # Project carrier-locked amplitude onto in-phase (cos) and quadrature (sin) axes
+                # relative to the carrier wave so random-phase shot noise cancels upon spatial/temporal averaging.
                 amp_b = ch_p[:, :num_filter_banks, :]
                 lx = amp_b * torch.cos(dphi)
                 ly = amp_b * torch.sin(dphi)
@@ -329,16 +370,17 @@ def query_cwt_block(
     return results
 
 def _infer_blocks(
-    img_shape,
-    use_gpu,
-    channel_outputs,
-    buffer_fraction=0.5,
-    min_scale=None,
-    max_scale=None,
-    **cwt_kwargs,
-):
+    img_shape: Sequence[int],
+    use_gpu: bool,
+    channel_outputs: Dict[int, Sequence[str]],
+    buffer_fraction: float = 0.5,
+    min_scale: Optional[int] = None,
+    max_scale: Optional[int] = None,
+    **cwt_kwargs: Any,
+) -> int:
     """
-    Infers the number of blocks to use for processing based on available memory.
+    Estimate the number of spatial pixel blocks required to evaluate CWT features
+    within `buffer_fraction` of available GPU VRAM or system RAM.
     """
     T, C, X, Y = img_shape
     total_pixels = X * Y
@@ -391,8 +433,15 @@ def _infer_blocks(
     num_blocks = max(1.0, total_pixels / (max_pixels_in_block + 1e-9))
     return int(np.ceil(num_blocks))
 
-def _resolve_temporal_segments(src, split_at=None, segments=None):
-    """Resolve `split_at` / `segments` into a clean sorted list of `(i0, i1)` intervals, or None."""
+def _resolve_temporal_segments(
+    src: Union[np.ndarray, torch.Tensor],
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+) -> Optional[List[Tuple[int, int]]]:
+    """
+    Resolve `split_at` (frame index, sequence of cut frames, or `'auto'` perturbation-gap
+    detector) or explicit `segments` into sorted `(start_frame, end_frame)` intervals.
+    """
     T = int(src.shape[0])
     if segments is not None:
         clean = []
@@ -433,39 +482,70 @@ def _resolve_temporal_segments(src, split_at=None, segments=None):
 
 
 def generate_cwt_image_cellstreams(
-    img,
-    min_scale=80,
-    max_scale=180,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    blocks=10,
-    use_gpu=False,
-    bank_method="max_pool",
-    downsample_by=None,
-    normalize_histogram=True,
-    mean_center=False,
-    carrier_channel=None,
-    channel_names=None,
-    channel_outputs=None,
-    sampling=None,
-    return_timeseries=False,
-    temporal_stride=1,
-    detrend_window=None,
-    freq_unit="hz",
-    split_at=None,
-    segments=None,
-    **cwt_kwargs,
-):
+    img: Any,
+    min_scale: int = 80,
+    max_scale: int = 180,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    blocks: Union[int, str] = 10,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    downsample_by: Optional[float] = None,
+    normalize_histogram: bool = True,
+    mean_center: bool = False,
+    carrier_channel: Optional[int] = None,
+    channel_names: Optional[Union[str, Sequence[str]]] = None,
+    channel_outputs: Optional[Dict[int, Sequence[str]]] = None,
+    sampling: Optional[Dict[str, Any]] = None,
+    return_timeseries: bool = False,
+    temporal_stride: int = 1,
+    detrend_window: Optional[int] = None,
+    freq_unit: str = "hz",
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+    **cwt_kwargs: Any,
+) -> Dict[Union[int, str], Any]:
     """
-    Process a `(T, Y, X)` or `(T, C, Y, X)` movie in memory-bounded pixel blocks
-    and assemble full-frame CWT feature tensors `(T, num_filter_banks, Y, X)`.
+    Process a `(T, Y, X)`, `(T, C, Y, X)`, or `(T, Z, C, Y, X)` microscopy movie in
+    memory-bounded pixel blocks and assemble full-frame CWT feature tensors of shape
+    `(T, num_filter_banks, Y, X)`.
+
+    Supports physical passband selection via `min_freq_mhz` / `max_freq_mhz` (in `mHz`),
+    sequential multi-channel exposure delay compensation (`s`), photobleaching removal
+    via `detrend_window` (frames), and seam-safe piecewise CWT evaluation across
+    drug-addition or optogenetic-stimulation boundaries (`split_at` / `segments`) so
+    long wavelet envelopes never bleed across experimental transitions.
 
     Args:
-        img: Input array or tensor of shape `(T, Y, X)` or `(T, C, Y, X)`.
-        return_timeseries: If True, includes the preprocessed timeseries in the output dictionary.
-        **cwt_kwargs: Wavelet/scale options (`wavelet`, `scales`, `nv`, `l1_norm`, `padtype`, `batch_chunk`).
+        img: Input array, tensor, or lazy `ImageStream` of shape `(T, Y, X)`,
+            `(T, C, Y, X)`, or `(T, Z, C, Y, X)` (reduced along `Z` via `z_policy`).
+        min_scale: Lower CWT scale index (overridden when `min_freq_mhz` / `max_freq_mhz` is given).
+        max_scale: Upper CWT scale index (overridden when `min_freq_mhz` / `max_freq_mhz` is given).
+        num_filter_banks: Number of dominant oscillatory ridges extracted per pixel.
+        normalize_amplitudes: Normalize subband amplitude by broadband CWT power sum.
+        blocks: Number of spatial pixel chunks (`int` or `"auto"` memory-adaptive sizing).
+        use_gpu: Run FFT filter banks on CUDA or Apple MPS when available.
+        bank_method: Ridge extraction strategy (`"max_pool"` or `"sort"`).
+        downsample_by: Optional spatial downsampling factor applied before CWT.
+        normalize_histogram: Z-score each frame's spatial intensity distribution before CWT.
+        mean_center: Subtract each pixel's temporal mean intensity before CWT.
+        carrier_channel: Optional reference channel index used for carrier-locked demodulation.
+        channel_names: Optional list of channel names (or `"auto"` from acquisition metadata).
+        channel_outputs: Mapping `{channel_idx: [feature_names, ...]}`.
+        sampling: Optional timing dictionary `{"fs": fs_hz, "N": n_frames}`.
+        return_timeseries: Include `"timeseries"` (`(T, C, Y, X)`) in the returned dictionary.
+        temporal_stride: Subsample every `temporal_stride`-th frame prior to CWT.
+        detrend_window: Optional moving-average window length (frames) subtracted per pixel
+            to remove slow photobleaching or baseline drift.
+        freq_unit: Physical unit for `"freq"` output (`"hz"` or `"mhz"`).
+        split_at: Optional cut frame(s) or `"auto"` gap detector for seam-safe piecewise CWT.
+        segments: Optional explicit list of `(start_frame, end_frame)` intervals for piecewise CWT.
+        **cwt_kwargs: Additional wavelet, metadata, and lock-in parameters (`min_freq_mhz`,
+            `max_freq_mhz`, `dt_s`, `z_policy`, `wavelet`, `nv`, `phase_mode`, `phase_offset_deg`).
+
     Returns:
-        Dictionary of requested channel outputs as tensors, plus `"_attrs"` provenance metadata.
+        Dictionary mapping each channel key to `{feature_name: tensor}` of shape
+        `(T, num_filter_banks, Y, X)`, plus `"_attrs"` provenance metadata.
     """
     cwt_kwargs.pop("show_progress", None)
 
@@ -553,7 +633,8 @@ def generate_cwt_image_cellstreams(
         resolved_meta.sizes["Y"] = int(src.shape[2])
         resolved_meta.sizes["X"] = int(src.shape[3])
 
-    # --- Optional seam-safe piecewise CWT across `split_at` / `segments` ---
+    # Seam-safe piecewise CWT across `split_at` / `segments`: evaluate each clean pre/post
+    # interval independently so wavelet tails never bleed across drug-addition or stimulus seams.
     resolved_segs = _resolve_temporal_segments(src, split_at=split_at, segments=segments)
     if resolved_segs is not None and (len(resolved_segs) > 1 or resolved_segs[0] != (0, int(src.shape[0]))):
         T_full, C_full, H_full, W_full = int(src.shape[0]), int(src.shape[1]), int(src.shape[2]), int(src.shape[3])
@@ -899,18 +980,18 @@ def generate_cwt_image_cellstreams(
 
 
 def extract_cwt_cellstreams(
-    features,
-    track_masks,
-    nan_for_missing=False,
-    time_chunk_size=64,
-    weights=None,
-    circular=False,
-    circular_wrap="signed",
-):
+    features: Union[np.ndarray, torch.Tensor],
+    track_masks: Union[np.ndarray, torch.Tensor],
+    nan_for_missing: bool = False,
+    time_chunk_size: Optional[int] = 64,
+    weights: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    circular: bool = False,
+    circular_wrap: str = "signed",
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Aggregate per-pixel CWT feature movies `(T, B, Y, X)` into single-cell trajectories
-    `(num_masks, B, T)` of spatial mean and standard deviation using 2D static or 3D
-    tracked label masks (label `0` corresponds to background).
+    `(num_masks, B, T)` of spatial mean and standard deviation using 2D static `(Y, X)`
+    or 3D tracked `(T, Y, X)` integer label masks (label `0` corresponds to background).
 
     Parameters
     ----------
@@ -957,7 +1038,11 @@ def extract_cwt_cellstreams(
     num_masks = int(track_masks.max().item()) + 1
     empty_fill = float("nan") if nan_for_missing else 0.0
 
-    def _agg_slice(f_sl, w_sl, m_sl):
+    def _agg_slice(
+        f_sl: torch.Tensor,
+        w_sl: Optional[torch.Tensor],
+        m_sl: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if circular:
             return scatter_circular_mean_std(
                 f_sl, m_sl, weights=w_sl, dim=-1, dim_size=num_masks, wrap=circular_wrap, empty_fill=empty_fill
@@ -992,17 +1077,17 @@ def extract_cwt_cellstreams(
 
 
 def extract_lock_in_cellstreams(
-    lock_in_x,
-    lock_in_y,
-    track_masks,
-    carrier_amp=None,
-    phase_mode="dual_phase",
-    phase_offset_deg=0.0,
-    spatial_weight="carrier",
-    lock_in_smooth_frames=5,
-    nan_for_missing=False,
-    time_chunk_size=64,
-):
+    lock_in_x: Union[np.ndarray, torch.Tensor],
+    lock_in_y: Union[np.ndarray, torch.Tensor],
+    track_masks: Union[np.ndarray, torch.Tensor],
+    carrier_amp: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
+    spatial_weight: str = "carrier",
+    lock_in_smooth_frames: int = 5,
+    nan_for_missing: bool = False,
+    time_chunk_size: Optional[int] = 64,
+) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
     """
     Compute single-cell Carrier-Weighted Spatial Lock-In trajectories `(num_masks, B, T)`
     from pixelwise Cartesian lock-in components `(lock_in_x, lock_in_y)`.

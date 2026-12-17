@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -71,9 +71,9 @@ def _crop_and_pool_ext_mask_3d(
 
 
 def run_volumetric_3d_workflow(
-    images_directory,
-    masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     carrier_channel: int = 0,
     responder_channel: Optional[int] = 1,
     min_freq_mhz: float = 12.0,
@@ -107,7 +107,7 @@ def run_volumetric_3d_workflow(
     max_grid_size: int = 160,
     dataframe_output_path: Optional[str] = None,
     device: Optional[str] = None,
-    **kwargs,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """
     Execute the end-to-end 3D volumetric processing, restoration, spectral barcode,

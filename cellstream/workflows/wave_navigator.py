@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -62,6 +62,9 @@ def compute_coupled_limit_cycle_isochrons(
             "fulcrum_amp": np.full(nb, np.nan),
         }
 
+    # Parameterize slow limit-cycle progression angle `phi in [0, 2*pi)` in standardized
+    # nuclear (amplitude, frequency) state space so paired cytoplasmic trajectories can be
+    # averaged at matched isochronal phases.
     da = (na[valid] - np.mean(na[valid])) / max(float(np.std(na[valid])), 1e-6)
     df_z = (nf[valid] - np.mean(nf[valid])) / max(float(np.std(nf[valid])), 1e-6)
     phi = np.mod(np.arctan2(df_z, da), 2.0 * math.pi)
@@ -204,10 +207,10 @@ def _agg_region_scalar(arr_2d: np.ndarray, lbl_2d: np.ndarray, cid: int, z_mask:
 
 
 def run_wave_navigator_workflow(
-    images_directory,
-    masks_directory=None,
-    whole_cell_masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    whole_cell_masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     carrier_channel: int = 0,
     secondary_channel: Optional[int] = None,
     window_s: float = 720.0,

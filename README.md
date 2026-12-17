@@ -79,16 +79,14 @@ For interactive browsing and pixel-level diagnostics, pair `cellstream` with the
 ### Headless Batch Processing
 For compute servers and containerized jobs, use the included `Dockerfile` (`CELLSTREAM_BRANCH=cellstream2`) to run `cellstream` headlessly with CUDA acceleration.
 
-### Manual Installation
-Install [PyTorch](https://pytorch.org/) for your system (CUDA, Apple Silicon MPS, or CPU), then install `cellstream` from the `cellstream2` branch:
+### Pip Installation
+`cellstream` runs entirely on standard prebuilt Python and PyTorch wheels (no custom C++/CUDA compilation required). Install [PyTorch](https://pytorch.org/) for your platform (CUDA, Apple Silicon MPS, or CPU) if you need a specific GPU wheel, then install `cellstream` directly with `pip`:
 
 ```bash
 pip install git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2
-# Or with optional registration (pystackreg), profiling (psutil), and napari extras:
-pip install "cellstream[all] @ git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2"
 ```
 
-And for the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin:
+For interactive visualization, install the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin:
 
 ```bash
 pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2

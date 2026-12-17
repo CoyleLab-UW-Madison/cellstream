@@ -555,6 +555,8 @@ def _estimate_nd2_exposure_delays_s(
     is_scmos_cam = any(tok in cam_lo for tok in _SCMOS_CAMERA_KEYWORDS)
     n_pix = max(0, int(height_px)) * max(0, int(width_px))
 
+    # Model sequential camera exposure + sensor readout blocks across triggered multi-channel
+    # planes (accounting for dual-tap sCMOS readout speed) to locate each channel's exposure midpoint.
     midpoints_s: List[float] = []
     t_cursor = 0.0
     for p in planes:
@@ -1501,7 +1503,7 @@ def build_folder_manifest(
     extensions: Tuple[str, ...] = (".nd2", ".tif", ".tiff", ".zarr"),
     output_path: Optional[Union[str, Path]] = None,
     dataframe_output_path: Optional[Union[str, Path]] = None,
-    **kwargs,
+    **kwargs: Any,
 ) -> pd.DataFrame:
     """
     Build a read-only acquisition manifest DataFrame across a microscopy directory without loading pixel volumes.

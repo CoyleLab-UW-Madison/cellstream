@@ -1,7 +1,10 @@
 """
 cellstream.io
 
-Loading and saving images, masks, Zarr stores, and memory-bounded streaming readers.
+Memory-bounded microscopy I/O for live-cell and volumetric time-series datasets
+(`.nd2`, `.tif`/`.tiff`, light-sheet SPIM sequences, and Zarr v2/v3 stores),
+preserving physical timing (`dt_s`, `fs_hz`), voxel calibration (`µm`), channel
+names, and sequential exposure delays (`s`).
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import nd2
 import numpy as np
@@ -179,10 +182,11 @@ def _axes_to_tzcyx_np(arr: np.ndarray, axes: str) -> np.ndarray:
 
 class MovieStream:
     """
-    Metadata-aware bounded-memory streaming reader for `.nd2`, `.tif`/`.tiff`, and `.zarr`.
+    Metadata-aware bounded-memory streaming reader for `.nd2`, `.tif`/`.tiff`,
+    SPIM folders, and `.zarr` time-series microscopy recordings.
     """
 
-    def __init__(self, path: Union[str, Path]):
+    def __init__(self, path: Union[str, Path]) -> None:
         self.path = Path(path)
         self.metadata = inspect_file_metadata(self.path)
         self._handle: Any = None
@@ -247,7 +251,7 @@ class MovieStream:
     def __enter__(self) -> "MovieStream":
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
     def plan(
@@ -399,7 +403,7 @@ class MovieStream:
         z_policy: str = "max",
         downsample_by: Optional[float] = None,
         focus_weights: Optional[torch.Tensor] = None,
-        **z_kwargs,
+        **z_kwargs: Any,
     ) -> torch.Tensor:
         """
         Read requested frames, apply `z_policy` inline, cast to `float32`, and optionally downsample.
@@ -469,7 +473,7 @@ class MovieStream:
         z_policy: str = "max",
         return_metadata: bool = False,
         max_ram_fraction: float = 0.75,
-        **z_kwargs,
+        **z_kwargs: Any,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
         """
         Load the full selected movie into a pre-allocated float32 tensor in bounded chunks.
@@ -540,7 +544,7 @@ class MovieStream:
         t_slice: Optional[slice] = None,
         t_stride: int = 1,
         prefetch: int = 2,
-        **z_kwargs,
+        **z_kwargs: Any,
     ) -> Iterator[Tuple[int, int, torch.Tensor]]:
         """
         Single-pass circular ring-buffer generator with threaded read prefetching.
@@ -662,8 +666,9 @@ class MovieStream:
         downsample_by: Optional[float] = None,
         z_policy: str = "max",
         prefer_shm: bool = True,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> Any:
+        """Convert this recording into a temporally contiguous Zarr store chunked along spatial tiles."""
         from .large_data import convert_to_t_chunked_zarr
 
         return convert_to_t_chunked_zarr(
@@ -693,7 +698,7 @@ class LazyMovieStream:
         channels: Optional[Sequence[int]] = None,
         cache_max_frames: int = 128,
         pixel_cache_max: int = 64,
-    ):
+    ) -> None:
         from collections import OrderedDict
         import threading
 
@@ -885,13 +890,13 @@ class LazyMovieStream:
             res = np.expand_dims(res, axis=min(pos, res.ndim))
         return np.asarray(res, dtype=self.dtype)
 
-    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+    def __array__(self, dtype: Any = None, copy: Optional[bool] = None) -> np.ndarray:
         arr = self._get_frames_batch(list(range(self._T)))
         if dtype is not None:
             return arr.astype(dtype, copy=False)
         return arr
 
-    def astype(self, dtype, copy: bool = True) -> np.ndarray:
+    def astype(self, dtype: Any, copy: bool = True) -> np.ndarray:
         """Materialize full stream cast to `dtype` (compat helper for ndarray callers)."""
         arr = self.__array__(dtype=dtype)
         return arr.copy() if copy else arr
@@ -911,7 +916,7 @@ class LazyMovieStream:
         row: int,
         col: int,
         z: Optional[int] = None,
-        progress_cb=None,
+        progress_cb: Optional[Callable[[int, int], Any]] = None,
     ) -> np.ndarray:
         """Read full-length `(T, C)` trace at pixel `(row, col)` with LRU caching."""
         r = int(np.clip(int(row), 0, self._Y - 1))
@@ -995,7 +1000,7 @@ class LazyMovieStream:
         x1: Optional[int] = None,
         downsample_by: Optional[float] = None,
         keep_dtype: bool = False,
-        progress_cb=None,
+        progress_cb: Optional[Callable[[int, int], Any]] = None,
     ) -> Union[torch.Tensor, np.ndarray]:
         """Materialize a spatio-temporal ROI slice into memory without doubling allocation."""
         ts0 = max(0, int(t_start))
@@ -1088,7 +1093,7 @@ def _safe_torch_from_numpy(arr_np: np.ndarray) -> torch.Tensor:
 class TorchZarrStore:
     """Wrapper around Zarr group or array (v2 or v3) to return Torch tensors."""
 
-    def __init__(self, path_or_zarr):
+    def __init__(self, path_or_zarr: Any) -> None:
         if hasattr(path_or_zarr, "attrs"):
             self._z = path_or_zarr
         else:
@@ -1097,7 +1102,7 @@ class TorchZarrStore:
         self._is_array = hasattr(self._z, "shape")
 
     @property
-    def attrs(self):
+    def attrs(self) -> Dict[str, Any]:
         """Returns the attributes of the Zarr store."""
         return dict(self._z.attrs)
 
@@ -1107,7 +1112,7 @@ class TorchZarrStore:
         acq = self._z.attrs.get("acquisition", None)
         return dict(acq) if isinstance(acq, dict) else None
 
-    def keys(self):
+    def keys(self) -> List[str]:
         """Returns the keys available in the Zarr store."""
         if not self._is_array:
             base_keys = list(self._z.keys())
@@ -1118,13 +1123,13 @@ class TorchZarrStore:
             base_keys.append("_attrs")
         return base_keys
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self.keys())
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.keys())
 
-    def __contains__(self, key):
+    def __contains__(self, key: Any) -> bool:
         return key in self.keys()
 
     def get_slice(self, key: str, slices: Any = slice(None)) -> torch.Tensor:
@@ -1140,7 +1145,7 @@ class TorchZarrStore:
             arr_np = np.asarray(self._z[slices])
         return _safe_torch_from_numpy(arr_np)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         if RICH_AVAILABLE:
             path_name = "Zarr Store"
             if hasattr(self._z, "store"):
@@ -1151,7 +1156,13 @@ class TorchZarrStore:
 
             tree = Tree(f"[bold red]TorchZarrStore[/bold red] ({path_name})")
 
-            def build_tree(z_obj, parent_tree, max_depth=2, current_depth=0, force_full=False):
+            def build_tree(
+                z_obj: Any,
+                parent_tree: Any,
+                max_depth: int = 2,
+                current_depth: int = 0,
+                force_full: bool = False,
+            ) -> None:
                 if current_depth > max_depth and not force_full:
                     parent_tree.add("[cyan]... (max depth reached)[/cyan]")
                     return
@@ -1188,7 +1199,7 @@ class TorchZarrStore:
             else:
                 return f"TorchZarrStore(shape={self._z.shape}, dtype={str(self._z.dtype)})"
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: Any) -> Any:
         if key == "_attrs" and len(self._z.attrs) > 0:
             return dict(self._z.attrs)
 
@@ -1215,31 +1226,32 @@ class TorchZarrStore:
             return _safe_torch_from_numpy(np.asarray(self._z[key]))
 
 
-def load_zarr(path):
-    """Open a Zarr store as a TorchZarrStore."""
+def load_zarr(path: Any) -> TorchZarrStore:
+    """Open a Zarr store or group as a `TorchZarrStore`."""
     return TorchZarrStore(path)
 
 
 def load_image(
-    filename,
-    downsample_by=None,
-    channels=None,
-    t_slice=None,
-    t_stride=1,
-    z_policy="max",
-    return_metadata=False,
-    max_ram_fraction=0.75,
-    **z_kwargs,
-):
+    filename: Union[str, os.PathLike],
+    downsample_by: Optional[float] = None,
+    channels: Optional[Sequence[int]] = None,
+    t_slice: Optional[slice] = None,
+    t_stride: int = 1,
+    z_policy: str = "max",
+    return_metadata: bool = False,
+    max_ram_fraction: float = 0.75,
+    **z_kwargs: Any,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
     Load image from `.tif`, `.tiff`, `.nd2`, SPIM directory, or `.zarr` in bounded
-    chunks and return a `CellStreamTensor` (`(T, C, Y, X)` float32 `torch.Tensor`
-    subclass carrying `.metadata` automatically).
+    chunks and return a `CellStreamTensor` (`(T, C, Y, X)` or `(T, Z, C, Y, X)` float32
+    `torch.Tensor` subclass carrying `.metadata` automatically).
 
     Passing the returned tensor directly into `cellstream` transforms (`generate_fft_features`,
     `generate_cwt_image_cellstreams`, `generate_stft_image_cellstreams`, `generate_vocoder_features`,
     `segment_fm_barcodes`, `register_wave_safe`, etc.) automatically supplies physical timing
-    (`dt_s`, `fs_hz`), voxel calibration (`voxel_um`), channel names, and channel delays.
+    (`dt_s` in `s`, `fs_hz` in `Hz`), voxel calibration (`voxel_um` in `µm`), channel names,
+    and sequential channel exposure delays (`s`).
     Setting `return_metadata=True` returns `(tensor, metadata_dict)` for backwards compatibility.
     """
     with open_stream(filename) as stream:
@@ -1256,15 +1268,16 @@ def load_image(
 
 
 def load_masks(
-    filename,
-    dtype="int64",
-    downsample_by=None,
-    t_slice=None,
-    t_stride=1,
-    z_policy="max",
-):
+    filename: Union[str, os.PathLike],
+    dtype: Union[str, np.dtype[Any], type] = "int64",
+    downsample_by: Optional[float] = None,
+    t_slice: Optional[slice] = None,
+    t_stride: int = 1,
+    z_policy: str = "max",
+) -> torch.Tensor:
     """
-    Load segmentation/tracking masks from `.tif`, `.tiff`, or `.nd2` and return as Torch tensor.
+    Load 2D static `(Y, X)` or 3D tracked `(T, Y, X)` integer cell/domain segmentation
+    masks from `.tif`, `.tiff`, or `.nd2` and return as a PyTorch tensor.
     Supports `dtype='int64'` (default), `'auto'` (`uint16` or `int32`), `'uint16'`, `'int32'`.
     """
     filename_str = str(filename)
@@ -1314,7 +1327,7 @@ def load_masks(
     return tensor
 
 
-def resolve_zarr_compressor(compressor="default"):
+def resolve_zarr_compressor(compressor: Any = "default") -> Any:
     """Resolve Zarr compressor across Zarr v2 (numcodecs Blosc) and Zarr v3 (BloscCodec)."""
     is_v3 = zarr.__version__.startswith("3.")
     if compressor == "default":
@@ -1343,7 +1356,7 @@ def _norm_store_key(path: Union[str, os.PathLike]) -> str:
 class InMemoryZarrArray:
     """Zero-copy NumPy-backed drop-in for a Zarr Array during in-memory pipeline streaming."""
 
-    def __init__(self, data: np.ndarray, name: str = ""):
+    def __init__(self, data: np.ndarray, name: str = "") -> None:
         self._data = np.asarray(data)
         self.name = str(name)
         self.attrs: Dict[str, Any] = {}
@@ -1353,7 +1366,7 @@ class InMemoryZarrArray:
         return tuple(int(s) for s in self._data.shape)
 
     @property
-    def dtype(self):
+    def dtype(self) -> np.dtype[Any]:
         return self._data.dtype
 
     @property
@@ -1364,23 +1377,23 @@ class InMemoryZarrArray:
     def size(self) -> int:
         return int(self._data.size)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: Any) -> Any:
         return self._data[key]
 
-    def __setitem__(self, key, value):
+    def __setitem__(self, key: Any, value: Any) -> None:
         self._data[key] = value
 
-    def __array__(self, dtype=None):
+    def __array__(self, dtype: Any = None) -> np.ndarray:
         return np.asarray(self._data, dtype=dtype)
 
-    def astype(self, dtype, copy: bool = True):
+    def astype(self, dtype: Any, copy: bool = True) -> np.ndarray:
         return self._data.astype(dtype, copy=copy)
 
 
 class InMemoryZarrGroup:
     """Zero-copy dict-backed drop-in for a Zarr Group (v2 & v3 API compatible)."""
 
-    def __init__(self, name: str = ""):
+    def __init__(self, name: str = "") -> None:
         self.name = str(name)
         self._children: Dict[str, Union["InMemoryZarrGroup", InMemoryZarrArray]] = {}
         self.attrs: Dict[str, Any] = {}
@@ -1404,7 +1417,7 @@ class InMemoryZarrGroup:
             cur = cur._children[p]
         return True
 
-    def __getitem__(self, key: str):
+    def __getitem__(self, key: str) -> Any:
         parts = self._split_path(key)
         if not parts:
             return self
@@ -1426,37 +1439,37 @@ class InMemoryZarrGroup:
             cur = cur._children[p]
         del cur._children[parts[-1]]
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[str]:
         return iter(self._children)
 
     def __len__(self) -> int:
         return len(self._children)
 
-    def keys(self):
+    def keys(self) -> Any:
         return self._children.keys()
 
-    def items(self):
+    def items(self) -> Any:
         return self._children.items()
 
-    def values(self):
+    def values(self) -> Any:
         return self._children.values()
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: Any = None) -> Any:
         try:
             return self[key]
         except KeyError:
             return default
 
-    def group_keys(self):
+    def group_keys(self) -> List[str]:
         return [k for k, v in self._children.items() if isinstance(v, InMemoryZarrGroup)]
 
-    def array_keys(self):
+    def array_keys(self) -> List[str]:
         return [k for k, v in self._children.items() if isinstance(v, InMemoryZarrArray)]
 
-    def groups(self):
+    def groups(self) -> List[Tuple[str, "InMemoryZarrGroup"]]:
         return [(k, v) for k, v in self._children.items() if isinstance(v, InMemoryZarrGroup)]
 
-    def arrays(self):
+    def arrays(self) -> List[Tuple[str, InMemoryZarrArray]]:
         return [(k, v) for k, v in self._children.items() if isinstance(v, InMemoryZarrArray)]
 
     def require_group(self, name: str, overwrite: bool = False) -> "InMemoryZarrGroup":
@@ -1487,11 +1500,11 @@ class InMemoryZarrGroup:
     def create_dataset(
         self,
         name: str,
-        shape=None,
-        dtype=None,
-        data=None,
+        shape: Optional[Sequence[int]] = None,
+        dtype: Any = None,
+        data: Any = None,
         overwrite: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> InMemoryZarrArray:
         parts = self._split_path(name)
         if not parts:
@@ -1515,11 +1528,11 @@ class InMemoryZarrGroup:
     def create_array(
         self,
         name: str,
-        shape=None,
-        dtype=None,
-        data=None,
+        shape: Optional[Sequence[int]] = None,
+        dtype: Any = None,
+        data: Any = None,
         overwrite: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> InMemoryZarrArray:
         return self.create_dataset(name=name, shape=shape, dtype=dtype, data=data, overwrite=overwrite, **kwargs)
 
@@ -1544,7 +1557,7 @@ def get_memory_zarr(store_path: Union[str, os.PathLike]) -> Optional[InMemoryZar
     return _ACTIVE_MEMORY_STORES.get(_norm_store_key(store_path))
 
 
-def open_pipeline_zarr(store_path: Union[str, os.PathLike], mode: str = "a"):
+def open_pipeline_zarr(store_path: Union[str, os.PathLike], mode: str = "a") -> Any:
     """Open either an active in-memory streaming Zarr store or a disk-backed Zarr store."""
     mem = get_memory_zarr(store_path)
     if mem is not None:
@@ -1557,7 +1570,7 @@ def flush_memory_zarr_to_disk(
     output_path: Union[str, os.PathLike],
     *,
     exclude_keys: Sequence[str] = (),
-    compressor="default",
+    compressor: Any = "default",
 ) -> Path:
     """Persist an `InMemoryZarrGroup` to a real compressed Zarr v2/v3 directory, omitting `exclude_keys`."""
     out_p = Path(output_path)
@@ -1575,7 +1588,7 @@ def flush_memory_zarr_to_disk(
     exclude_set = set(str(k) for k in exclude_keys)
     disk_root = zarr.open_group(str(out_p), mode="w")
 
-    def _copy_group(src_g: InMemoryZarrGroup, dst_g, is_top: bool = False) -> None:
+    def _copy_group(src_g: InMemoryZarrGroup, dst_g: Any, is_top: bool = False) -> None:
         for ak, av in src_g.attrs.items():
             try:
                 dst_g.attrs[str(ak)] = _sanitize_metadata(av)
@@ -1612,16 +1625,16 @@ def flush_memory_zarr_to_disk(
 
 
 def create_zarr_array(
-    target,
+    target: Any,
     *,
     name: Optional[str] = None,
-    shape=None,
-    dtype=None,
-    data=None,
-    chunks=True,
-    compressor="default",
+    shape: Optional[Sequence[int]] = None,
+    dtype: Any = None,
+    data: Any = None,
+    chunks: Any = True,
+    compressor: Any = "default",
     overwrite: bool = True,
-):
+) -> Any:
     """Create a Zarr array cleanly on a path or Group across Zarr v2 and Zarr v3."""
     if isinstance(target, InMemoryZarrGroup):
         if data is not None:
@@ -1724,7 +1737,12 @@ def create_zarr_array(
     return arr
 
 
-def write_to_zarr(data, path, chunks=True, compressor="default"):
+def write_to_zarr(
+    data: Any,
+    path: Union[str, os.PathLike],
+    chunks: Any = True,
+    compressor: Any = "default",
+) -> None:
     """
     Write a tensor, array, or dictionary of such to a Zarr store (Supports v2 and v3).
     """
@@ -1749,12 +1767,17 @@ def write_to_zarr(data, path, chunks=True, compressor="default"):
         raise TypeError(f"Unsupported data type for write_to_zarr: {type(data)}")
 
 
-def _sanitize_metadata(val):
+def _sanitize_metadata(val: Any) -> Any:
     """Recursively convert values to JSON-serializable types for Zarr attributes."""
     return sanitize_metadata(val)
 
 
-def _write_dict_to_zarr_group(group, d, chunks=True, compressor=None):
+def _write_dict_to_zarr_group(
+    group: Any,
+    d: Dict[str, Any],
+    chunks: Any = True,
+    compressor: Any = None,
+) -> None:
     """Recursively write a dictionary to a Zarr group (v2 and v3 compatible)."""
     if "_attrs" in d and isinstance(d["_attrs"], dict):
         for meta_k, meta_v in d["_attrs"].items():
@@ -1788,18 +1811,23 @@ def _write_dict_to_zarr_group(group, d, chunks=True, compressor=None):
 
 
 def write_unified_zarr(
-    output_path,
-    raw_data=None,
-    processed_data=None,
-    features_dict=None,
-    masks=None,
-    save_full_field=False,
-    save_raw_timeseries=False,
-    save_processed_timeseries=False,
-    crop_zarrs=False,
-    crop_kwargs=None,
-    acquisition_metadata=None,
-):
+    output_path: Union[str, os.PathLike],
+    raw_data: Any = None,
+    processed_data: Any = None,
+    features_dict: Optional[Dict[str, Any]] = None,
+    masks: Any = None,
+    save_full_field: bool = False,
+    save_raw_timeseries: bool = False,
+    save_processed_timeseries: bool = False,
+    crop_zarrs: bool = False,
+    crop_kwargs: Optional[Dict[str, Any]] = None,
+    acquisition_metadata: Any = None,
+) -> Any:
+    """
+    Create a unified CellStream Zarr store bundling raw/processed `(T, C, Y, X)` movies,
+    spectral/wavelet feature hierarchies, label `masks`, and optional per-cell bounding-box
+    crops under `<store>/cells` alongside JSON-sanitized `acquisition` metadata.
+    """
     mem_root = get_memory_zarr(output_path)
     if mem_root is not None:
         mem_root.clear()
@@ -1872,7 +1900,7 @@ def _has_parquet_engine() -> bool:
 
 
 def save_dataframe_safely(
-    df,
+    df: Any,
     output_path: Union[str, os.PathLike],
     fallback_csv: bool = True,
 ) -> Path:
@@ -1906,7 +1934,7 @@ def save_dataframe_safely(
     return out_p
 
 
-def write_dataframe_to_zarr_group(root_group, table_name: str, df) -> None:
+def write_dataframe_to_zarr_group(root_group: Any, table_name: str, df: Any) -> None:
     """
     Embed a pandas DataFrame directly inside `<zarr>/tables/<table_name>`
     using typed 1D Zarr arrays + JSON string metadata (Zarr v2 & v3 compatible),
@@ -1945,7 +1973,7 @@ def write_dataframe_to_zarr_group(root_group, table_name: str, df) -> None:
     tgrp.attrs["string_columns"] = str_cols
 
 
-def read_dataframe_from_zarr_group(table_group):
+def read_dataframe_from_zarr_group(table_group: Any) -> Any:
     """Reconstruct a pandas DataFrame embedded inside `<zarr>/tables/<table_name>`."""
     import pandas as pd
 
@@ -1963,7 +1991,7 @@ def read_dataframe_from_zarr_group(table_group):
     return pd.DataFrame(data) if data else None
 
 
-def load_dataframe_safely(path: Union[str, os.PathLike]):
+def load_dataframe_safely(path: Union[str, os.PathLike]) -> Any:
     """Load a DataFrame from Parquet, CSV, or TSV, checking sibling `.csv` fallback if needed."""
     import pandas as pd
 

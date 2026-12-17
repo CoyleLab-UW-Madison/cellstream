@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -144,7 +144,9 @@ def _upsampled_dft_phase_corr(
     return shifts_out
 
 
-def _slice_to_float_tensor(arr_slice, dev: torch.device) -> torch.Tensor:
+def _slice_to_float_tensor(
+    arr_slice: Union[np.ndarray, torch.Tensor], dev: torch.device
+) -> torch.Tensor:
     """Convert a `(B, H, W)` or `(B, C, H, W)` numpy/tensor slice to float32 on `dev`."""
     if isinstance(arr_slice, torch.Tensor):
         return arr_slice.to(device=dev, dtype=torch.float32)
@@ -431,15 +433,16 @@ def register_wave_safe(
     return_shifts: bool = False,
     device: Optional[Union[str, torch.device]] = None,
     chunk_frames: int = 32,
-    metadata: Optional[object] = None,
-):
+    metadata: Optional[Any] = None,
+) -> Union[torch.Tensor, Tuple[Any, ...]]:
     """
-    Register `(T, C, H, W)` image stack (and optional 2D/3D label masks) using wave-safe
-    DoG + FPN-suppressed phase cross-correlation.
+    Register `(T, C, Y, X)` image stack (and optional 2D/3D label masks) using wave-safe
+    Difference-of-Gaussians (DoG) + column-FPN-suppressed phase cross-correlation so
+    traveling intracellular waves do not masquerade as stage drift.
 
     Accepts `CellStreamTensor`, `MovieStream`, `LazyMovieStream`, or plain tensors/arrays,
-    auto-reading `dt_s` from attached metadata when omitted and returning a `CellStreamTensor`
-    with metadata preserved.
+    auto-reading `dt_s` (`s`) from attached metadata when omitted and returning a
+    `CellStreamTensor` with metadata preserved.
     """
     from .tensor import attach_metadata, resolve_image_and_metadata
 
@@ -493,13 +496,14 @@ def register_wave_safe(
 
 
 def _run_wave_safe_timeseries(
-    src,
+    src: Union[torch.Tensor, np.ndarray],
     reg_channel: int = 0,
     downsample_factor: Optional[float] = None,
     padding_mode: str = "reflection",
     return_tmats: bool = False,
-    **wave_safe_kwargs,
-):
+    **wave_safe_kwargs: Any,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, np.ndarray]]:
+    """Estimate wave-safe shifts (optionally on spatially downsampled frames) and warp full-resolution frames."""
     ws_kw = dict(wave_safe_kwargs)
     dev = ws_kw.pop("device", None)
     chunk_frames = int(ws_kw.pop("chunk_frames", 32))
@@ -552,20 +556,20 @@ def _run_wave_safe_timeseries(
 
 
 def register_and_transform_image_timeseries(
-    img,
-    reg_channel=0,
-    downsample_factor=0.25,
-    return_tmats=False,
-    padding_mode="reflection",
-    registration_mode="RIGID_BODY",
-    reference_mode="previous",
-    **wave_safe_kwargs,
-):
+    img: Any,
+    reg_channel: int = 0,
+    downsample_factor: float = 0.25,
+    return_tmats: bool = False,
+    padding_mode: str = "reflection",
+    registration_mode: str = "RIGID_BODY",
+    reference_mode: str = "previous",
+    **wave_safe_kwargs: Any,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, np.ndarray]]:
     """
-    Performs image registration on a multi-channel time-series stack.
-    Supports ``registration_mode="WAVE_SAFE"`` (pure-PyTorch DoG phase correlation)
-    as well as StackReg modes, falling back cleanly to wave-safe registration when
-    `pystackreg` is unavailable.
+    Register a multi-channel `(T, C, Y, X)` time-series stack against lateral stage drift.
+    Supports `registration_mode="WAVE_SAFE"` (pure-PyTorch DoG phase correlation that
+    ignores traveling intracellular waves) as well as StackReg modes, falling back
+    cleanly to wave-safe registration when `pystackreg` is unavailable.
     """
     from .utils import _normalize_compact_4d, normalize_dims
 
@@ -1087,8 +1091,8 @@ def register_wave_safe_3d(
     drift_threshold_vox: float = 0.0,
     padding_mode: str = "border",
     return_shifts: bool = False,
-    metadata: Optional[object] = None,
-):
+    metadata: Optional[Any] = None,
+) -> Union[torch.Tensor, Tuple[Any, ...]]:
     """
     Register a 5D `(T, Z, C, Y, X)` (or 4D `(T, Z, Y, X)`) volume using wave-averaged
     3D DoG + FPN-suppressed phase cross-correlation `(dZ, dY, dX)`.

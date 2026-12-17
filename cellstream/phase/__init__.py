@@ -1,9 +1,13 @@
 """
 cellstream.phase
 
-Phase-field analysis: topological defect detection, phase velocity,
-FTLE computation, and streamline generation.
+Phase-field kinematics for intracellular and tissue-scale signaling waves:
+topological spiral defect detection (winding number), branch-cut-free phase
+velocity, Finite-Time Lyapunov Exponent (FTLE) pacemaker/sink ridges, and
+advected particle streamlines.
 """
+
+from __future__ import annotations
 
 from .utils import winding_number, generate_phase_features, PHASE_FEATURES
 from .analytic import (

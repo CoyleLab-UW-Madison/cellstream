@@ -5,10 +5,9 @@ FROM pytorch/pytorch:2.2.0-cuda11.8-cudnn8-runtime
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONUNBUFFERED=1
 
-# Install system dependencies (git for cloning, build-essential for extension wheels if needed)
+# Install system dependencies
 RUN apt-get update && apt-get install -y \
     git \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Set the working directory
@@ -17,24 +16,7 @@ WORKDIR /app
 # Upgrade pip
 RUN pip install --upgrade pip
 
-# Install Python scientific and microscopy dependencies
-RUN pip install \
-    numpy \
-    pandas \
-    pyarrow \
-    scipy \
-    scikit-image \
-    matplotlib \
-    tifffile \
-    nd2 \
-    zarr \
-    tqdm \
-    rich \
-    psutil \
-    tomli \
-    pystackreg
-
-# Clone and install the cellstream repository
+# Clone and install the pure-PyTorch cellstream package and its wheel dependencies
 ARG CELLSTREAM_BRANCH=cellstream2-torch-cwt
 RUN git clone --branch ${CELLSTREAM_BRANCH} https://github.com/CoyleLab-UW-Madison/cellstream.git && \
     cd cellstream && \

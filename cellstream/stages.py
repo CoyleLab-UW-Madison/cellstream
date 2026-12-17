@@ -341,11 +341,13 @@ def iter_zarr_stores(zarr_path: Union[str, Path]) -> List[Path]:
     raise ValueError(f"Expected a .zarr store or directory containing .zarr stores, got {p}")
 
 
-def _open_group_rw(store_path: Path):
+def _open_group_rw(store_path: Path) -> Any:
     return open_pipeline_zarr(store_path, mode="a")
 
 
-def _write_zarr_array(group, name: str, data: Union[torch.Tensor, np.ndarray, Sequence[Any]]):
+def _write_zarr_array(
+    group: Any, name: str, data: Union[torch.Tensor, np.ndarray, Sequence[Any]]
+) -> Any:
     parts = [p for p in str(name).split("/") if p]
     target = group
     for sub in parts[:-1]:
@@ -357,14 +359,14 @@ def _write_zarr_array(group, name: str, data: Union[torch.Tensor, np.ndarray, Se
     return create_zarr_array(target, name=leaf, data=arr, chunks=True, compressor="default", overwrite=True)
 
 
-def _read_zarr_np(arr_obj) -> np.ndarray:
+def _read_zarr_np(arr_obj: Any) -> np.ndarray:
     arr = np.asarray(arr_obj[:])
     if arr.dtype.byteorder not in ("=", "|"):
         arr = arr.astype(arr.dtype.newbyteorder("="))
     return arr
 
 
-def _get_active_timeseries(root) -> Tuple[torch.Tensor, str]:
+def _get_active_timeseries(root: Any) -> Tuple[torch.Tensor, str]:
     if "processed" in root:
         arr = _read_zarr_np(root["processed"])
         key = "processed"
@@ -376,7 +378,7 @@ def _get_active_timeseries(root) -> Tuple[torch.Tensor, str]:
     return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)), key
 
 
-def _read_acq_meta(root, fallback_path: Optional[Path] = None) -> AcquisitionMetadata:
+def _read_acq_meta(root: Any, fallback_path: Optional[Path] = None) -> AcquisitionMetadata:
     acq_raw = root.attrs.get("acquisition", None)
     if isinstance(acq_raw, dict):
         return AcquisitionMetadata.from_dict(dict(acq_raw))
@@ -391,7 +393,7 @@ def _read_acq_meta(root, fallback_path: Optional[Path] = None) -> AcquisitionMet
     )
 
 
-def _write_acq_meta(root, meta: AcquisitionMetadata) -> None:
+def _write_acq_meta(root: Any, meta: AcquisitionMetadata) -> None:
     root.attrs["acquisition"] = meta.to_dict()
 
 
@@ -403,7 +405,7 @@ def _resolve_output_dir(store_path: Path, output: Optional[Union[str, Path]]) ->
 
 def _resolve_table_path(
     store_path: Path,
-    root,
+    root: Any,
     attr_key: str,
     default_filename: str,
     output: Optional[Union[str, Path]] = None,
@@ -423,7 +425,7 @@ def _resolve_table_path(
 
 def _build_and_save_domain_table(
     store_path: Path,
-    root,
+    root: Any,
     ts: torch.Tensor,
     masks: np.ndarray,
     meta: AcquisitionMetadata,
@@ -533,10 +535,10 @@ def _build_and_save_domain_table(
 
 
 def run_ingest_stage(
-    images_directory,
-    masks_directory=None,
-    whole_cell_masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    whole_cell_masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     z_policy: str = "max",
     downsample_by: Optional[float] = None,
     t_stride: int = 1,
@@ -547,7 +549,7 @@ def run_ingest_stage(
     pool_xy: int = 1,
     normalize_histogram_flag: bool = False,
     mean_center: bool = False,
-    **kwargs,
+    **kwargs: Any,
 ) -> Dict[str, Any]:
     """Ingest raw microscopy datasets into shared `.zarr` workspaces with metadata and optional masks."""
     if "normalize_histogram" in kwargs:
@@ -1156,7 +1158,7 @@ def run_segment_domains_stage(
             d_channel=car_ch,
             e_channel=e_channel,
         )
-        # If `fft` ran BEFORE `segment_domains`, automatically populate `fft_cells` table using the newly created masks!
+        # If `fft` ran before `segment_domains`, automatically populate `fft_cells` table using the newly created masks.
         if "fft" in root:
             try:
                 from .fft.process import extract_fft_cell_table_from_store
@@ -2003,7 +2005,7 @@ def run_custom_stage(
     output: Optional[Union[str, Path]] = None,
     table_name: Optional[str] = None,
     dataframe_output_path: Optional[Union[str, Path]] = None,
-    **kwargs,
+    **kwargs: Any,
 ) -> Any:
     """Execute a user-defined Python function cleanly as a composable pipeline stage."""
     fn = _load_python_callable(callable)
@@ -2282,8 +2284,8 @@ def run_dual_phase_unmix_stage(
                 }
             )
 
-        # 2. Enrich single-cell table(s) inside `/tables/*` + companion Parquet with exact cell-level 2x2 unmixing
-        # If `fft` ran before `masks` existed and `fft_cells` was not extracted yet, build it on the fly!
+        # 2. Enrich single-cell table(s) inside `/tables/*` + companion Parquet with exact cell-level 2x2 unmixing.
+        # If `fft` ran before `masks` existed and `fft_cells` was not extracted yet, build it on the fly.
         if "fft" in root and "masks" in root and ("tables" not in root or "fft_cells" not in root["tables"]):
             try:
                 from .fft.process import extract_fft_cell_table_from_store

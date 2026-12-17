@@ -1,19 +1,26 @@
 """
 cellstream.cwt.process
 
-High-level Continuous Wavelet Transform (CWT) processing pipelines.
+High-level Continuous Wavelet Transform (CWT) microscopy pipelines: single-movie,
+multi-epoch (`{"pre": ..., "post": ...}`), folder-batch, and Zarr-store processing
+with automatic FM-barcode cell segmentation and Carrier-Weighted Spatial Lock-In.
 """
 
+from __future__ import annotations
+
 import logging
-logger = logging.getLogger(__name__)
 import os
 import re
 import time
-from tqdm.auto import tqdm
-import torch
-import pandas as pd
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+
 import numpy as np
+import pandas as pd
+import torch
 import zarr
+from tqdm.auto import tqdm
+
+logger = logging.getLogger(__name__)
 
 try:
     from rich.console import Console
@@ -35,7 +42,11 @@ from .utils import (
 )
 
 
-def _augment_outputs_for_spatial_lock_in(channel_outputs, carrier_channel, spatial_weight="carrier"):
+def _augment_outputs_for_spatial_lock_in(
+    channel_outputs: Optional[Dict[Any, Sequence[str]]],
+    carrier_channel: Optional[int],
+    spatial_weight: str = "carrier",
+) -> Tuple[Optional[Dict[Any, List[str]]], Dict[Any, Set[str]]]:
     """
     Ensure `lock_in_x` / `lock_in_y` (and carrier `amp` when `spatial_weight='carrier'`)
     are computed internally so mask aggregation performs true Spatial Lock-In before
@@ -43,8 +54,8 @@ def _augment_outputs_for_spatial_lock_in(channel_outputs, carrier_channel, spati
     """
     if channel_outputs is None:
         return None, {}
-    exec_co = {ch: list(outs) for ch, outs in channel_outputs.items()}
-    temp_added = {}
+    exec_co: Dict[Any, List[str]] = {ch: list(outs) for ch, outs in channel_outputs.items()}
+    temp_added: Dict[Any, Set[str]] = {}
     need_carrier_weight = False
 
     for ch, outs in list(exec_co.items()):
@@ -67,10 +78,15 @@ def _augment_outputs_for_spatial_lock_in(channel_outputs, carrier_channel, spati
     return exec_co, temp_added
 
 
-def _resolve_carrier_amp_tensor(cwt_features, carrier_channel, channel_names=None):
+def _resolve_carrier_amp_tensor(
+    cwt_features: Dict[Any, Any],
+    carrier_channel: Optional[int],
+    channel_names: Optional[Sequence[str]] = None,
+) -> Optional[torch.Tensor]:
+    """Retrieve the carrier channel's amplitude movie `(T, B, Y, X)` for spatial lock-in weighting."""
     if carrier_channel is None:
         return None
-    cand_keys = [carrier_channel]
+    cand_keys: List[Any] = [carrier_channel]
     if channel_names is not None and 0 <= int(carrier_channel) < len(channel_names):
         cand_keys.insert(0, channel_names[int(carrier_channel)])
     for ck in cand_keys:
@@ -80,7 +96,12 @@ def _resolve_carrier_amp_tensor(cwt_features, carrier_channel, channel_names=Non
     return None
 
 
-def _cleanup_temp_cwt_features(cwt_features, temp_added, channel_names=None):
+def _cleanup_temp_cwt_features(
+    cwt_features: Dict[Any, Any],
+    temp_added: Dict[Any, Set[str]],
+    channel_names: Optional[Sequence[str]] = None,
+) -> None:
+    """Strip temporary Cartesian helper tensors (`lock_in_x`, `lock_in_y`, carrier `amp`) after aggregation."""
     for ch_idx, tmp_keys in temp_added.items():
         key_name = (
             channel_names[int(ch_idx)]
@@ -103,16 +124,16 @@ def _cleanup_temp_cwt_features(cwt_features, temp_added, channel_names=None):
 
 
 def _extract_cwt_feature_trajectories_for_channel(
-    features_dict,
-    masks,
-    carrier_amp=None,
-    skip_keys=(),
-    phase_mode="dual_phase",
-    phase_offset_deg=0.0,
-    spatial_weight="carrier",
-    lock_in_smooth_frames=5,
-    nan_for_missing=False,
-):
+    features_dict: Dict[str, torch.Tensor],
+    masks: Union[np.ndarray, torch.Tensor],
+    carrier_amp: Optional[torch.Tensor] = None,
+    skip_keys: Iterable[str] = (),
+    phase_mode: str = "dual_phase",
+    phase_offset_deg: float = 0.0,
+    spatial_weight: str = "carrier",
+    lock_in_smooth_frames: int = 5,
+    nan_for_missing: bool = False,
+) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
     """
     Extract `(means, stds)` per requested feature in `features_dict`, routing
     `lock_in` / `lock_in_phase` through Carrier-Weighted Spatial Lock-In and
@@ -160,36 +181,37 @@ def _extract_cwt_feature_trajectories_for_channel(
     return extracted
 
 def process_cwt_image_cellstreams(
-    image,
-    masks=None,
-    min_scale=80,
-    max_scale=180,
-    num_filter_banks=1,
-    normalize_amplitudes=False,
-    blocks=10,
-    use_gpu=False,
-    bank_method="max_pool",
-    downsample_by=None,
-    normalize_histogram=True,
-    mean_center=False,
-    carrier_channel=None,
-    channel_names=None,
-    channel_outputs=None,
-    sampling=None,
-    image_filename=None,
-    masks_filename=None,
-    crop_zarrs=False,
-    crop_output_path=None,
-    crop_kwargs=None,
-    dataframe_output_path=None,
-    min_area=None,
-    split_at=None,
-    segments=None,
-    **cwt_kwargs,
-):
+    image: Any,
+    masks: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    min_scale: int = 80,
+    max_scale: int = 180,
+    num_filter_banks: int = 1,
+    normalize_amplitudes: bool = False,
+    blocks: Union[int, str] = 10,
+    use_gpu: bool = False,
+    bank_method: str = "max_pool",
+    downsample_by: Optional[float] = None,
+    normalize_histogram: bool = True,
+    mean_center: bool = False,
+    carrier_channel: Optional[int] = None,
+    channel_names: Optional[Union[str, Sequence[str]]] = None,
+    channel_outputs: Optional[Dict[int, Sequence[str]]] = None,
+    sampling: Optional[Dict[str, Any]] = None,
+    image_filename: Optional[str] = None,
+    masks_filename: Optional[str] = None,
+    crop_zarrs: bool = False,
+    crop_output_path: Optional[str] = None,
+    crop_kwargs: Optional[Dict[str, Any]] = None,
+    dataframe_output_path: Optional[str] = None,
+    min_area: Optional[int] = None,
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+    **cwt_kwargs: Any,
+) -> Union[pd.DataFrame, Tuple[Any, ...]]:
     """
-    Full CWT-based processing pipeline for a single image stack (or `{epoch: image}`
-    mapping) and optional mask set.
+    Full CWT-based processing pipeline for a single microscopy stack `(T, C, Y, X)` /
+    `(T, Z, C, Y, X)` (or `{epoch: image}` mapping) and optional `(Y, X)` / `(T, Y, X)`
+    cell label masks.
 
     - When `image` is a dict such as `{"pre": pre_img, "post": post_img}`, each
       segment is transformed independently (zero cross-gap wavelet bleed), tracked
@@ -199,6 +221,8 @@ def process_cwt_image_cellstreams(
       or `segments=[(i0, i1), ...]` is supplied on a single movie, both the pixelwise CWT
       and temporal lock-in smoothing run independently on each clean interval so wavelets
       never bleed across drug-addition or optical-stimulation seams.
+    - Supports physical frequency passbands via `min_freq_mhz` / `max_freq_mhz` (`mHz`)
+      with frame interval `dt_s` (`s`), and outputs phase lags in `rad` / `deg`.
     - When `masks` is `None`, automatically segments oscillating cells via FM barcodes
       (`cellstream.segment_fm_barcodes`) before extracting single-cell CWT trajectories.
     """
@@ -656,11 +680,18 @@ def process_cwt_image_cellstreams(
         out.append(masks)
     return out[0] if len(out) == 1 else tuple(out)
 
-def process_folder_cwt_cellstreams(images_directory, masks_directory=None, dataframe_output_path=None, min_area=None, **kwargs):
+def process_folder_cwt_cellstreams(
+    images_directory: str,
+    masks_directory: Optional[str] = None,
+    dataframe_output_path: Optional[str] = None,
+    min_area: Optional[int] = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
     """
-    Batch process all images (and optional masks) in a folder or single file using CWT
-    feature extraction. When `masks_directory` is `None`, oscillating-cell masks are
-    auto-generated via FM-barcode segmentation (`cellstream.segment_fm_barcodes`).
+    Batch-process all microscopy movies (`.nd2`, `.tif`, `.tiff`) in a folder or
+    single file path into a combined tidy single-cell CWT trajectory DataFrame.
+    When `masks_directory` is `None`, oscillating-cell masks are auto-generated
+    via FM-barcode segmentation (`cellstream.segment_fm_barcodes`).
     """
     # Support 'min_mask_size' alias for 'min_area'
     if "min_mask_size" in kwargs:
@@ -807,14 +838,15 @@ def process_folder_cwt_cellstreams(images_directory, masks_directory=None, dataf
 
 def process_cell(
     cell_group: zarr.Group,
-    device: str = None,
+    device: Optional[str] = None,
     force_recompute: bool = False,
-    parent_mask: torch.Tensor = None,
-    **kwargs
-):
+    parent_mask: Optional[torch.Tensor] = None,
+    **kwargs: Any,
+) -> Tuple[bool, List[Dict[str, Any]]]:
     """
     Compute CWT features for a single cropped cell group inside a Zarr store,
-    writing per-channel CWT arrays under `<cell>/cwt` and returning `(processed, df_rows)`.
+    writing per-channel CWT arrays `(T, num_banks, Y, X)` under `<cell>/cwt`
+    and returning `(processed, df_rows)`.
     """
     from ..utils import empty_device_cache, get_compute_device
 
@@ -991,11 +1023,16 @@ def process_cell(
         
     return processed_any, df_rows
 
-def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: bool = False, **kwargs):
+def process_zarr_store(
+    zarr_path: str,
+    force: bool = False,
+    process_full_field: bool = False,
+    **kwargs: Any,
+) -> Optional[bool]:
     """
     Process an existing Zarr store with CWT feature extraction across either all
-    per-cell spatial crops (`process_full_field=False`) or the full-field movie
-    (`process_full_field=True`), exporting a tidy summary table alongside the store.
+    per-cell spatial crops (`process_full_field=False`) or the full-field `(T, C, Y, X)`
+    movie (`process_full_field=True`), exporting a tidy summary table alongside the store.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
     from ..io import open_pipeline_zarr

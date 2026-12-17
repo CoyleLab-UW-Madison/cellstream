@@ -328,6 +328,8 @@ def _raycast_rgba_volume_3d(
         else:
             rgb_shaded = rgb_rot
 
+        # Beer-Lambert front-to-back ray integration: each voxel slab absorbs fraction `a_step`
+        # of remaining ray transmittance `trans` and contributes `trans * a_step * rgb_shaded`.
         a_step = 1.0 - torch.exp(-float(extinction) * alpha_rot)
         ones_front = torch.ones((1, S, S), dtype=a_step.dtype, device=dev)
         trans_body = torch.cumprod((1.0 - a_step[:-1]).clamp(min=1e-6), dim=0)

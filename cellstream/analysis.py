@@ -1,41 +1,54 @@
 """
 cellstream.analysis
 
-Tools for aggregating per-pixel data into single-cell statistics and dataframes.
+Tools for aggregating per-pixel spectral maps and fluorescence movies into
+single-cell statistics, region-of-interest (ROI) traces, and tidy DataFrames.
 """
 
+from __future__ import annotations
+
 import math
+import re
+from typing import Any, Mapping, Sequence
+
+import numpy as np
 import pandas as pd
 import torch
-import re
 
 from .utils import scatter_circular_mean_std, scatter_mean_std, scatter_weighted_mean_std
 
+
 def extract_single_cell_data(
-    masks_dict,
-    feature_maps,
-    mean_levels_image=None,
+    masks_dict: Mapping[str, torch.Tensor],
+    feature_maps: Mapping[str, Any],
+    mean_levels_image: torch.Tensor | None = None,
     *,
-    carrier_index=None,
-    phase_mode=None,
-    phase_offset_deg=None,
-    spatial_weight=None,
-    full_fft_features=None,
-):
+    carrier_index: int | None = None,
+    phase_mode: str | None = None,
+    phase_offset_deg: float | None = None,
+    spatial_weight: str | None = None,
+    full_fft_features: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, torch.Tensor]]:
     """
     Aggregate per-pixel feature maps `(F, C, Y, X)` or `(C, Y, X)` into per-label
-    spatial means and standard deviations using 2D integer segmentation masks.
+    spatial means and standard deviations using 2D integer segmentation masks `(Y, X)`.
 
     When Cartesian lock-in maps (`lock_in_x`, `lock_in_y`) are present in `feature_maps`,
-    automatically performs Carrier-Weighted Spatial Lock-In—aggregating signed `(X_p, Y_p)`
-    weighted by pixelwise carrier amplitude first, then projecting to `phase_mode`
-    (`"dual_phase"`, `"in_phase"`, `"anti_phase"`, or `"custom_angle"` at `phase_offset_deg`),
-    computing coherent `lock_in_phase`, `lock_in_coupling_pct`, and exact off-carrier
-    matched-filter `lock_in_z`.
+    performs carrier-weighted spatial lock-in: signed `(X_p, Y_p)` components are first
+    averaged across each cell weighted by pixelwise carrier oscillation amplitude, then
+    projected onto `phase_mode` (`"dual_phase"`, `"in_phase"`, `"anti_phase"`, or
+    `"custom_angle"` at `phase_offset_deg` degrees) to yield coherent `lock_in_phase`
+    (radians), `lock_in_coupling_pct` (%), and off-carrier matched-filter `lock_in_z`.
 
     Note: Label `0` (`cell_id == 0` in `create_dataframe`) represents background
     pixels outside segmented cells (`label >= 1`).
+
+    Returns
+    -------
+    dict[str, dict[str, torch.Tensor]]
+        Mapping `{mask_name: {feature_name: tensor_of_shape_(C_or_FC, num_labels)}}`.
     """
+    # Resolve carrier channel, phase projection mode, and spatial weighting options
     attrs = feature_maps.get("_attrs") if isinstance(feature_maps.get("_attrs"), dict) else {}
     eff_carrier_idx = int(carrier_index if carrier_index is not None else attrs.get("carrier_index", 0))
     eff_phase_mode = str(phase_mode if phase_mode is not None else attrs.get("phase_mode", "dual_phase")).strip().lower()
@@ -50,19 +63,19 @@ def extract_single_cell_data(
     if eff_spatial_weight not in ("carrier", "uniform"):
         raise ValueError(f"Unsupported spatial_weight '{eff_spatial_weight}'. Expected 'carrier' or 'uniform'.")
 
-    # Get spatial dimensions from first tensor feature (skip metadata keys like '_attrs')
+    # Read spatial dimensions from the first tensor feature (ignoring metadata keys like '_attrs')
     tensor_items = [(k, v) for k, v in feature_maps.items() if k != "_attrs" and isinstance(v, torch.Tensor)]
     if not tensor_items:
         raise ValueError("feature_maps contains no tensor feature maps to extract.")
     first_feat = tensor_items[0][1]
-    if first_feat.dim() == 4: # (F, C, X, Y)
+    if first_feat.dim() == 4:  # (F, C, Y, X)
         F, C, X, Y = first_feat.shape
-    elif first_feat.dim() == 3: # (C, X, Y)
+    elif first_feat.dim() == 3:  # (C, Y, X)
         C, X, Y = first_feat.shape
     else:
         raise ValueError(f"Unexpected feature dimension: {first_feat.dim()}")
 
-    # Flatten X, Y
+    # Flatten the 2D image plane so all cell masks can be reduced in one vectorized pass
     reshaped_features = {
         key: val.reshape(-1, X * Y) for key, val in tensor_items
     }
@@ -70,6 +83,7 @@ def extract_single_cell_data(
     if mean_levels_image is not None:
         reshaped_mean_levels = mean_levels_image.reshape(-1, X * Y)
 
+    # Check whether signed Cartesian lock-in maps are available for coherent phasor averaging
     has_lock_in_xy = (
         ("lock_in_x" in reshaped_features)
         and ("lock_in_y" in reshaped_features)
@@ -79,11 +93,12 @@ def extract_single_cell_data(
     car_idx_safe = min(max(0, eff_carrier_idx), max(0, C - 1))
     car_w_flat = None
     if eff_spatial_weight == "carrier" and "queried_amplitude" in reshaped_features:
+        # Weight pixels by local carrier wave amplitude so oscillating regions dominate over quiescent interior
         qa_flat = reshaped_features["queried_amplitude"]
         if qa_flat.shape[0] > car_idx_safe:
             car_w_flat = qa_flat[car_idx_safe : car_idx_safe + 1].float().clamp(min=0.0)
 
-    # Determine physical amplitude scaling factor when reconciling full_amplitude against vocoder lock-in maps
+    # Convert unscaled rFFT magnitudes to physical oscillation amplitude units when matching phase-vocoder lock-in maps
     full_phys_scale = 1.0
     if full_fft_features is not None and attrs.get("vocoder_mode") == "phase_vocoder_2subwin":
         ff_attrs = full_fft_features.get("_attrs") if isinstance(full_fft_features.get("_attrs"), dict) else {}
@@ -107,8 +122,9 @@ def extract_single_cell_data(
         "lock_in_coupling_pct",
     }
 
-    def compute_stats(mask_flat, dim_size):
-        stats = {}
+    def compute_stats(mask_flat: torch.Tensor, dim_size: int) -> dict[str, torch.Tensor]:
+        """Compute per-cell spatial mean and standard deviation across a flattened 2D label mask."""
+        stats: dict[str, torch.Tensor] = {}
         for key, val in reshaped_features.items():
             if has_lock_in_xy and key in _lock_in_handled:
                 continue
@@ -118,6 +134,7 @@ def extract_single_cell_data(
                     val, car_w_flat, mask_flat, dim=-1, dim_size=dim_size
                 )
             elif "phase" in key_low:
+                # Use circular trigonometry so angles straddling 0 / 2*pi radians do not average to pi
                 wrap_mode = "2pi" if "difference" in key_low else "signed"
                 mean_t, std_t = scatter_circular_mean_std(
                     val, mask_flat, dim=-1, dim_size=dim_size, wrap=wrap_mode
@@ -130,6 +147,8 @@ def extract_single_cell_data(
         if has_lock_in_xy:
             from .spectral import project_lock_in_phasor
 
+            # Average signed (X, Y)phasor components across the cell before projecting amplitude and phase
+            # so out-of-phase shot noise cancels rather than rectified-biasing amplitude upward
             lx_f = reshaped_features["lock_in_x"].float()
             ly_f = reshaped_features["lock_in_y"].float()
             x_mean, x_std = scatter_weighted_mean_std(lx_f, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
@@ -159,7 +178,7 @@ def extract_single_cell_data(
             stats["lock_in_phase"] = ph_mean
             stats["lock_in_phase_sd"] = ph_std
 
-            # Carrier-matched fractional coupling (%) relative to carrier-weighted carrier amplitude
+            # Express coupled modulation depth as a percentage of the carrier channel's own oscillation amplitude
             if "queried_amplitude" in reshaped_features and reshaped_features["queried_amplitude"].shape[0] > car_idx_safe:
                 car_a = reshaped_features["queried_amplitude"][car_idx_safe : car_idx_safe + 1].float().clamp(min=0.0)
                 car_cw, _ = scatter_weighted_mean_std(car_a, car_w_flat, mask_flat, dim=-1, dim_size=dim_size)
@@ -167,7 +186,7 @@ def extract_single_cell_data(
                 stats["lock_in_coupling_pct"] = 100.0 * li_mean / denom_c
                 stats["lock_in_coupling_pct_sd"] = 100.0 * li_std / denom_c
 
-            # Coherent single-cell off-carrier CFAR lock-in noise std (sigma_1d_cell) & Z-score
+            # Estimate cell-level off-carrier background noise floor (sigma_1d_cell) for lock-in Z-scoring
             sig_cell = None
             if (
                 full_fft_features is not None
@@ -189,7 +208,7 @@ def extract_single_cell_data(
                     phys_scale=full_phys_scale,
                 )
             if sig_cell is None and "lock_in_null_sigma" in reshaped_features:
-                # Analytical carrier-weighted propagation fallback: sqrt(sum(w_i^2 * sig_i^2)) / sum(w_i)
+                # Analytical error propagation fallback across independent pixels: sqrt(sum(w_i^2 * sig_i^2)) / sum(w_i)
                 sig_p = reshaped_features["lock_in_null_sigma"].float().clamp(min=0.0)
                 dev = sig_p.device
                 idx_l = mask_flat.to(device=dev, dtype=torch.long).unsqueeze(0).expand_as(sig_p)
@@ -219,12 +238,13 @@ def extract_single_cell_data(
                 stats["lock_in_z"] = z_cell
                 stats["lock_in_z_sd"] = torch.zeros_like(z_cell)
 
+        # Optionally include baseline fluorescence expression level per channel
         if mean_levels_image is not None:
             lvl_mean, _ = scatter_mean_std(reshaped_mean_levels, mask_flat, dim=-1, dim_size=dim_size, unbiased=True)
             stats["levels"] = lvl_mean
         return stats
 
-    results = {}
+    results: dict[str, dict[str, torch.Tensor]] = {}
     num_labels = max(int(mask.max().item()) for mask in masks_dict.values()) + 1
     for name, mask in masks_dict.items():
         mask_flat = mask.reshape(X * Y)
@@ -232,9 +252,17 @@ def extract_single_cell_data(
 
     return results
 
-def create_dataframe(results, channel_names=None, image_filename=None, masks_filename=None):
+
+def create_dataframe(
+    results: Mapping[str, Mapping[str, torch.Tensor]],
+    channel_names: Sequence[str] | None = None,
+    image_filename: str | None = None,
+    masks_filename: str | None = None,
+) -> pd.DataFrame:
     """
-    Convert aggregation results into a structured pandas DataFrame.
+    Convert per-cell tensor summaries from `extract_single_cell_data` into a wide-form
+    `pandas.DataFrame` with one row per segmented label (`cell_id`, where `0` is background)
+    and columns `<channel>_<feature>_{mean,sd}` (plus `___<mask_name>` for non-default masks).
     """
     first_mask_key = next(iter(results))
     first_stat_key = next(iter(results[first_mask_key]))
@@ -244,12 +272,13 @@ def create_dataframe(results, channel_names=None, image_filename=None, masks_fil
         num_channels = results[first_mask_key][first_stat_key].shape[0]
         channel_names = [f"Channel {i}" for i in range(num_channels)]
 
-    df_data = {
+    df_data: dict[str, Any] = {
         "cell_id": torch.arange(num_cells).detach().cpu().numpy(),
         "image_filename": image_filename,
         "mask_filename": masks_filename,
     }
 
+    # Unpack each (C, num_cells) tensor into per-channel mean/sd columns
     for mask_name, result in results.items():
         suffix = "" if mask_name == "all" else f"___{mask_name}"
         for key, tensor in result.items():
@@ -262,15 +291,19 @@ def create_dataframe(results, channel_names=None, image_filename=None, masks_fil
 
     return pd.DataFrame(df_data)
 
-def reshape_to_longform(df):
+
+def reshape_to_longform(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Reshape wide-form DataFrame to tidy long-form.
+    Melt a wide-form single-cell `pandas.DataFrame` from `create_dataframe` into tidy
+    long-form with explicit `channel`, `feature`, `stat` (`mean` or `sd`), `mask_type`,
+    and `value` columns.
     """
     id_vars = ["cell_id", "image_filename", "mask_filename"]
     value_vars = [col for col in df.columns if col not in id_vars]
 
     long_df = df.melt(id_vars=id_vars, value_vars=value_vars, var_name="measurement", value_name="value")
 
+    # Parse `<channel>_<feature>_<mean|sd>[___<mask_type>]` column headers into separate tidy columns
     pattern = re.compile(r"(?P<channel>.+?)_(?P<feature>.+?)_(?P<stat>mean|sd)(?:___(?P<mask_type>.*))?")
     extracted = long_df["measurement"].str.extract(pattern)
     long_df = pd.concat([long_df, extracted], axis=1).drop(columns="measurement")
@@ -279,15 +312,21 @@ def reshape_to_longform(df):
     return long_df
 
 
-def extract_cell_traces_from_stack(img_4d, masks):
+def extract_cell_traces_from_stack(
+    img_4d: torch.Tensor | np.ndarray,
+    masks: torch.Tensor | np.ndarray,
+) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
     """
-    Aggregate a `(T, C, H, W)` (or `(T, H, W)`) movie over static 2D `(H, W)` or
-    tracked 3D `(T, H, W)` integer masks in pure PyTorch using `scatter_mean_std`.
+    Aggregate a 4D `(T, C, Y, X)` (or 3D `(T, Y, X)`) fluorescence movie over static 2D
+    `(Y, X)` or tracked 3D `(T, Y, X)` integer cell masks (`label >= 1`) in pure PyTorch.
 
-    Returns `(cell_ids, traces_N_C_T, area_px_N, centroids_yx_N_2)`.
+    Returns
+    -------
+    tuple[list[int], np.ndarray, np.ndarray, np.ndarray]
+        `(cell_ids, traces_N_C_T, area_px_N, centroids_yx_N_2)` where `traces_N_C_T` has
+        shape `(N_cells, C, T)`, `area_px_N` is cell area in pixels, and `centroids_yx_N_2`
+        gives `(y, x)` pixel centroids.
     """
-    import numpy as np
-
     src_t = torch.as_tensor(np.asarray(img_4d) if not isinstance(img_4d, torch.Tensor) else img_4d)
     if src_t.dim() == 3:
         src_t = src_t.unsqueeze(1)
@@ -303,6 +342,7 @@ def extract_cell_traces_from_stack(img_4d, masks):
     if pos.numel() == 0:
         return [], np.empty((0, C, T), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0, 2), dtype=np.float32)
 
+    # Map potentially non-contiguous cell IDs onto contiguous [0, N) indices via a lookup table
     uniq = torch.unique(pos, sorted=True)
     cell_ids = [int(x) for x in uniq.tolist()]
     N = len(cell_ids)
@@ -315,6 +355,7 @@ def extract_cell_traces_from_stack(img_4d, masks):
     m_dev = m_t.to(src_t.device)
 
     if m_dev.dim() == 2:
+        # Static 2D mask: reduce all frames and channels simultaneously in one scatter pass
         idx_flat = lut[m_dev.clamp(min=0, max=max_id).reshape(-1)]
         idx_safe = torch.where(idx_flat >= 0, idx_flat, N)
         src = src_t.float().reshape(T * C, H * W)
@@ -330,6 +371,7 @@ def extract_cell_traces_from_stack(img_4d, masks):
         return cell_ids, traces, areas, centroids
 
     if m_dev.dim() == 3:
+        # Time-varying tracked 3D mask: aggregate frame-by-frame and take median area over visible frames
         if m_dev.shape[0] != T:
             raise ValueError(f"3D mask temporal dim {m_dev.shape[0]} does not match image T={T}")
         areas_t = np.zeros((N, T), dtype=np.float32)
@@ -366,15 +408,21 @@ def extract_cell_traces_from_stack(img_4d, masks):
     raise ValueError(f"Expected 2D or 3D mask tensor, got {m_dev.dim()}D.")
 
 
-def extract_cell_traces_from_volume(vol_5d, masks):
+def extract_cell_traces_from_volume(
+    vol_5d: torch.Tensor | np.ndarray,
+    masks: torch.Tensor | np.ndarray,
+) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
     """
-    Aggregate a 5D `(T, Z, C, H, W)` volume over static 3D `(Z, H, W)` or tracked
-    4D `(T, Z, H, W)` integer masks in pure PyTorch using `scatter_mean_std`.
+    Aggregate a 5D `(T, Z, C, Y, X)` volumetric movie over static 3D `(Z, Y, X)` or
+    tracked 4D `(T, Z, Y, X)` integer cell masks (`label >= 1`) in pure PyTorch.
 
-    Returns `(cell_ids, traces_N_C_T, vox_counts_N, centroids_zyx_N_3)`.
+    Returns
+    -------
+    tuple[list[int], np.ndarray, np.ndarray, np.ndarray]
+        `(cell_ids, traces_N_C_T, vox_counts_N, centroids_zyx_N_3)` where `traces_N_C_T`
+        has shape `(N_cells, C, T)`, `vox_counts_N` is cell volume in voxels, and
+        `centroids_zyx_N_3` gives `(z, y, x)` voxel centroids.
     """
-    import numpy as np
-
     src_t = torch.as_tensor(np.asarray(vol_5d) if not isinstance(vol_5d, torch.Tensor) else vol_5d)
     if src_t.dim() != 5:
         raise ValueError(f"Expected 5D (T, Z, C, H, W) tensor, got {tuple(src_t.shape)}")
@@ -387,6 +435,7 @@ def extract_cell_traces_from_volume(vol_5d, masks):
     if pos.numel() == 0:
         return [], np.empty((0, C, T), dtype=np.float32), np.empty((0,), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
 
+    # Build a dense label lookup table so sparse 3D segmentation IDs reduce without wasted bins
     uniq = torch.unique(pos, sorted=True)
     cell_ids = [int(x) for x in uniq.tolist()]
     N = len(cell_ids)
@@ -398,6 +447,7 @@ def extract_cell_traces_from_volume(vol_5d, masks):
     n_vox = Z * H * W
 
     if m_dev.dim() == 3:
+        # Static 3D volume mask: vectorize across all timepoints and channels simultaneously
         idx_flat = lut[m_dev.clamp(min=0, max=max_id).reshape(-1)]
         idx_safe = torch.where(idx_flat >= 0, idx_flat, N)
         src = src_t.permute(0, 2, 1, 3, 4).float().reshape(T * C, n_vox)
@@ -414,6 +464,7 @@ def extract_cell_traces_from_volume(vol_5d, masks):
         return cell_ids, traces, counts, centroids
 
     if m_dev.dim() == 4:
+        # Tracked 4D volume mask: reduce each 3D Z-stack timepoint sequentially
         if m_dev.shape[0] != T:
             raise ValueError(f"4D mask temporal dim {m_dev.shape[0]} does not match volume T={T}")
         traces = np.full((N, C, T), np.nan, dtype=np.float32)
@@ -451,22 +502,26 @@ def extract_cell_traces_from_volume(vol_5d, masks):
 
 
 def extract_roi_timeseries(
-    image,
-    masks,
+    image: Any,
+    masks: torch.Tensor | np.ndarray,
     *,
-    channel_names=None,
-    dt_s=None,
+    channel_names: Sequence[str] | str | None = None,
+    dt_s: float | None = None,
     as_dataframe: bool = False,
-):
+) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray] | pd.DataFrame:
     """
-    Unified vectorized ROI trace extractor supporting 3D `(T, Y, X)`, 4D `(T, C, Y, X)`,
-    and 5D `(T, Z, C, Y, X)` movies (including `CellStreamTensor`) over static `(Y, X)` /
-    `(Z, Y, X)` or tracked `(T, Y, X)` / `(T, Z, Y, X)` integer masks.
+    Unified vectorized ROI fluorescence trace extractor supporting 3D `(T, Y, X)`,
+    4D `(T, C, Y, X)`, and 5D `(T, Z, C, Y, X)` movies (including `CellStreamTensor`
+    with attached frame interval `dt_s` in seconds) over static `(Y, X)` / `(Z, Y, X)`
+    or tracked `(T, Y, X)` / `(T, Z, Y, X)` integer masks.
 
-    Returns `(cell_ids, traces_N_C_T, sizes_N, centroids)` by default, or a tidy
-    long-form `pandas.DataFrame` when `as_dataframe=True`.
+    Returns
+    -------
+    tuple[list[int], np.ndarray, np.ndarray, np.ndarray] | pd.DataFrame
+        `(cell_ids, traces_N_C_T, sizes_N, centroids)` by default, or a tidy long-form
+        `pandas.DataFrame` with `cell_id`, `channel`, `frame`, `mean`, and optional
+        `time_s` (seconds) columns when `as_dataframe=True`.
     """
-    import numpy as np
     from .tensor import extract_metadata
 
     meta = extract_metadata(image, copy_obj=False)
@@ -479,6 +534,7 @@ def extract_roi_timeseries(
     if not as_dataframe:
         return cell_ids, traces, sizes, centroids
 
+    # Assemble tidy long-form trace table using physical frame interval dt_s (seconds) when available
     N, C, T = traces.shape
     eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
         float(meta.dt_s) if (meta is not None and meta.dt_s) else None
@@ -495,7 +551,7 @@ def extract_roi_timeseries(
     time_s = frames.astype(np.float64) * eff_dt if eff_dt is not None else None
     for idx, cid in enumerate(cell_ids):
         for c in range(C):
-            d = {
+            d: dict[str, Any] = {
                 "cell_id": int(cid),
                 "channel": ch_names[c],
                 "frame": frames,

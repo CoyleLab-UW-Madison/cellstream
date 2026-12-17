@@ -25,12 +25,21 @@ or bandpass + Hilbert transform):
 
 from __future__ import annotations
 
+from typing import Any, Optional, Tuple, Union
+
 import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 
-def phase_velocity(phase, epsilon=1e-4, smooth_sigma=None, device='cpu', row_blocks='auto', disable_tqdm=False):
+def phase_velocity(
+    phase: torch.Tensor,
+    epsilon: float = 1e-4,
+    smooth_sigma: Optional[float] = None,
+    device: Union[str, torch.device] = "cpu",
+    row_blocks: Union[str, int] = "auto",
+    disable_tqdm: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute instantaneous wave velocity, speed, and spatial wavenumber from a
     phase movie `(..., T, Y, X)` using branch-cut-free complex differentiation
@@ -123,14 +132,15 @@ def phase_velocity(phase, epsilon=1e-4, smooth_sigma=None, device='cpu', row_blo
         z_center = z_slice[:, 1:-1, 1:-1, 1:-1]
         z_conj = z_center.conj()
         
-        # Divide by R^2 to get the true phase gradient of the smoothed complex field
-        # R^2 = |Z|^2 = Z * Z_conj
+        # Recover branch-cut-free phase derivatives via Im(Z* dZ) / |Z|^2 so +-pi wrap seams
+        # never produce spurious 2*pi/px gradient spikes.
         R2 = (z_center * z_conj).real + 1e-8
         
         dphi_dx = (z_conj * dz_dx).imag / R2
         dphi_dy = (z_conj * dz_dy).imag / R2
         dphi_dt = (z_conj * dz_dt).imag / R2
         
+        # Iso-phase wavefront velocity normal to constant-phase contours: v = -(dphi/dt) * grad(phi) / (|grad(phi)|^2 + eps)
         grad_sq = dphi_dx**2 + dphi_dy**2 + epsilon
         
         vx = -dphi_dt * dphi_dx / grad_sq
@@ -153,25 +163,25 @@ def generate_streamlines(
     decay: float = 0.85, 
     velocity_multiplier: float = 1.0,
     device: str = 'cpu',
-    mask: torch.Tensor = None,
+    mask: Optional[torch.Tensor] = None,
     inject_rate: float = 0.05
-):
+) -> torch.Tensor:
     """
-    Generate a dense (T, Y, X) image stack of glowing particle streamlines
-    traced through the velocity field using Euler integration with continuous
-    particle injection.
+    Generate a dense `(T, Y, X)` movie of advected tracer streamlines through a
+    wave velocity field `(T, 2, Y, X)` using Euler integration and exponential
+    comet-tail persistence.
     
     Args:
-        velocity: (T, 2, Y, X) tensor of phase velocity
-        num_particles: Target number of tracer particles
-        decay: Persistence of comet tails [0.0 - 1.0]
-        velocity_multiplier: Scale particle speeds
-        device: 'cpu' or 'cuda'
-        mask: Optional (T, Y, X) or (Y, X) mask tensor
-        inject_rate: Fraction of num_particles to inject per frame
+        velocity: `(T, 2, Y, X)` tensor of phase velocity (`pixels / frame`).
+        num_particles: Target number of virtual tracer particles.
+        decay: Frame-to-frame persistence of comet tails in `[0.0, 1.0]`.
+        velocity_multiplier: Scale factor applied to particle advection speed.
+        device: `'cpu'`, `'cuda'`, or `'mps'`.
+        mask: Optional `(T, Y, X)` or `(Y, X)` foreground cell/tissue mask tensor.
+        inject_rate: Fraction of `num_particles` freshly injected per frame.
         
     Returns:
-        images: (T, Y, X) image tensor of glowing particle traces
+        `(T, Y, X)` float32 tensor of normalized streamline intensities in `[0, 1]`.
     """
     velocity = velocity.to(device)
     T, _, H, W = velocity.shape
@@ -186,7 +196,7 @@ def generate_streamlines(
         if num_valid == 0:
             mask = None
             
-    def spawn_particles(n):
+    def spawn_particles(n: int) -> torch.Tensor:
         if mask is not None:
             idx = torch.randint(0, num_valid, (n,), device=device)
             py = valid_y[idx].float()
@@ -267,16 +277,23 @@ def generate_instantaneous_streamlines(
     steps: int = 50, 
     velocity_multiplier: float = 1.0,
     device: str = 'cpu',
-    mask: torch.Tensor = None
-):
+    mask: Optional[torch.Tensor] = None
+) -> torch.Tensor:
     """
-    Generate a dense (T, Y, X) image stack of instantaneous streamlines.
-    For each frame, time is frozen and particles are integrated along the static field.
+    Generate a `(T, Y, X)` stack of frozen-time instantaneous streamlines by
+    integrating virtual tracer particles for `steps` iterations through each
+    frame's static wave velocity field `(2, Y, X)`.
     
     Args:
-        velocity: (T, 2, Y, X) tensor
-        num_particles: Number of tracer particles per frame
-        steps: How many integration steps to trace the line
+        velocity: `(T, 2, Y, X)` phase velocity tensor (`pixels / frame`).
+        num_particles: Number of tracer particles integrated per frame.
+        steps: Number of Euler integration steps traced per frozen frame.
+        velocity_multiplier: Step-size multiplier in pixel units.
+        device: `'cpu'`, `'cuda'`, or `'mps'`.
+        mask: Optional `(T, Y, X)` or `(Y, X)` foreground mask tensor.
+
+    Returns:
+        `(T, Y, X)` float32 streamline density tensor in `[0, 1]`.
     """
     velocity = velocity.to(device)
     T, _, H, W = velocity.shape
@@ -289,7 +306,7 @@ def generate_instantaneous_streamlines(
         if num_valid == 0:
             mask = None
             
-    def get_particles(n):
+    def get_particles(n: int) -> torch.Tensor:
         if mask is not None:
             idx = torch.randint(0, num_valid, (n,), device=device)
             py = valid_y[idx].float()
@@ -330,8 +347,7 @@ def generate_instantaneous_streamlines(
                 m_sampled = F.grid_sample(mask_t, grid_coords, mode='nearest', padding_mode='zeros', align_corners=True)
                 out_of_bounds = out_of_bounds | (m_sampled.view(num_particles) < 0.5)
                 
-            # For static streamlines, we don't necessarily respawn, we just stop drawing them.
-            # But to keep density even, we can respawn out-of-bounds particles!
+            # Respawn out-of-bounds particles inside the valid mask/field to keep streamline density uniform.
             if out_of_bounds.any():
                 n_out = out_of_bounds.sum().item()
                 particles[out_of_bounds] = get_particles(n_out)
@@ -349,7 +365,13 @@ def generate_instantaneous_streamlines(
         
     return images
 
-def _get_ftle_chunk_size(H, W, integration_time, device, safety=0.5):
+def _get_ftle_chunk_size(
+    H: int,
+    W: int,
+    integration_time: int,
+    device: Union[str, torch.device],
+    safety: float = 0.5,
+) -> Union[int, float]:
     """
     Compute how many output frames can be processed per GPU chunk
     based on available VRAM.
@@ -390,13 +412,16 @@ def compute_ftle(
     integration_time: int = 20,
     delta: float = 1.0,
     device: str = 'cpu',
-    mask: torch.Tensor = None,
+    mask: Optional[torch.Tensor] = None,
     backward: bool = False,
     chunk_size: int | str = 'auto',
-    progress_bar=None,
-):
+    progress_bar: Any = None,
+) -> torch.Tensor:
     """
-    Compute the Finite-Time Lyapunov Exponent field from a velocity tensor.
+    Compute the Finite-Time Lyapunov Exponent (FTLE) field (`1 / frame`) from a
+    wave velocity tensor `(T, 2, Y, X)` to map organizing wave boundaries:
+      - Forward FTLE (`backward=False`) highlights repelling pacemaker ridges where waves originate.
+      - Backward FTLE (`backward=True`) highlights attracting collision fronts where waves annihilate.
     
     Automatically chunks the computation along the time axis when the full
     velocity tensor would exceed available GPU memory.
@@ -566,25 +591,25 @@ def generate_phase_colored_streamlines(
     decay: float = 0.85,
     velocity_multiplier: float = 1.0,
     device: str = 'cpu',
-    mask: torch.Tensor = None,
+    mask: Optional[torch.Tensor] = None,
     inject_rate: float = 0.05
-):
+) -> torch.Tensor:
     """
-    Generate an RGB (T, 3, Y, X) image stack of particle streamlines where
-    each particle is colored by the local phase value it is riding on.
+    Generate an RGB `(T, 3, Y, X)` movie of advected tracer streamlines colored
+    by the local oscillation cycle phase `[-pi, pi]` rad mapped onto a cyclic HSV hue wheel.
     
     Args:
-        velocity: (T, 2, Y, X) tensor of phase velocity
-        phase: (T, Y, X) tensor of phase values in radians [-pi, pi]
-        num_particles: Target number of tracer particles
-        decay: Persistence of comet tails [0.0 - 1.0]
-        velocity_multiplier: Scale particle speeds  
-        device: 'cpu' or 'cuda'
-        mask: Optional mask tensor
-        inject_rate: Fraction of num_particles to inject per frame
+        velocity: `(T, 2, Y, X)` tensor of phase velocity (`pixels / frame`).
+        phase: `(T, Y, X)` tensor of phase values in radians `[-pi, pi]`.
+        num_particles: Target number of tracer particles.
+        decay: Frame-to-frame persistence of comet tails in `[0.0, 1.0]`.
+        velocity_multiplier: Scale factor applied to particle speeds.
+        device: `'cpu'`, `'cuda'`, or `'mps'`.
+        mask: Optional `(T, Y, X)` or `(Y, X)` foreground mask tensor.
+        inject_rate: Fraction of `num_particles` injected per frame.
         
     Returns:
-        images: (T, 3, Y, X) float32 tensor, RGB channels in [0, 1]
+        `(T, 3, Y, X)` float32 RGB tensor with channel intensities in `[0, 1]`.
     """
     velocity = velocity.to(device)
     phase = phase.to(device)
@@ -600,7 +625,7 @@ def generate_phase_colored_streamlines(
         if num_valid == 0:
             mask = None
             
-    def spawn_particles(n):
+    def spawn_particles(n: int) -> torch.Tensor:
         if mask is not None:
             idx = torch.randint(0, num_valid, (n,), device=device)
             py = valid_y[idx].float()
@@ -613,8 +638,10 @@ def generate_phase_colored_streamlines(
         else:
             return (torch.rand((n, 2), device=device, dtype=torch.float32) * 2 - 1)
     
-    def hsv_to_rgb_fast(h, s, v):
-        """Vectorized HSV to RGB. h in [0,1], s in [0,1], v in [0,1]. Returns (3,) per element."""
+    def hsv_to_rgb_fast(
+        h: torch.Tensor, s: torch.Tensor, v: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized HSV to RGB conversion for normalized `h, s, v` in `[0, 1]`."""
         h6 = h * 6.0
         i = h6.long() % 6
         f = h6 - h6.floor()

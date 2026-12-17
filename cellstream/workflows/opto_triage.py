@@ -101,6 +101,8 @@ def partition_dmd_zones(
     roi = dmd_roi_mask.detach().cpu().numpy() if isinstance(dmd_roi_mask, torch.Tensor) else np.asarray(dmd_roi_mask)
     roi_b = roi.astype(bool)
 
+    # Dilate the DMD polygon by `guard_dilation_px` so optical scatter / diffraction halos
+    # around the illumination boundary never contaminate `out_roi` or `dark_control` baselines.
     if int(guard_dilation_px) > 0:
         dilated_roi = ndi.binary_dilation(roi_b, iterations=int(guard_dilation_px))
     else:
@@ -270,9 +272,9 @@ def _resolve_epochs(
 
 
 def run_opto_triage_workflow(
-    images_directory,
-    masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     carrier_channel: int = 0,
     cargo_channel: Optional[int] = None,
     min_freq_mhz: float = 5.0,

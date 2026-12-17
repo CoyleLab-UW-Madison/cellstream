@@ -123,6 +123,8 @@ def compute_piecewise_coupled_cwt(
         omega = torch.fft.fftfreq(L_pad, d=1.0, device=dev) * (2.0 * math.pi)
         pos_mask = (omega > 0).float()
 
+        # Analytic Morlet filter bank in Fourier space (positive frequencies only) so inverse FFT
+        # yields instantaneous amplitude |W| and cycle phase angle(W) across all scales simultaneously.
         s_t = torch.as_tensor(scales, dtype=torch.float32, device=dev).view(-1, 1)
         psi = 2.0 * pos_mask.view(1, -1) * torch.exp(-0.5 * (s_t * omega.view(1, -1) - float(morlet_w)) ** 2)
         w_full = torch.fft.ifft(fft_x.unsqueeze(2) * psi.view(1, 1, len(scales), L_pad), dim=-1) * 0.5
@@ -195,7 +197,7 @@ def compute_spatial_lock_in_coupling(
     coupling trajectories across clean temporal `segments` and return the exact
     same bundle contract as `compute_piecewise_coupled_cwt` so downstream
     `NONOSC`/sham responder calibration works identically on intracellular
-    traveling waves!
+    traveling waves.
     """
     from ..cwt.utils import (
         extract_cwt_cellstreams,
@@ -506,9 +508,9 @@ def _segments_from_epochs(epochs: Sequence[Dict[str, Any]], T: int) -> Optional[
 
 
 def run_carrier_coupling_workflow(
-    images_directory,
-    masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     carrier_channel: int = 0,
     signal_channels: Optional[Sequence[int]] = None,
     channel_names: Optional[Sequence[str]] = None,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Union
 
 import numpy as np
@@ -75,6 +76,9 @@ def compute_spatial_coherence_and_geometry(
             sim = np.exp(-np.abs(freqs[nbr] - freqs[i]) / df_scale)
             c_all[i] = float(np.mean(sim))
 
+            # Aclonal synchronization: restrict neighbor pairs to cells with distinct expression
+            # stoichiometry (|Delta log2(E/D)| > min_stoich_diff) to separate active intercellular
+            # coupling from shared sister-cell lineage protein levels.
             if has_stoich and np.isfinite(stoich[i]):
                 ac_mask = nbr & np.isfinite(stoich) & (np.abs(stoich - stoich[i]) > float(min_stoich_diff))
                 if np.any(ac_mask):
@@ -100,9 +104,9 @@ def compute_spatial_coherence_and_geometry(
 
 
 def run_stemcell_manifold_workflow(
-    images_directory,
-    masks_directory=None,
-    output=None,
+    images_directory: Union[str, Path],
+    masks_directory: Optional[Union[str, Path]] = None,
+    output: Optional[Union[str, Path]] = None,
     d_channel: int = 0,
     e_channel: Optional[int] = 1,
     min_freq_mhz: float = 8.0,

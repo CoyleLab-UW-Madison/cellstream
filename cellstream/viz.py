@@ -1,22 +1,45 @@
 """
 cellstream.viz
 
-Visualization utilities for false-color spectral projections, napari tensor
-interoperability, and painting tabular single-cell measurements onto masks.
+Visualization utilities for false-color spectral projections, napari PyTorch
+interoperability, FM-barcode spatial maps, single-cell kymographs, and 2D
+stoichiometry manifold portraits.
 """
+
+from __future__ import annotations
 
 import functools
 import logging
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import matplotlib.pyplot as plt
 import torch
 
+if TYPE_CHECKING:
+    import pandas as pd
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
+
 logger = logging.getLogger(__name__)
 
-def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
+
+def color_by_axis(
+    img: Any,
+    axis: int = 0,
+    cmap: str = "turbo",
+    proj: str = "max",
+    minmax_norm: bool = True,
+) -> torch.Tensor:
     """
-    Apply a colormap along the specified axis (e.g., frequency or filter banks).
-    Returns an RGB image tensor where the chosen axis is reduced and a trailing '3' dimension is added.
+    Encode a non-spatial axis (such as FFT frequency bins `F` in `(F, C, Y, X)` or
+    filter banks `B` in `(T, B, Y, X)`) as false-color RGB hues from `cmap`, collapsing
+    that axis via `'max'` or `'sum'` intensity projection.
+
+    Returns
+    -------
+    torch.Tensor
+        RGB float tensor with `axis` removed and a trailing `3` `(R, G, B)` dimension
+        appended (for example, `(F, C, Y, X)` -> `(C, Y, X, 3)`).
     """
     from .utils import _coerce_tensor
 
@@ -28,36 +51,35 @@ def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
     if axis >= img.ndim - 2:
         raise ValueError("Cannot color along the spatial dimensions (last two dimensions).")
 
-    # Normalize
+    # Optionally rescale intensities to [0, 1] before weighting RGB hues
     if minmax_norm:
         img_min = img.min()
         img_max = img.max()
         img = (img - img_min) / (img_max - img_min + 1e-8)
 
-    # Move the chosen axis to the front
+    # Move the colored axis (e.g. frequency bin) to axis 0 for uniform broadcasting
     img_moved = img.movedim(axis, 0)
     F = img_moved.shape[0]
     X, Y = img_moved.shape[-2], img_moved.shape[-1]
-    
-    # Identify the remaining dimensions before X and Y
+
+    # Flatten any intermediate axes (e.g. time or channel) so planes render sequentially without OOM
     other_dims = list(img_moved.shape[1:-2])
-    
-    # Flatten them into a single dimension C to process sequentially (prevents OOM on large stacks)
     import numpy as np
+
     C = int(np.prod(other_dims)) if len(other_dims) > 0 else 1
-    
     img_reshaped = img_moved.reshape(F, C, X, Y)
 
-    # Generate colors
+    # Sample one RGB triplet per bin along the chosen colormap
     colors = torch.tensor(plt.get_cmap(cmap).resampled(F)(range(F)), dtype=img.dtype, device=img.device)[:, :3]
-    colors = colors[:, None, None, :] # (F, 1, 1, 3)
+    colors = colors[:, None, None, :]  # (F, 1, 1, 3)
 
     out = torch.zeros((C, X, Y, 3), dtype=img.dtype, device=img.device)
 
     from tqdm.auto import tqdm
+
     for c in tqdm(range(C), desc="Coloring frames", leave=False):
-        channel_img = img_reshaped[:, c, :, :] # (F, X, Y)
-        color_stack = colors * channel_img[:, :, :, None] # (F, X, Y, 3)
+        channel_img = img_reshaped[:, c, :, :]  # (F, Y, X)
+        color_stack = colors * channel_img[:, :, :, None]  # (F, Y, X, 3)
 
         if proj == "max":
             out[c] = color_stack.max(dim=0).values
@@ -66,13 +88,14 @@ def color_by_axis(img, axis=0, cmap="turbo", proj="max", minmax_norm=True):
         else:
             raise ValueError("proj must be 'max' or 'sum'")
 
-    # Reshape the output back to the original layout (excluding the colored axis, plus RGB)
+    # Restore original leading dimensions with trailing RGB axis
     out = out.reshape(*other_dims, X, Y, 3)
 
     return out
 
-def patch_napari_for_torch():
-    """Patch napari Viewer methods to convert PyTorch tensors to NumPy arrays automatically."""
+
+def patch_napari_for_torch() -> None:
+    """Monkey-patch `napari.Viewer` layer methods so GPU/CPU `torch.Tensor` inputs detach to NumPy automatically."""
     try:
         import napari
     except ImportError:
@@ -82,21 +105,26 @@ def patch_napari_for_torch():
     if getattr(napari.Viewer, "_cellstream_torch_patched", False):
         return
 
-    def _to_numpy(x):
+    def _to_numpy(x: Any) -> Any:
+        """Detach a PyTorch tensor to CPU NumPy, leaving non-tensor inputs untouched."""
         if isinstance(x, torch.Tensor):
             return x.detach().cpu().numpy()
         return x
 
-    def _wrap(method):
+    def _wrap(method: Callable[..., Any]) -> Callable[..., Any]:
+        """Wrap an instance Viewer.add_* method to coerce tensor layer data."""
         @functools.wraps(method)
-        def wrapper(self, data, *args, **kwargs):
+        def wrapper(self: Any, data: Any, *args: Any, **kwargs: Any) -> Any:
             return method(self, _to_numpy(data), *args, **kwargs)
+
         return wrapper
 
-    def _wrap_func(func):
+    def _wrap_func(func: Callable[..., Any]) -> Callable[..., Any]:
+        """Wrap a top-level napari.view_* helper to coerce tensor layer data."""
         @functools.wraps(func)
-        def wrapper(data, *args, **kwargs):
+        def wrapper(data: Any, *args: Any, **kwargs: Any) -> Any:
             return func(_to_numpy(data), *args, **kwargs)
+
         return wrapper
 
     for meth_name in ("add_image", "add_labels", "add_points", "add_shapes"):
@@ -111,10 +139,20 @@ def patch_napari_for_torch():
     logger.debug("Patched napari Viewer for PyTorch tensors.")
 
 
-def map_data_onto_mask(mask, df, column):
+def map_data_onto_mask(
+    mask: torch.Tensor | Any,
+    df: pd.DataFrame,
+    column: str,
+) -> torch.Tensor:
     """
-    Paint per-cell scalar values from `df[column]` back onto a 2D/3D integer
-    segmentation `mask` so spatial phenotypes can be visualized in situ.
+    Paint per-cell scalar measurements from `df[column]` back onto a 2D `(Y, X)` or
+    3D `(T, Y, X)` / `(Z, Y, X)` integer segmentation `mask` via a direct lookup table
+    so single-cell phenotypes can be inspected in situ.
+
+    Returns
+    -------
+    torch.Tensor
+        Spatial tensor matching `mask.shape` filled with each cell's `df[column]` value.
     """
     if "cell_id" in df.columns:
         df = df.set_index("cell_id")
@@ -123,6 +161,7 @@ def map_data_onto_mask(mask, df, column):
     cell_ids = torch.as_tensor(df.index.to_numpy(), dtype=torch.long)
     values = torch.as_tensor(df[column].to_numpy())
 
+    # Index a 1D lookup table `lut[label_id] = value` directly with the integer label mask
     max_id = max(int(mask_cpu.max().item()), int(cell_ids.max().item()) if cell_ids.numel() > 0 else 0)
     lut = torch.zeros(max_id + 1, dtype=values.dtype)
     lut[cell_ids] = values
@@ -130,30 +169,35 @@ def map_data_onto_mask(mask, df, column):
 
 
 def plot_fm_barcode(
-    freq_map,
-    z_map=None,
-    masks=None,
+    freq_map: Any,
+    z_map: Any = None,
+    masks: Any = None,
     *,
     z_thresh: float = 3.5,
     carrier_channel: int = 0,
-    vmin=None,
-    vmax=None,
+    vmin: float | None = None,
+    vmax: float | None = None,
     cmap: str = "turbo",
-    pixel_um=None,
-    scalebar_um=None,
+    pixel_um: float | None = None,
+    scalebar_um: float | None = None,
     title: str = "FM Barcode Map",
     colorbar_label: str = "Frequency (mHz)",
     contour_color: str = "white",
-    ax=None,
-    figsize=(6.5, 5.5),
-):
+    ax: Axes | None = None,
+    figsize: tuple[float, float] = (6.5, 5.5),
+) -> tuple[Figure, Axes]:
     """
-    Render a 2D SNR-gated spatial FM-barcode map with optional cell-mask contours
-    and physical micron scale bar. Returns `(fig, ax)`.
+    Render a 2D `(Y, X)` SNR-gated spatial frequency-modulation (FM) barcode map
+    (in `mHz`) with optional cell-boundary contours and a calibrated `µm` scale bar.
 
-    Accepts either a 2D array/tensor `freq_map`, or a dictionary returned by
-    `segment_fm_barcodes(..., return_features=True)`, `generate_vocoder_features`,
-    or `query_fft_features`.
+    Accepts either a 2D `(Y, X)` / 3D `(C, Y, X)` frequency array or a feature
+    dictionary from `segment_fm_barcodes(..., return_features=True)`,
+    `generate_vocoder_features`, or `query_fft_features`.
+
+    Returns
+    -------
+    tuple[Figure, Axes]
+        Matplotlib `(fig, ax)` pair.
     """
     import numpy as np
 
@@ -175,6 +219,7 @@ def plot_fm_barcode(
         f_arr = f_arr[min(int(carrier_channel), f_arr.shape[0] - 1)]
     f_arr = f_arr.astype(np.float32, copy=True)
 
+    # Mask non-oscillating background pixels below the spectral SNR cutoff z_thresh as dark NaNs
     if z_map is not None:
         z_arr = z_map.detach().cpu().numpy() if isinstance(z_map, torch.Tensor) else np.asarray(z_map)
         if z_arr.ndim == 3:
@@ -192,13 +237,14 @@ def plot_fm_barcode(
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize)
     else:
-        fig = ax.get_figure()
+        fig = ax.get_figure()  # type: ignore[assignment]
 
     cm = plt.get_cmap(cmap).copy()
     cm.set_bad(color="#14161a")
     im = ax.imshow(f_arr, cmap=cm, vmin=vmin, vmax=vmax, interpolation="nearest")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label=colorbar_label)
 
+    # Overlay inner segmentation boundaries when cell/domain masks are supplied
     if masks is not None:
         from skimage.segmentation import find_boundaries
 
@@ -214,6 +260,7 @@ def plot_fm_barcode(
             overlay[bnd] = rgba
             ax.imshow(overlay, interpolation="nearest")
 
+    # Draw a physical scale bar in micrometers (µm) when pixel calibration is known
     if pixel_um is not None and float(pixel_um) > 0:
         H, W = f_arr.shape
         px_u = float(pixel_um)
@@ -247,34 +294,43 @@ def plot_fm_barcode(
 
 
 def plot_trace_kymograph(
-    data,
-    time_s=None,
+    data: Any,
+    time_s: Sequence[float] | Any = None,
     *,
-    channel=None,
-    feature=None,
+    channel: str | int | None = None,
+    feature: str | None = None,
     value_col: str = "mean",
     cell_col: str = "cell_id",
-    time_col=None,
+    time_col: str | None = None,
     exclude_background: bool = True,
     sort_by: str = "post_mean",
-    split_at_s=None,
-    vmin=None,
-    vmax=None,
+    split_at_s: float | None = None,
+    vmin: float | None = None,
+    vmax: float | None = None,
     cmap: str = "magma",
-    title=None,
-    ylabel=None,
+    title: str | None = None,
+    ylabel: str | None = None,
     trace_color: str = "#1f77b4",
-    figsize=(8.0, 5.6),
-    axes=None,
-):
+    figsize: tuple[float, float] = (8.0, 5.6),
+    axes: tuple[Axes, Axes] | None = None,
+) -> tuple[Figure, tuple[Axes, Axes]]:
     """
-    Plot a stacked single-cell kymograph heatmap (top) and population median +/- IQR
-    trace (bottom) from either a tidy `pandas.DataFrame` (from `cs.cwt` / `cs.stft` /
-    `extract_roi_timeseries`) or a 2D `(N_cells, T)` matrix. Returns `(fig, (ax_kymo, ax_trace))`.
+    Plot a stacked single-cell kymograph heatmap `(N_cells, T)` (top panel) alongside
+    the population median and interquartile range (`25-75%`) trajectory over time in `s`
+    or frames (bottom panel).
+
+    Accepts either a tidy `pandas.DataFrame` (from `cellstream.cwt`, `cellstream.stft`,
+    or `extract_roi_timeseries(..., as_dataframe=True)`) or a 2D `(N_cells, T)` matrix.
+
+    Returns
+    -------
+    tuple[Figure, tuple[Axes, Axes]]
+        `(fig, (ax_kymograph, ax_population_trace))`.
     """
     import numpy as np
     import pandas as pd
 
+    # Pivot tidy single-cell DataFrame rows into a 2D (N_cells, T) cell-by-time matrix
     if isinstance(data, pd.DataFrame):
         sub = data.copy()
         if channel is not None and "channel" in sub.columns:
@@ -303,6 +359,7 @@ def plot_trace_kymograph(
         if ylabel is None:
             ylabel = "Amplitude"
 
+    # Rank cells vertically by post-perturbation response, peak level, or overall mean
     n_cells, n_t = mat.shape
     if n_cells > 1 and sort_by and str(sort_by).lower() not in ("none", "cell_id"):
         sb = str(sort_by).lower()
@@ -325,7 +382,7 @@ def plot_trace_kymograph(
         )
     else:
         ax_k, ax_t = axes
-        fig = ax_k.get_figure()
+        fig = ax_k.get_figure()  # type: ignore[assignment]
 
     fin = mat[np.isfinite(mat)]
     if vmin is None:
@@ -353,6 +410,7 @@ def plot_trace_kymograph(
     if title:
         ax_k.set_title(title)
 
+    # Summarize population kinetics via median and 25th-75th percentile band
     with np.errstate(all="ignore"):
         med = np.nanmedian(mat, axis=0)
         q25 = np.nanpercentile(mat, 25.0, axis=0)
@@ -368,6 +426,7 @@ def plot_trace_kymograph(
     ax_t.grid(True, alpha=0.25)
     ax_t.legend(loc="upper left", frameon=False, fontsize=8.5)
 
+    # Mark optogenetic or pharmacological perturbation timestamp when specified
     if split_at_s is not None:
         for a in (ax_k, ax_t):
             a.axvline(float(split_at_s), color="white" if a is ax_k else "#d62728", ls="--", lw=1.4, alpha=0.9)
@@ -376,29 +435,34 @@ def plot_trace_kymograph(
 
 
 def plot_manifold_portrait(
-    df,
-    manifold=None,
+    df: pd.DataFrame,
+    manifold: Mapping[str, Any] | None = None,
     *,
-    x_col=None,
-    y_col=None,
-    color_col=None,
+    x_col: str | None = None,
+    y_col: str | None = None,
+    color_col: str | None = None,
     cmap: str = "turbo",
-    vmin=None,
-    vmax=None,
+    vmin: float | None = None,
+    vmax: float | None = None,
     show_contours: bool = True,
-    title=None,
-    xlabel=None,
-    ylabel=None,
-    colorbar_label=None,
+    title: str | None = None,
+    xlabel: str | None = None,
+    ylabel: str | None = None,
+    colorbar_label: str | None = None,
     point_size: float = 36.0,
-    ax=None,
-    figsize=(6.5, 5.4),
-):
+    ax: Axes | None = None,
+    figsize: tuple[float, float] = (6.5, 5.4),
+) -> tuple[Figure, Axes]:
     """
-    Plot a 2D empirical reference manifold `(x_col, y_col) -> target` (when `manifold`
-    from `cs.manifolds.fit_reference_manifold` is provided) with single-cell scatter
-    overlay, or a 2D `(x_col, y_col)` phase/stoichiometry scatter portrait.
-    Returns `(fig, ax)`.
+    Plot a 2D empirical expression/stoichiometry reference manifold `(x_col, y_col) -> color_col`
+    (such as oscillation frequency in `mHz` across two protein concentration axes, when
+    `manifold` from `cellstream.manifolds.fit_reference_manifold` is supplied) overlaid
+    with single-cell scatter measurements.
+
+    Returns
+    -------
+    tuple[Figure, Axes]
+        Matplotlib `(fig, ax)` pair.
     """
     import numpy as np
 
@@ -414,6 +478,7 @@ def plot_manifold_portrait(
     yv = sub[y_col].to_numpy(dtype=np.float64)
     cv = sub[color_col].to_numpy(dtype=np.float64)
 
+    # Share a unified color scale between the background reference surface and overlaid cell points
     all_vals = [cv]
     if isinstance(manifold, dict) and "grid" in manifold:
         all_vals.append(np.asarray(manifold["grid"], dtype=np.float64).ravel())
@@ -428,9 +493,10 @@ def plot_manifold_portrait(
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize)
     else:
-        fig = ax.get_figure()
+        fig = ax.get_figure()  # type: ignore[assignment]
 
-    mappable = None
+    # Render continuous reference surface and iso-frequency contour lines when a fitted manifold is provided
+    mappable: Any = None
     if isinstance(manifold, dict) and "grid" in manifold:
         grid = np.asarray(manifold["grid"], dtype=np.float64)
         x0, x1 = manifold["x_bounds"]
