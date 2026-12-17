@@ -483,3 +483,97 @@ normalize_histogram = false
     assert "fft" in store
     fft_proc = store["fft"]["processed"]
     assert "frequencies" in fft_proc
+
+
+def test_nd2_auto_exposure_delay_estimation_and_turret_detection(tmp_path):
+    """When ND2 stamps identical per-channel relativeTimeMs, auto-estimate delays from Plane #k Exposure & Readout."""
+    desc_3ch = (
+        "Metadata:\n"
+        "Camera Name: Prime 95B, A19H203003\n"
+        "Plane #1:\n"
+        " Name: 555\n"
+        " Component Count: 1\n"
+        " Camera Settings:   Binning: 1x1\n"
+        "  Exposure: 50 ms\n"
+        "  Readout Speed: 100.0MHz\n"
+        "  Nikon Ti2, FilterChanger(Turret-Up): 2 (Full Multiband Penta)\n"
+        "  Nikon Ti2, FilterChanger(Turret-Lo): 1 (Empty)\n"
+        "Plane #2:\n"
+        " Name: 475\n"
+        " Component Count: 1\n"
+        " Camera Settings:   Binning: 1x1\n"
+        "  Exposure: 50 ms\n"
+        "  Readout Speed: 100.0MHz\n"
+        "  Nikon Ti2, FilterChanger(Turret-Up): 2 (Full Multiband Penta)\n"
+        "  Nikon Ti2, FilterChanger(Turret-Lo): 1 (Empty)\n"
+        "Plane #3:\n"
+        " Name: DAPI\n"
+        " Component Count: 1\n"
+        " Camera Settings:   Binning: 1x1\n"
+        "  Exposure: 100 ms\n"
+        "  Readout Speed: 100.0MHz\n"
+        "  Nikon Ti2, FilterChanger(Turret-Up): 6 (Empty)\n"
+        "  Nikon Ti2, FilterChanger(Turret-Lo): 2 (DAPI)\n"
+    )
+
+    class _MockFastLambdaND2:
+        def __init__(self, n_ch=3, desc=desc_3ch):
+            self.sizes = {"T": 8, "C": n_ch, "Y": 1608, "X": 1608}
+            self.shape = (8, n_ch, 1608, 1608)
+            self.dtype = np.dtype("uint16")
+            self.text_info = {"description": desc}
+            names = ["555", "475", "DAPI"][:n_ch]
+            self.metadata = SimpleNamespace(
+                channels=[
+                    SimpleNamespace(
+                        channel=SimpleNamespace(name=nm),
+                        microscope=SimpleNamespace(objectiveMagnification=20.0, objectiveNumericalAperture=0.75),
+                    )
+                    for nm in names
+                ]
+            )
+            self.rois = {}
+            self._rdr = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def voxel_size(self):
+            return SimpleNamespace(x=0.36, y=0.36, z=None)
+
+        def frame_metadata(self, idx):
+            t_ms = 10000.0 + idx * 2500.0
+            # Nikon fast-lambda stamps identical relativeTimeMs across all channels
+            return SimpleNamespace(
+                channels=[SimpleNamespace(time=SimpleNamespace(relativeTimeMs=t_ms)) for _ in range(self.sizes["C"])]
+            )
+
+        def events(self, orient="records"):
+            return [{"Time [s]": 10.0 + i * 2.5, "T Index": i} for i in range(8)]
+
+    fake_3ch = tmp_path / "fast_lambda_3ch.nd2"
+    fake_3ch.write_bytes(b"fake")
+    with patch("nd2.ND2File", return_value=_MockFastLambdaND2(n_ch=3, desc=desc_3ch)):
+        m3 = inspect_file_metadata(fake_3ch)
+
+    assert m3.dt_s == pytest.approx(2.5)
+    assert m3.stage_telemetry["channel_delays_source"] == "nd2_plane_exposure_estimate"
+    assert m3.channel_delays_s == pytest.approx([0.0, 0.0659, 0.1569], abs=1e-3)
+    assert m3.stage_telemetry["channel_midpoint_times_s"] == pytest.approx([0.025, 0.0909, 0.1819], abs=1e-3)
+    assert m3.turret_info[0]["turret_up"] == "2 (Full Multiband Penta)"
+    assert m3.turret_info[2]["turret_up"] == "6 (Empty)"
+    assert any("turret changed" in w.lower() for w in m3.warnings)
+
+    # 2-channel same-turret acquisition should estimate [0.0, 0.0659] with NO turret-switch warning
+    desc_2ch = desc_3ch.split("Plane #3:")[0]
+    fake_2ch = tmp_path / "fast_lambda_2ch.nd2"
+    fake_2ch.write_bytes(b"fake")
+    with patch("nd2.ND2File", return_value=_MockFastLambdaND2(n_ch=2, desc=desc_2ch)):
+        m2 = inspect_file_metadata(fake_2ch)
+
+    assert m2.stage_telemetry["channel_delays_source"] == "nd2_plane_exposure_estimate"
+    assert m2.channel_delays_s == pytest.approx([0.0, 0.0659], abs=1e-3)
+    assert not any("turret changed" in w.lower() for w in m2.warnings)

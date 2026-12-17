@@ -444,8 +444,31 @@ def _extract_nd2_stim_rois(f: Any) -> List[Dict[str, Any]]:
     return rois_out
 
 
+def _parse_nd2_duration_s(raw: str) -> Optional[float]:
+    """Parse Nikon Elements duration text such as '50 ms', '0.1 s', or '500 us' into seconds."""
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(ms|msec|s|sec|us|usec|µs|μs)\b", str(raw or ""), flags=re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit in ("ms", "msec"):
+        return val * 1e-3
+    if unit in ("us", "usec", "µs", "μs"):
+        return val * 1e-6
+    return val
+
+
+def _parse_nd2_readout_mhz(raw: str) -> Optional[float]:
+    """Parse Nikon Elements readout speed such as '100.0MHz' or '500 kHz' into MHz."""
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(mhz|khz)\b", str(raw or ""), flags=re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val * 1e-3 if m.group(2).lower() == "khz" else val
+
+
 def _parse_nd2_turret_planes(desc: str) -> List[Dict[str, Any]]:
-    """Extract per-plane optical/turret configuration lines from ND2 text_info description."""
+    """Extract per-plane optical, exposure, readout, and turret settings from ND2 text_info description."""
     planes: List[Dict[str, Any]] = []
     if not desc:
         return planes
@@ -456,16 +479,114 @@ def _parse_nd2_turret_planes(desc: str) -> List[Dict[str, Any]]:
         if m:
             if current is not None:
                 planes.append(current)
-            current = {"plane_idx": int(m.group(1)), "header": line, "turret_up": None, "turret_lo": None}
+            current = {
+                "plane_idx": int(m.group(1)),
+                "header": line,
+                "name": None,
+                "exposure_s": None,
+                "readout_mhz": None,
+                "binning": None,
+                "component_count": 1,
+                "turret_up": None,
+                "turret_lo": None,
+            }
             continue
         if current is not None:
-            if "Turret-Up:" in line:
-                current["turret_up"] = line.split("Turret-Up:", 1)[1].strip()
-            elif "Turret-Lo:" in line:
-                current["turret_lo"] = line.split("Turret-Lo:", 1)[1].strip()
+            if line.startswith("Name:") and current["name"] is None:
+                current["name"] = line.split("Name:", 1)[1].strip()
+            elif "Component Count:" in line:
+                try:
+                    current["component_count"] = int(line.split("Component Count:", 1)[1].strip().split()[0])
+                except Exception:
+                    pass
+            elif "Exposure:" in line and current["exposure_s"] is None:
+                current["exposure_s"] = _parse_nd2_duration_s(line.split("Exposure:", 1)[1])
+            elif "Readout Speed:" in line and current["readout_mhz"] is None:
+                current["readout_mhz"] = _parse_nd2_readout_mhz(line.split("Readout Speed:", 1)[1])
+            elif "Binning:" in line and current["binning"] is None:
+                current["binning"] = line.split("Binning:", 1)[1].strip().split()[0]
+            elif re.search(r"Turret-Up\)?\s*:", line, flags=re.IGNORECASE):
+                current["turret_up"] = re.split(r"Turret-Up\)?\s*:", line, maxsplit=1, flags=re.IGNORECASE)[1].strip()
+            elif re.search(r"Turret-Lo\)?\s*:", line, flags=re.IGNORECASE):
+                current["turret_lo"] = re.split(r"Turret-Lo\)?\s*:", line, maxsplit=1, flags=re.IGNORECASE)[1].strip()
     if current is not None:
         planes.append(current)
     return planes
+
+
+_SCMOS_CAMERA_KEYWORDS = (
+    "prime",
+    "orca",
+    "kinetix",
+    "zyla",
+    "neo",
+    "sona",
+    "fusion",
+    "flash",
+    "iris",
+    "moment",
+    "pco",
+    "edge",
+    "cmos",
+)
+
+
+def _estimate_nd2_exposure_delays_s(
+    planes: List[Dict[str, Any]],
+    height_px: int,
+    width_px: int,
+    camera_name: str = "",
+) -> Tuple[List[float], List[float], bool]:
+    """
+    Estimate sequential per-channel exposure-midpoint delays when ND2 stamps identical
+    per-channel timestamps (typical of triggered fast-lambda LED switching on Nikon Ti2).
+
+    Returns `(rel_delays_s, midpoints_s, has_turret_switch)` where `rel_delays_s[0] == 0.0`
+    and `midpoints_s[k]` is the estimated exposure midpoint (seconds from frame start).
+    """
+    if len(planes) < 2:
+        return [], [], False
+    if any(int(p.get("component_count") or 1) > 1 for p in planes):
+        return [], [], False
+    if any(p.get("exposure_s") is None or float(p["exposure_s"]) <= 0.0 for p in planes):
+        return [], [], False
+
+    cam_lo = str(camera_name or "").lower()
+    is_scmos_cam = any(tok in cam_lo for tok in _SCMOS_CAMERA_KEYWORDS)
+    n_pix = max(0, int(height_px)) * max(0, int(width_px))
+
+    midpoints_s: List[float] = []
+    t_cursor = 0.0
+    for p in planes:
+        exp_s = float(p["exposure_s"])
+        ro_mhz = p.get("readout_mhz")
+        if ro_mhz is not None and float(ro_mhz) > 0.0 and n_pix > 0:
+            taps = 2.0 if (is_scmos_cam or float(ro_mhz) >= 50.0) else 1.0
+            readout_s = (float(n_pix) / (taps * float(ro_mhz) * 1e6)) + 0.003
+            readout_s = min(0.5, max(0.003, readout_s))
+        else:
+            readout_s = 0.015
+
+        mid_s = t_cursor + 0.5 * exp_s
+        midpoints_s.append(round(mid_s, 5))
+        p["midpoint_s"] = round(mid_s, 5)
+        p["readout_s"] = round(readout_s, 5)
+        t_cursor += exp_s + readout_s
+
+    t0 = midpoints_s[0]
+    rel_delays_s = [round(m - t0, 4) for m in midpoints_s]
+
+    has_turret_switch = False
+    for prev_p, cur_p in zip(planes[:-1], planes[1:]):
+        for key in ("turret_up", "turret_lo"):
+            a, b = prev_p.get(key), cur_p.get(key)
+            if a and b and str(a).strip() != str(b).strip():
+                has_turret_switch = True
+                break
+        if has_turret_switch:
+            break
+
+    return rel_delays_s, midpoints_s, has_turret_switch
 
 
 def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
@@ -536,6 +657,9 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
 
         # Inter-channel acquisition timestamps / turret switching delays at T=0
         channel_delays_s: List[float] = [0.0] * C
+        channel_delays_source: str = "none"
+        channel_midpoint_times_s: List[float] = []
+        turret_switch_unmeasured: bool = False
         try:
             fm0 = f.frame_metadata(0)
             if fm0 is not None and getattr(fm0, "channels", None):
@@ -547,8 +671,23 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
                 if len(ch_times) >= C and ch_times[0] is not None:
                     t0_c = ch_times[0]
                     channel_delays_s = [float(t - t0_c) if t is not None else 0.0 for t in ch_times[:C]]
+                    if any(abs(d) > 1e-6 for d in channel_delays_s):
+                        channel_delays_source = "nd2_frame_timestamps"
         except Exception:
             pass
+
+        if C > 1 and channel_delays_source == "none" and len(turret_info) >= C:
+            est_delays, est_mids, has_turret_sw = _estimate_nd2_exposure_delays_s(
+                turret_info[:C],
+                height_px=sizes["Y"],
+                width_px=sizes["X"],
+                camera_name=camera_name,
+            )
+            if len(est_delays) == C and any(abs(d) > 1e-6 for d in est_delays):
+                channel_delays_s = est_delays
+                channel_midpoint_times_s = [round(m, 4) for m in est_mids]
+                channel_delays_source = "nd2_plane_exposure_estimate"
+                turret_switch_unmeasured = bool(has_turret_sw)
 
         # Timeline timestamps & dt_s without reading pixels
         timestamps_s: List[float] = []
@@ -679,7 +818,10 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
             "stage_xy_max_disp_um": round(stage_xy_max_disp_um, 4),
             "stage_z_range_um": round(stage_z_range_um, 4),
             "pfs_locked_frac": round(pfs_locked_frac, 4) if pfs_locked_frac is not None else None,
+            "channel_delays_source": channel_delays_source,
         }
+        if channel_midpoint_times_s:
+            stage_telemetry["channel_midpoint_times_s"] = channel_midpoint_times_s
 
         dmd_rois = _extract_nd2_stim_rois(f)
         epochs = build_epochs_from_pulses(stim_pulses, timestamps_s)
@@ -693,6 +835,11 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
             )
             warnings_list.append(
                 f"Inter-channel acquisition delay detected [{lag_desc}] (turret/plane switch); enable phase compensation."
+            )
+        if turret_switch_unmeasured:
+            warnings_list.append(
+                "Filter turret changed between ND2 planes while per-channel timestamps were identical; "
+                "auto channel_delays_s reflects exposure+readout only (verify turret switch time if needed)."
             )
         if Z > 1:
             warnings_list.append(
