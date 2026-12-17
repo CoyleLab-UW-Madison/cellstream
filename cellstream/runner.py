@@ -426,6 +426,7 @@ def run_job(
     fn_kwargs.pop("input", None)
     fn_kwargs.pop("name", None)
     fn_kwargs.pop("keep_raw_timeseries", None)
+    fn_kwargs.pop("output_mode", None)
     if job_type == "fft" and "use_gpu" in fn_kwargs:
         use_gpu_flag = bool(fn_kwargs.pop("use_gpu"))
         if "device" not in fn_kwargs:
@@ -491,8 +492,11 @@ def run_job(
             fn(**call_kw)
 
     elif mode == "zarr":
+        from .io import get_memory_zarr
+
         input_zarr = params.get("input", None)
-        if not input_zarr or not Path(input_zarr).exists():
+        is_mem_store = bool(input_zarr and get_memory_zarr(input_zarr) is not None)
+        if not input_zarr or (not is_mem_store and not Path(input_zarr).exists()):
             raise FileNotFoundError(f"Zarr store input not found: {input_zarr}")
 
         sig = inspect.signature(fn)
@@ -513,10 +517,11 @@ def run_job(
 
         input_path = Path(input_zarr)
         is_store = (
-            str(input_path).endswith(".zarr")
+            is_mem_store
+            or str(input_path).endswith(".zarr")
             or any((input_path / marker).exists() for marker in (".zgroup", ".zarray", "zarr.json"))
         )
-        if input_path.is_dir() and not is_store:
+        if not is_mem_store and input_path.is_dir() and not is_store:
             zarr_stores = sorted(input_path.glob("*.zarr"))
             if not zarr_stores:
                 raise FileNotFoundError(f"No .zarr stores found in directory: {input_zarr}")
@@ -533,7 +538,71 @@ def run_job(
     return chain_output_path
 
 
-def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
+def resolve_output_mode(
+    defaults: Dict[str, Any],
+    cli_override: Optional[str] = None,
+) -> str:
+    """
+    Resolve pipeline output persistence mode:
+      - `'compact'`: stream per-movie in RAM; write flat tables/masks + compact `.zarr` (NO raw/processed timeseries).
+      - `'tables'`:  stream per-movie in RAM; write ONLY flat tables/masks (NO `.zarr` store at all).
+      - `'full'`:    archival disk-backed `.zarr` including `raw_timeseries` and `processed`.
+    """
+    raw = cli_override if (cli_override is not None and str(cli_override).strip()) else defaults.get("output_mode")
+    if raw is not None and str(raw).strip():
+        m = str(raw).strip().lower()
+        if m in ("compact", "tables", "full"):
+            return m
+        if m in ("tables_only", "flat", "minimal", "none"):
+            return "tables"
+        raise ValueError(f"Unknown output_mode '{raw}'. Expected 'compact', 'tables', or 'full'.")
+    if "keep_raw_timeseries" in defaults:
+        return "full" if bool(defaults["keep_raw_timeseries"]) else "compact"
+    return "full"
+
+
+def _dir_size_mb(path: Path) -> float:
+    total = 0
+    if path.is_file():
+        return float(path.stat().st_size) / (1024.0 * 1024.0)
+    for root_d, _dirs, files in os.walk(str(path)):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root_d, fn))
+            except OSError:
+                pass
+    return float(total) / (1024.0 * 1024.0)
+
+
+def _split_streamable_ingest_prefix(jobs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    If `jobs` starts with `ingest`, return `(per_movie_stages_after_ingest, trailing_jobs)`.
+    Otherwise return `([], jobs)` to indicate standard stage-by-stage execution.
+    """
+    if not jobs or str(jobs[0].get("type", "")).lower() != "ingest":
+        return [], list(jobs)
+
+    per_movie: List[Dict[str, Any]] = []
+    split_idx = 1
+    for idx in range(1, len(jobs)):
+        je = jobs[idx]
+        jtype = str(je.get("type", "")).lower()
+        if jtype in DATASET_ZARR_JOBS:
+            break
+        if JOB_DISPATCH.get(jtype, {}).get("zarr") is None:
+            break
+        if je.get("images") or je.get("input"):
+            break
+        per_movie.append(je)
+        split_idx = idx + 1
+    return per_movie, list(jobs[split_idx:])
+
+
+def run_pipeline(
+    config_path: str | Path,
+    dry_run: bool = False,
+    output_mode: Optional[str] = None,
+) -> None:
     """
     Parse and execute a multi-step job pipeline from a TOML configuration file.
 
@@ -543,18 +612,171 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
         Path to the TOML job configuration file.
     dry_run : bool, default False
         If True, prints execution plan without executing jobs.
+    output_mode : {'compact', 'tables', 'full'}, optional
+        Optional override for `[defaults].output_mode`.
+        - `'compact'`: per-movie in-memory streaming; saves flat tables/masks + compact `.zarr` (no timeseries).
+        - `'tables'`:  per-movie in-memory streaming; saves ONLY flat tables/masks (no `.zarr` folder).
+        - `'full'`:    disk-backed archival `.zarr` keeping `raw_timeseries` and `processed`.
     """
+    import gc
+
     config = load_job_config(config_path)
     defaults = dict(config.get("defaults", {}))
-    keep_raw_timeseries = bool(defaults.pop("keep_raw_timeseries", True))
+    eff_output_mode = resolve_output_mode(defaults, cli_override=output_mode)
+    defaults.pop("keep_raw_timeseries", None)
+    defaults.pop("output_mode", None)
     jobs = config.get("jobs", [])
 
+    mode_desc = {
+        "compact": "compact (in-memory per-movie streaming -> tables/masks + compact .zarr without timeseries)",
+        "tables": "tables (in-memory per-movie streaming -> flat tables/masks only, no .zarr)",
+        "full": "full (archival disk-backed .zarr including raw_timeseries & processed)",
+    }[eff_output_mode]
     header = f"cellstream Pipeline {'[DRY-RUN]' if dry_run else ''}"
-    console.print(Panel(f"[bold green]{header}[/]\nConfig: [dim]{config_path}[/]", expand=False))
+    console.print(
+        Panel(
+            f"[bold green]{header}[/]\nConfig: [dim]{config_path}[/]\nOutput mode: [cyan]{mode_desc}[/]",
+            expand=False,
+        )
+    )
 
-    previous_output: Optional[str] = None
     total_jobs = len(jobs)
-    executed_log: List[Dict[str, Any]] = []
+    executed_log: List[Dict[str, Any]] = [
+        {
+            "type": str(je.get("type", "")).lower(),
+            "name": str(je.get("name") or je.get("type", "")),
+            "params": {k: v for k, v in je.items() if k not in ("type", "name")},
+        }
+        for je in jobs
+    ]
+
+    # Fast zero-disk-thrashing path: stream 1 movie at a time in RAM when `output_mode` is 'compact' or 'tables'
+    per_movie_jobs, trailing_jobs = _split_streamable_ingest_prefix(jobs)
+    can_stream_in_memory = (
+        (not dry_run)
+        and eff_output_mode in ("compact", "tables")
+        and len(jobs) >= 1
+        and str(jobs[0].get("type", "")).lower() == "ingest"
+        and (len(trailing_jobs) == 0 or eff_output_mode == "compact")
+    )
+
+    if can_stream_in_memory:
+        from .io import (
+            _sanitize_metadata,
+            flush_memory_zarr_to_disk,
+            register_memory_zarr,
+            unregister_memory_zarr,
+        )
+        from .stages import _clean_stem, discover_image_and_mask_pairs
+
+        ingest_entry = dict(jobs[0])
+        _, _, ingest_resolved = resolve_job_params(ingest_entry, defaults, None)
+        images_src = ingest_resolved.get("images")
+        masks_src = ingest_resolved.get("masks")
+        wc_masks_src = ingest_resolved.get("whole_cell_masks") or ingest_resolved.get("whole_cell_masks_directory")
+        if not images_src or not Path(images_src).exists():
+            raise FileNotFoundError(f"Images path not found: {images_src}")
+
+        pairs = discover_image_and_mask_pairs(images_src, masks_directory=masks_src)
+        wc_map = (
+            dict(
+                zip(
+                    [p[0] for p in pairs],
+                    [p[1] for p in discover_image_and_mask_pairs(images_src, masks_directory=wc_masks_src)],
+                )
+            )
+            if wc_masks_src
+            else {}
+        )
+
+        base_parent = Path(images_src) if Path(images_src).is_dir() else Path(images_src).parent
+        out_dir = Path(ingest_resolved.get("output") or (base_parent / "ingest_zarr"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        need_raw_after_processed = any(str(je.get("type", "")).lower() == "crop_cells" for je in per_movie_jobs)
+
+        console.print(
+            f"[bold cyan]Streaming {len(pairs)} movie(s) in-memory ({1 + len(per_movie_jobs)} stage(s)/movie, output_mode='{eff_output_mode}')...[/]"
+        )
+
+        for mov_i, (img_fp, mask_fp) in enumerate(pairs, start=1):
+            stem = _clean_stem(img_fp)
+            virtual_store = out_dir / f"{stem}.zarr"
+            console.print(f"\n[bold magenta]━━ Movie [{mov_i}/{len(pairs)}]: {img_fp.name} ━━[/]")
+            mem_root = register_memory_zarr(virtual_store)
+            try:
+                # Step 1: Ingest this single movie straight into RAM (`mem_root`)
+                single_ingest = dict(ingest_entry)
+                single_ingest["images"] = str(img_fp)
+                if mask_fp is not None:
+                    single_ingest["masks"] = str(mask_fp)
+                else:
+                    single_ingest.pop("masks", None)
+                wc_fp = wc_map.get(img_fp)
+                if wc_fp is not None:
+                    single_ingest["whole_cell_masks"] = str(wc_fp)
+                else:
+                    single_ingest.pop("whole_cell_masks", None)
+                    single_ingest.pop("whole_cell_masks_directory", None)
+
+                console.print(f"[bold blue]Step [1/{total_jobs}]:[/] Processing job type='[yellow]ingest[/]' (in-memory)...")
+                jtype0, mode0, params0 = resolve_job_params(single_ingest, defaults, None)
+                run_job(jtype0, mode0, params0, dry_run=False)
+                console.print(f"[bold green][OK] Step [1/{total_jobs}] completed in RAM.[/]")
+
+                # Steps 2..K: Run all per-movie chained stages zero-copy against `mem_root`
+                prev_out = str(virtual_store)
+                for s_off, job_entry in enumerate(per_movie_jobs, start=2):
+                    j_lbl = job_entry.get("type")
+                    console.print(f"[bold blue]Step [{s_off}/{total_jobs}]:[/] Processing job type='[yellow]{j_lbl}[/]'...")
+                    jtype, mode, resolved_params = resolve_job_params(job_entry, defaults, prev_out)
+                    run_job(jtype, mode, resolved_params, dry_run=False)
+                    # Free raw_timeseries immediately once `processed` replaces it to cut peak RAM in half
+                    if (not need_raw_after_processed) and ("processed" in mem_root) and ("raw_timeseries" in mem_root):
+                        del mem_root["raw_timeseries"]
+                    console.print(f"[bold green][OK] Step [{s_off}/{total_jobs}] completed.[/]")
+
+                mem_root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
+                mem_root.attrs["output_mode"] = eff_output_mode
+                mem_root.attrs["raw_timeseries_pruned"] = True
+
+                if eff_output_mode == "compact":
+                    flush_memory_zarr_to_disk(
+                        mem_root,
+                        virtual_store,
+                        exclude_keys=("raw_timeseries", "processed"),
+                    )
+                    mb = _dir_size_mb(virtual_store)
+                    console.print(
+                        f"[bold green][OK] Saved compact Zarr:[/] {virtual_store.name} ({mb:.1f} MB, timeseries omitted)"
+                    )
+                else:
+                    console.print(
+                        f"[bold green][OK] output_mode='tables':[/] flat tables/masks saved to {out_dir} (no .zarr written)"
+                    )
+            finally:
+                unregister_memory_zarr(virtual_store)
+                mem_root.clear()
+                del mem_root
+                gc.collect()
+
+        # Run any trailing dataset-level stages (e.g., `manifold`) over the flushed compact stores
+        if trailing_jobs:
+            prev_out = str(out_dir)
+            base_idx = 1 + len(per_movie_jobs)
+            for t_off, job_entry in enumerate(trailing_jobs, start=1):
+                s_idx = base_idx + t_off
+                console.print(f"\n[bold blue]Step [{s_idx}/{total_jobs}]:[/] Processing job type='[yellow]{job_entry.get('type')}[/]'...")
+                jtype, mode, resolved_params = resolve_job_params(job_entry, defaults, prev_out)
+                step_out = run_job(jtype, mode, resolved_params, dry_run=False)
+                if step_out is not None:
+                    prev_out = step_out
+                console.print(f"[bold green][OK] Step [{s_idx}/{total_jobs}] completed successfully.[/]")
+
+        console.print(f"\n[bold green][OK] All {total_jobs} job(s) finished (output_mode='{eff_output_mode}').[/]")
+        return
+
+    # Standard stage-by-stage path (used for `output_mode='full'`, dry-runs, or pipelines starting from an existing disk Zarr)
+    previous_output: Optional[str] = None
     touched_zarr_roots: List[str] = []
 
     for idx, job_entry in enumerate(jobs, start=1):
@@ -566,14 +788,6 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
             previous_output = step_output
             if step_output not in touched_zarr_roots:
                 touched_zarr_roots.append(step_output)
-        executed_log.append(
-            {
-                "type": str(job_type),
-                "name": str(job_entry.get("name") or job_type),
-                "mode": str(mode),
-                "params": {k: v for k, v in job_entry.items() if k not in ("type", "name")},
-            }
-        )
 
         if not dry_run:
             console.print(f"[bold green][OK] Step [{idx}/{total_jobs}] completed successfully.[/]\n")
@@ -599,7 +813,8 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
                 try:
                     root = _open_group_rw(sp)
                     root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
-                    if not keep_raw_timeseries:
+                    root.attrs["output_mode"] = eff_output_mode
+                    if eff_output_mode == "compact":
                         pruned = []
                         for ts_key in ("raw_timeseries", "processed"):
                             if ts_key in root:
@@ -608,12 +823,12 @@ def run_pipeline(config_path: str | Path, dry_run: bool = False) -> None:
                         if pruned:
                             root.attrs["raw_timeseries_pruned"] = True
                             console.print(
-                                f"[dim]Pruned {', '.join(pruned)} from {sp.name} (keep_raw_timeseries=false).[/]"
+                                f"[dim]Pruned {', '.join(pruned)} from {sp.name} (output_mode='compact').[/]"
                             )
                 except Exception as exc:
                     console.print(f"[yellow]Warning: could not finalize Zarr metadata for {sp}: {exc}[/]")
 
-    if dry_run and not keep_raw_timeseries:
-        console.print("[dim]Note: keep_raw_timeseries=false — raw_timeseries/processed will be pruned from Zarr stores after final step.[/]")
+    if dry_run and eff_output_mode in ("compact", "tables"):
+        console.print(f"[dim]Note: output_mode='{eff_output_mode}' — pipeline will stream per-movie in RAM without writing timeseries to disk.[/]")
 
     console.print(f"[bold green][OK] All {total_jobs} job(s) finished.[/]")

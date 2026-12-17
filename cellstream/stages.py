@@ -37,9 +37,11 @@ from .hilbert import hilbert_transform
 from .io import (
     create_zarr_array,
     export_imagej_hyperstack,
+    get_memory_zarr,
     load_dataframe_safely,
     load_image,
     load_masks,
+    open_pipeline_zarr,
     save_dataframe_safely,
     write_unified_zarr,
 )
@@ -323,8 +325,10 @@ def _is_zarr_store_dir(path: Path) -> bool:
 
 
 def iter_zarr_stores(zarr_path: Union[str, Path]) -> List[Path]:
-    """Resolve `zarr_path` to a sorted list of one or more `.zarr` store Paths."""
+    """Resolve `zarr_path` to a sorted list of one or more `.zarr` store Paths (disk or in-memory)."""
     p = Path(zarr_path)
+    if get_memory_zarr(p) is not None:
+        return [p]
     if not p.exists():
         raise FileNotFoundError(f"Zarr path not found: {p}")
     if _is_zarr_store_dir(p):
@@ -338,7 +342,7 @@ def iter_zarr_stores(zarr_path: Union[str, Path]) -> List[Path]:
 
 
 def _open_group_rw(store_path: Path):
-    return zarr.open_group(str(store_path), mode="a")
+    return open_pipeline_zarr(store_path, mode="a")
 
 
 def _write_zarr_array(group, name: str, data: Union[torch.Tensor, np.ndarray, Sequence[Any]]):

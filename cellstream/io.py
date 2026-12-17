@@ -1336,6 +1336,281 @@ def resolve_zarr_compressor(compressor="default"):
     return compressor
 
 
+def _norm_store_key(path: Union[str, os.PathLike]) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+class InMemoryZarrArray:
+    """Zero-copy NumPy-backed drop-in for a Zarr Array during in-memory pipeline streaming."""
+
+    def __init__(self, data: np.ndarray, name: str = ""):
+        self._data = np.asarray(data)
+        self.name = str(name)
+        self.attrs: Dict[str, Any] = {}
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return tuple(int(s) for s in self._data.shape)
+
+    @property
+    def dtype(self):
+        return self._data.dtype
+
+    @property
+    def ndim(self) -> int:
+        return int(self._data.ndim)
+
+    @property
+    def size(self) -> int:
+        return int(self._data.size)
+
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+
+    def __array__(self, dtype=None):
+        return np.asarray(self._data, dtype=dtype)
+
+    def astype(self, dtype, copy: bool = True):
+        return self._data.astype(dtype, copy=copy)
+
+
+class InMemoryZarrGroup:
+    """Zero-copy dict-backed drop-in for a Zarr Group (v2 & v3 API compatible)."""
+
+    def __init__(self, name: str = ""):
+        self.name = str(name)
+        self._children: Dict[str, Union["InMemoryZarrGroup", InMemoryZarrArray]] = {}
+        self.attrs: Dict[str, Any] = {}
+
+    @staticmethod
+    def _split_path(key: str) -> List[str]:
+        return [p for p in str(key).strip("/").split("/") if p]
+
+    def clear(self) -> None:
+        self._children.clear()
+        self.attrs.clear()
+
+    def __contains__(self, key: str) -> bool:
+        parts = self._split_path(key)
+        if not parts:
+            return False
+        cur: Any = self
+        for p in parts:
+            if not isinstance(cur, InMemoryZarrGroup) or p not in cur._children:
+                return False
+            cur = cur._children[p]
+        return True
+
+    def __getitem__(self, key: str):
+        parts = self._split_path(key)
+        if not parts:
+            return self
+        cur: Any = self
+        for p in parts:
+            if not isinstance(cur, InMemoryZarrGroup) or p not in cur._children:
+                raise KeyError(key)
+            cur = cur._children[p]
+        return cur
+
+    def __delitem__(self, key: str) -> None:
+        parts = self._split_path(key)
+        if not parts:
+            return
+        cur: Any = self
+        for p in parts[:-1]:
+            if not isinstance(cur, InMemoryZarrGroup) or p not in cur._children:
+                raise KeyError(key)
+            cur = cur._children[p]
+        del cur._children[parts[-1]]
+
+    def __iter__(self):
+        return iter(self._children)
+
+    def __len__(self) -> int:
+        return len(self._children)
+
+    def keys(self):
+        return self._children.keys()
+
+    def items(self):
+        return self._children.items()
+
+    def values(self):
+        return self._children.values()
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def group_keys(self):
+        return [k for k, v in self._children.items() if isinstance(v, InMemoryZarrGroup)]
+
+    def array_keys(self):
+        return [k for k, v in self._children.items() if isinstance(v, InMemoryZarrArray)]
+
+    def groups(self):
+        return [(k, v) for k, v in self._children.items() if isinstance(v, InMemoryZarrGroup)]
+
+    def arrays(self):
+        return [(k, v) for k, v in self._children.items() if isinstance(v, InMemoryZarrArray)]
+
+    def require_group(self, name: str, overwrite: bool = False) -> "InMemoryZarrGroup":
+        parts = self._split_path(name)
+        cur = self
+        for p in parts:
+            existing = cur._children.get(p)
+            if overwrite or not isinstance(existing, InMemoryZarrGroup):
+                grp = InMemoryZarrGroup(name=f"{cur.name}/{p}" if cur.name else p)
+                cur._children[p] = grp
+                cur = grp
+            else:
+                cur = existing
+        return cur
+
+    def create_group(self, name: str, overwrite: bool = True) -> "InMemoryZarrGroup":
+        parts = self._split_path(name)
+        if not parts:
+            return self
+        parent = self.require_group("/".join(parts[:-1])) if len(parts) > 1 else self
+        leaf = parts[-1]
+        if leaf in parent._children and not overwrite:
+            raise ValueError(f"Group already exists: {name}")
+        grp = InMemoryZarrGroup(name=f"{parent.name}/{leaf}" if parent.name else leaf)
+        parent._children[leaf] = grp
+        return grp
+
+    def create_dataset(
+        self,
+        name: str,
+        shape=None,
+        dtype=None,
+        data=None,
+        overwrite: bool = True,
+        **kwargs,
+    ) -> InMemoryZarrArray:
+        parts = self._split_path(name)
+        if not parts:
+            raise ValueError("Array name cannot be empty.")
+        parent = self.require_group("/".join(parts[:-1])) if len(parts) > 1 else self
+        leaf = parts[-1]
+        if leaf in parent._children and not overwrite:
+            raise ValueError(f"Array already exists: {name}")
+        if data is not None:
+            arr_np = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
+            if dtype is not None and arr_np.dtype != np.dtype(dtype):
+                arr_np = arr_np.astype(dtype, copy=False)
+        else:
+            if shape is None:
+                raise ValueError("Either `data` or `shape` must be provided.")
+            arr_np = np.zeros(tuple(int(s) for s in shape), dtype=dtype or np.float32)
+        node = InMemoryZarrArray(arr_np, name=f"{parent.name}/{leaf}" if parent.name else leaf)
+        parent._children[leaf] = node
+        return node
+
+    def create_array(
+        self,
+        name: str,
+        shape=None,
+        dtype=None,
+        data=None,
+        overwrite: bool = True,
+        **kwargs,
+    ) -> InMemoryZarrArray:
+        return self.create_dataset(name=name, shape=shape, dtype=dtype, data=data, overwrite=overwrite, **kwargs)
+
+
+_ACTIVE_MEMORY_STORES: Dict[str, InMemoryZarrGroup] = {}
+
+
+def register_memory_zarr(store_path: Union[str, os.PathLike], group: Optional[InMemoryZarrGroup] = None) -> InMemoryZarrGroup:
+    """Register a virtual in-memory Zarr store path for zero-disk-I/O pipeline streaming."""
+    grp = group if group is not None else InMemoryZarrGroup()
+    _ACTIVE_MEMORY_STORES[_norm_store_key(store_path)] = grp
+    return grp
+
+
+def unregister_memory_zarr(store_path: Union[str, os.PathLike]) -> Optional[InMemoryZarrGroup]:
+    return _ACTIVE_MEMORY_STORES.pop(_norm_store_key(store_path), None)
+
+
+def get_memory_zarr(store_path: Union[str, os.PathLike]) -> Optional[InMemoryZarrGroup]:
+    if not _ACTIVE_MEMORY_STORES:
+        return None
+    return _ACTIVE_MEMORY_STORES.get(_norm_store_key(store_path))
+
+
+def open_pipeline_zarr(store_path: Union[str, os.PathLike], mode: str = "a"):
+    """Open either an active in-memory streaming Zarr store or a disk-backed Zarr store."""
+    mem = get_memory_zarr(store_path)
+    if mem is not None:
+        return mem
+    return zarr.open_group(str(store_path), mode=mode)
+
+
+def flush_memory_zarr_to_disk(
+    mem_root: InMemoryZarrGroup,
+    output_path: Union[str, os.PathLike],
+    *,
+    exclude_keys: Sequence[str] = (),
+    compressor="default",
+) -> Path:
+    """Persist an `InMemoryZarrGroup` to a real compressed Zarr v2/v3 directory, omitting `exclude_keys`."""
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    if out_p.exists():
+        for attempt in range(5):
+            try:
+                shutil.rmtree(str(out_p))
+                break
+            except Exception as e:
+                if attempt == 4:
+                    raise RuntimeError(f"Could not replace existing Zarr store at {out_p}: {e}") from e
+                time.sleep(0.3)
+
+    exclude_set = set(str(k) for k in exclude_keys)
+    disk_root = zarr.open_group(str(out_p), mode="w")
+
+    def _copy_group(src_g: InMemoryZarrGroup, dst_g, is_top: bool = False) -> None:
+        for ak, av in src_g.attrs.items():
+            try:
+                dst_g.attrs[str(ak)] = _sanitize_metadata(av)
+            except Exception as exc:
+                logger.warning(f"Could not save Zarr attribute '{ak}': {exc}")
+        for k, node in src_g.items():
+            if is_top and k in exclude_set:
+                continue
+            if isinstance(node, InMemoryZarrGroup):
+                sub_dst = dst_g.create_group(k)
+                _copy_group(node, sub_dst, is_top=False)
+            elif isinstance(node, InMemoryZarrArray):
+                arr_np = node._data
+                if arr_np.ndim >= 3 and arr_np.shape[0] == 1:
+                    chunks = (1, arr_np.shape[1], arr_np.shape[-2], arr_np.shape[-1]) if arr_np.ndim == 4 else True
+                else:
+                    chunks = True
+                arr_dst = create_zarr_array(
+                    dst_g,
+                    name=k,
+                    data=arr_np,
+                    chunks=chunks,
+                    compressor=compressor,
+                    overwrite=True,
+                )
+                for ak, av in node.attrs.items():
+                    try:
+                        arr_dst.attrs[str(ak)] = _sanitize_metadata(av)
+                    except Exception:
+                        pass
+
+    _copy_group(mem_root, disk_root, is_top=True)
+    return out_p
+
+
 def create_zarr_array(
     target,
     *,
@@ -1348,6 +1623,20 @@ def create_zarr_array(
     overwrite: bool = True,
 ):
     """Create a Zarr array cleanly on a path or Group across Zarr v2 and Zarr v3."""
+    if isinstance(target, InMemoryZarrGroup):
+        if data is not None:
+            if isinstance(data, torch.Tensor):
+                data = data.detach().cpu().numpy()
+            elif not isinstance(data, np.ndarray):
+                data = np.asarray(data)
+        return target.create_dataset(
+            name=str(name),
+            shape=shape,
+            dtype=dtype,
+            data=data,
+            overwrite=overwrite,
+        )
+
     if data is not None:
         if isinstance(data, torch.Tensor):
             data = data.detach().cpu().numpy()
@@ -1511,19 +1800,24 @@ def write_unified_zarr(
     crop_kwargs=None,
     acquisition_metadata=None,
 ):
-    if os.path.exists(str(output_path)):
-        for attempt in range(5):
-            try:
-                shutil.rmtree(str(output_path))
-                break
-            except Exception as e:
-                if attempt == 4:
-                    raise RuntimeError(
-                        f"Could not delete existing zarr store at {output_path} due to file lock: {e}."
-                    ) from e
-                time.sleep(0.5)
+    mem_root = get_memory_zarr(output_path)
+    if mem_root is not None:
+        mem_root.clear()
+        root = mem_root
+    else:
+        if os.path.exists(str(output_path)):
+            for attempt in range(5):
+                try:
+                    shutil.rmtree(str(output_path))
+                    break
+                except Exception as e:
+                    if attempt == 4:
+                        raise RuntimeError(
+                            f"Could not delete existing zarr store at {output_path} due to file lock: {e}."
+                        ) from e
+                    time.sleep(0.5)
 
-    root = zarr.open_group(str(output_path), mode="w")
+        root = zarr.open_group(str(output_path), mode="w")
 
     if acquisition_metadata is not None:
         if isinstance(acquisition_metadata, AcquisitionMetadata):
@@ -1531,6 +1825,8 @@ def write_unified_zarr(
         else:
             acq_dict = _sanitize_metadata(acquisition_metadata)
         root.attrs["acquisition"] = acq_dict
+        if isinstance(acq_dict, dict) and acq_dict.get("source_path"):
+            root.attrs["source_path"] = str(acq_dict["source_path"])
 
     if save_raw_timeseries and raw_data is not None:
         _write_dict_to_zarr_group(root, {"raw_timeseries": raw_data})

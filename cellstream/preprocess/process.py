@@ -227,14 +227,21 @@ def process_zarr_store(
         
     import zarr
     logger.info(f"Opening Zarr store for preprocessing: {zarr_path}")
-    
-    # We will read from TorchZarrStore but write using raw zarr to append
-    store = TorchZarrStore(zarr_path)
-    if "raw_timeseries" not in store:
-        logger.error(f"Store {zarr_path} does not contain 'raw_timeseries'. Cannot preprocess.")
-        return False
-        
-    raw_image = store["raw_timeseries"]
+    from ..io import get_memory_zarr, open_pipeline_zarr
+
+    mem_store = get_memory_zarr(zarr_path)
+    if mem_store is not None:
+        if "raw_timeseries" not in mem_store:
+            logger.error(f"Store {zarr_path} does not contain 'raw_timeseries'. Cannot preprocess.")
+            return False
+        raw_image = torch.from_numpy(np.ascontiguousarray(mem_store["raw_timeseries"][:]))
+    else:
+        # We will read from TorchZarrStore but write using raw zarr to append
+        store = TorchZarrStore(zarr_path)
+        if "raw_timeseries" not in store:
+            logger.error(f"Store {zarr_path} does not contain 'raw_timeseries'. Cannot preprocess.")
+            return False
+        raw_image = store["raw_timeseries"]
     
     preprocessed_image = preprocess_image(
         raw_image, 
@@ -246,7 +253,9 @@ def process_zarr_store(
     )
     
     # Write back to the same store
-    root = zarr.open_group(zarr_path, mode="a")
+    from ..io import open_pipeline_zarr
+
+    root = open_pipeline_zarr(zarr_path, mode="a")
 
     if downsample_by is not None and "acquisition" in root.attrs:
         try:

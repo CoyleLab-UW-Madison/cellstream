@@ -899,7 +899,9 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         When `process_full_field=False` (cropped per-cell stores), defaults to `True`.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
-    store = zarr.open(zarr_path, mode='a')
+    from ..io import open_pipeline_zarr
+
+    store = open_pipeline_zarr(zarr_path, mode='a')
     
     if process_full_field:
         raw_save_spec = kwargs.get("save_full_spectra", kwargs.get("save_spectra", False))
@@ -970,29 +972,54 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
         with progress_ctx as progress:
             if RICH_AVAILABLE:
                 kwargs_no_device['rich_progress'] = progress
-            fft_features = generate_fft_features(
-                image_tensor,
-                device=device,
-                metadata=acq_meta,
-                sampling=sampling,
-                **kwargs_no_device,
-            )
-            
             cutoff_frequency_bin = kwargs_no_device.pop("cutoff_frequency_bin", 0)
             carrier_index = kwargs_no_device.pop("carrier_index", kwargs_no_device.pop("carrier_channel", 0))
-            
-            queried_features = query_fft_features(
-                fft_features,
-                cutoff_frequency_bin,
-                carrier_index,
-                sampling=sampling,
-                metadata=acq_meta,
-                min_freq_mhz=min_freq_mhz,
-                max_freq_mhz=max_freq_mhz,
-                **kwargs_no_device,
-            )
-            full_fft_only = {k: v for k, v in fft_features.items()}
-            fft_features.update(queried_features)
+            use_voc_direct = bool(kwargs_no_device.get("vocoder", False)) and (not save_spectra_eff)
+
+            if use_voc_direct:
+                # Skip allocating & computing a discarded 4D full-spectrum cube when Phase Vocoder runs directly!
+                max_b_seed = max(2, int(kwargs_no_device.get("max_bin") or (int(image_tensor.shape[0]) // 2 + 1)))
+                fft_features = {
+                    "full_amplitude": torch.zeros((max_b_seed, int(image_tensor.shape[1]), 1, 1)),
+                    "_attrs": {"n_frames": int(image_tensor.shape[0])},
+                }
+                full_fft_only = None
+                queried_features = query_fft_features(
+                    fft_features,
+                    cutoff_frequency_bin,
+                    carrier_index,
+                    sampling=sampling,
+                    metadata=acq_meta,
+                    min_freq_mhz=min_freq_mhz,
+                    max_freq_mhz=max_freq_mhz,
+                    image=image_tensor,
+                    device=device,
+                    **kwargs_no_device,
+                )
+                fft_features = dict(queried_features)
+            else:
+                fft_features = generate_fft_features(
+                    image_tensor,
+                    device=device,
+                    metadata=acq_meta,
+                    sampling=sampling,
+                    **kwargs_no_device,
+                )
+                queried_features = query_fft_features(
+                    fft_features,
+                    cutoff_frequency_bin,
+                    carrier_index,
+                    sampling=sampling,
+                    metadata=acq_meta,
+                    min_freq_mhz=min_freq_mhz,
+                    max_freq_mhz=max_freq_mhz,
+                    **kwargs_no_device,
+                )
+                full_fft_only = {k: v for k, v in fft_features.items()}
+                fft_features.update(queried_features)
+
+            mean_img = image_tensor.mean(dim=0)
+            fft_features.setdefault("mean_levels", mean_img)
         
             if RICH_AVAILABLE:
                 write_task = progress.add_task("[bold blue]Writing full-field FFT to Zarr...", total=None)
@@ -1003,6 +1030,7 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
             if "_attrs" in fft_features:
                 features_group.attrs.update(fft_features["_attrs"])
             features_group.attrs["save_full_spectra"] = bool(save_spectra_eff)
+            features_group.attrs["carrier_index"] = int(carrier_index)
             if not save_spectra_eff:
                 for sk in FULL_SPECTRA_KEYS:
                     if sk in features_group:
@@ -1040,7 +1068,6 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                 masks_arr = np.asarray(store["masks"][:])
                 masks_2d = _collapse_mask_for_static_fft(masks_arr)
                 if masks_2d is not None and int(masks_2d.max().item()) > 0:
-                    mean_img = image_tensor.mean(dim=0)
                     sc_res = extract_single_cell_data(
                         {"all": masks_2d},
                         queried_features,
@@ -1064,14 +1091,19 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
                         stem_z = stem_z[:-5]
                     df_cells = create_dataframe(sc_res, ch_names_cfg, image_filename=stem_z, masks_filename="masks")
                     df_cells = df_cells[df_cells["cell_id"] > 0].reset_index(drop=True)
-                    # Attach compact cell geometry (area_px, centroid_y, centroid_x)
-                    m_np = masks_2d.detach().cpu().numpy()
-                    areas, cys, cxs = [], [], []
-                    for cid_v in df_cells["cell_id"].astype(int).tolist():
-                        ys_c, xs_c = np.nonzero(m_np == cid_v)
-                        areas.append(int(len(ys_c)))
-                        cys.append(float(ys_c.mean()) if len(ys_c) else float("nan"))
-                        cxs.append(float(xs_c.mean()) if len(xs_c) else float("nan"))
+                    # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`)
+                    m_np = masks_2d.detach().cpu().numpy().astype(np.int64, copy=False)
+                    max_cid = max(int(m_np.max()), int(df_cells["cell_id"].max()) if len(df_cells) else 0)
+                    flat_m = m_np.ravel()
+                    yy_flat = np.repeat(np.arange(m_np.shape[0], dtype=np.float64), m_np.shape[1])
+                    xx_flat = np.tile(np.arange(m_np.shape[1], dtype=np.float64), m_np.shape[0])
+                    cnt_all = np.bincount(flat_m, minlength=max_cid + 1)
+                    sy_all = np.bincount(flat_m, weights=yy_flat, minlength=max_cid + 1)
+                    sx_all = np.bincount(flat_m, weights=xx_flat, minlength=max_cid + 1)
+                    cids_arr = df_cells["cell_id"].astype(int).to_numpy()
+                    areas = cnt_all[cids_arr].astype(int)
+                    cys = np.where(areas > 0, sy_all[cids_arr] / np.maximum(areas, 1), np.nan)
+                    cxs = np.where(areas > 0, sx_all[cids_arr] / np.maximum(areas, 1), np.nan)
                     df_cells.insert(1, "area_px", areas)
                     df_cells.insert(2, "centroid_y", cys)
                     df_cells.insert(3, "centroid_x", cxs)

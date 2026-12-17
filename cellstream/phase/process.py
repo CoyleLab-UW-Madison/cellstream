@@ -295,7 +295,9 @@ def process_zarr_store(zarr_path: str, force: bool = False, **kwargs):
         **kwargs: Forwarded to ``process_cell`` / ``generate_phase_features``.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
-    store = zarr.open(zarr_path, mode='a')
+    from ..io import open_pipeline_zarr
+
+    store = open_pipeline_zarr(zarr_path, mode='a')
     
     if 'cells' in store:
         cells_group = store['cells']

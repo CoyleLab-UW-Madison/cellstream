@@ -41,6 +41,13 @@ def main():
         action="store_true",
         help="Validate configuration and display execution plan without running processing jobs",
     )
+    run_parser.add_argument(
+        "--output-mode",
+        choices=["compact", "tables", "full"],
+        default=None,
+        help="Override [defaults].output_mode: 'compact' (tables/masks + compact .zarr without timeseries), "
+        "'tables' (flat tables/masks only, no .zarr), or 'full' (archival .zarr with timeseries)",
+    )
 
     # Subcommand: cellstream inspect <path>
     inspect_parser = subparsers.add_parser(
@@ -92,7 +99,7 @@ def main():
         from .runner import run_pipeline
 
         try:
-            run_pipeline(args.config, dry_run=args.dry_run)
+            run_pipeline(args.config, dry_run=args.dry_run, output_mode=args.output_mode)
         except Exception as e:
             import traceback
 

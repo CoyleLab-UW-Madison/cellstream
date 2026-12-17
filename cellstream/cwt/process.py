@@ -998,7 +998,9 @@ def process_zarr_store(zarr_path: str, force: bool = False, process_full_field: 
     (`process_full_field=True`), exporting a tidy summary table alongside the store.
     """
     logger.info(f"Opening Zarr store: {zarr_path}")
-    store = zarr.open(zarr_path, mode='a')
+    from ..io import open_pipeline_zarr
+
+    store = open_pipeline_zarr(zarr_path, mode='a')
     
     if process_full_field:
         if "processed" in store:

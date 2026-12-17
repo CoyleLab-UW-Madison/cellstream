@@ -195,3 +195,123 @@ blocks = 4
     df_cwt = read_dataframe_from_zarr_group(root["tables"]["cwt_cells"])
     assert df_cwt is not None and len(df_cwt) > 0
     assert "stft" in root and "ch1" in root["stft"] and "lock_in_x" in root["stft"]["ch1"]
+
+
+def test_output_modes_compact_tables_full_streaming_and_parity(tmp_path):
+    """Verify `output_mode = 'compact' | 'tables' | 'full'` per-movie in-memory streaming, zero-.zarr tables mode, and numerical parity."""
+    import shutil
+    from cellstream.io import load_dataframe_safely
+
+    img_dir = tmp_path / "batch_movies"
+    img_dir.mkdir()
+    m1_dir = tmp_path / "m1"
+    m1_dir.mkdir()
+    img1, msk1 = _make_3ch_movie_and_mask(m1_dir, T=64, H=24, W=24)
+    mov_a = img_dir / "fov_alpha.tif"
+    mov_b = img_dir / "fov_beta.tif"
+    shutil.copy(img1, mov_a)
+    shutil.copy(img1, mov_b)
+
+    def _make_toml(out_dir: Path, mode_str: str) -> Path:
+        tp = tmp_path / f"pipe_{mode_str}.toml"
+        tp.write_text(
+            f"""
+[defaults]
+output = "{out_dir}"
+carrier_channel = 0
+use_gpu = false
+output_mode = "{mode_str}"
+
+[[jobs]]
+name = "ingest_batch"
+type = "ingest"
+images = "{img_dir}"
+z_policy = "max"
+
+[[jobs]]
+name = "register_2d"
+type = "register"
+reg_channel = 0
+registration_mode = "WAVE_SAFE"
+upsample_factor = 4
+
+[[jobs]]
+name = "fm_auto_segment"
+type = "segment_domains"
+segment_method = "isofreq"
+z_thresh = "auto"
+freq_cliff_mhz = "auto"
+min_area_px = "auto"
+fill_holes = true
+save_masks_tif = true
+
+[[jobs]]
+name = "fft_vocoder"
+type = "fft"
+process_full_field = true
+save_full_spectra = false
+save_cell_table = true
+min_freq_mhz = 20.0
+max_freq_mhz = 120.0
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "dual_phase"
+spatial_weight = "carrier"
+""",
+            encoding="utf-8",
+        )
+        return tp
+
+    out_tables = tmp_path / "out_tables"
+    out_compact = tmp_path / "out_compact"
+    out_full = tmp_path / "out_full"
+    out_override = tmp_path / "out_override"
+
+    # 1. `output_mode = "tables"`: zero .zarr folders created, all flat tables + masks + shifts written for both movies!
+    cs.run_pipeline(_make_toml(out_tables, "tables"))
+    assert list(out_tables.glob("*.zarr")) == []
+    for stem in ("fov_alpha", "fov_beta"):
+        assert (out_tables / f"{stem}_fm_masks.tif").exists()
+        assert (out_tables / f"{stem}_shifts_2d.parquet").exists() or (out_tables / f"{stem}_shifts_2d.csv").exists()
+        df_t = load_dataframe_safely(out_tables / f"{stem}_fft_cells.parquet")
+        assert len(df_t) >= 1
+
+    # 2. `output_mode = "compact"`: compact .zarr (NO raw_timeseries / processed!) + 2D maps + masks + source_path + tables
+    tp_compact = _make_toml(out_compact, "compact")
+    cs.run_pipeline(tp_compact)
+    for stem in ("fov_alpha", "fov_beta"):
+        zp = out_compact / f"{stem}.zarr"
+        assert zp.exists()
+        root = zarr.open(str(zp), mode="r")
+        assert "raw_timeseries" not in root
+        assert "processed" not in root
+        assert "masks" in root
+        assert "fft" in root and "processed" in root["fft"]
+        assert "frequencies_mhz" in root["fft"]["processed"]
+        assert "mean_levels" in root["fft"]["processed"]
+        assert "tables" in root and "fft_cells" in root["tables"]
+        assert root.attrs.get("output_mode") == "compact"
+        assert root.attrs.get("raw_timeseries_pruned") is True
+        assert str(root.attrs.get("source_path") or "").endswith(f"{stem}.tif")
+
+    # 3. `output_mode = "full"`: archival .zarr keeps `processed` & `raw_timeseries`, AND matches `tables`/`compact` numerically!
+    cs.run_pipeline(_make_toml(out_full, "full"))
+    root_full = zarr.open(str(out_full / "fov_alpha.zarr"), mode="r")
+    assert "raw_timeseries" in root_full and "processed" in root_full
+
+    df_tables = load_dataframe_safely(out_tables / "fov_alpha_fft_cells.parquet")
+    df_compact = load_dataframe_safely(out_compact / "fov_alpha_fft_cells.parquet")
+    df_full = load_dataframe_safely(out_full / "fov_alpha_fft_cells.parquet")
+    assert len(df_tables) == len(df_compact) == len(df_full)
+    for col in ("area_px", "centroid_y", "centroid_x"):
+        assert np.allclose(df_tables[col].to_numpy(), df_full[col].to_numpy(), atol=1e-5)
+        assert np.allclose(df_compact[col].to_numpy(), df_full[col].to_numpy(), atol=1e-5)
+
+    # 4. Runtime/CLI override: run a `compact` TOML with `output_mode="tables"` -> writes zero .zarr stores!
+    tp_ovr = tmp_path / "pipe_ovr.toml"
+    tp_ovr.write_text(tp_compact.read_text(encoding="utf-8").replace(str(out_compact), str(out_override)), encoding="utf-8")
+    cs.run_pipeline(tp_ovr, output_mode="tables")
+    assert list(out_override.glob("*.zarr")) == []
+    assert (out_override / "fov_alpha_fm_masks.tif").exists()
