@@ -37,8 +37,8 @@ from napari_cellstream._image_tools_widgets import lag_align_channels_widget
 from napari_cellstream._workflow_replay import STARTER_WORKFLOW_PRESETS
 from napari_cellstream.spectral_analyzer import SpectralWidget
 
-DATA_PATH: Path = TUTORIAL_DIR / "example_timeseries_mini_0.tif"
-MASK_PATH: Path = TUTORIAL_DIR / "example_timeseries_mini_0_masks.tif"
+DATA_PATH: Path = (TUTORIAL_DIR / "../../../examples/images/example_timeseries_mini_0.tif").resolve()
+MASK_PATH: Path = (TUTORIAL_DIR / "../../../examples/masks/example_timeseries_mini_0_masks.tif").resolve()
 OUT_MP4: Path = TUTORIAL_DIR / "tutorial_02.mp4"
 KEYFRAMES_DIR: Path = TUTORIAL_DIR / "outputs" / "video_keyframes"
 

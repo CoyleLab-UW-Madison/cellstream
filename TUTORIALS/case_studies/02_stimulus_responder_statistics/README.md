@@ -15,8 +15,8 @@ This case study compares both approaches head-to-head on the real 3-channel dyna
 ## Base Case Built On
 
 - **Base Case `04` (`dynamic_cwt_lock_in`)**:
-  - `../../base_cases/04_dynamic_stimulus_cwt_lock_in/timeseries_for_cwt.tif` (`261 x 3 x 192 x 183`, `dt = 2.997 s`, Ch0 = MinD carrier, Ch1 = PKC biosensor, Ch2 = PKA biosensor, agonist applied at frame `61`).
-  - `../../base_cases/04_dynamic_stimulus_cwt_lock_in/timeseries_masks_for_cwt.tif` (6 tracked cells).
+  - `../../../examples/cwt/timeseries_for_cwt.tif` (`261 x 3 x 192 x 183`, `dt = 2.997 s`, Ch0 = MinD carrier, Ch1 = PKC biosensor, Ch2 = PKA biosensor, agonist applied at frame `61`).
+  - `../../../examples/cwt/timeseries_masks_for_cwt.tif` (6 tracked cells).
 
 ## How to Run
 

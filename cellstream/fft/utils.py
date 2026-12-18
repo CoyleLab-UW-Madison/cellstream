@@ -578,7 +578,16 @@ def _vocoder_to_queried_fft_features(
             queried["queried_phase_difference"] = (voc["dphi_deg"] * (torch.pi / 180.0)) % (2.0 * torch.pi)
 
     if want_lock_in:
-        for k in ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "lock_in_null_sigma"):
+        for k in (
+            "lock_in",
+            "lock_in_x",
+            "lock_in_y",
+            "lock_in_x_smooth",
+            "lock_in_y_smooth",
+            "lock_in_phase",
+            "lock_in_z",
+            "lock_in_null_sigma",
+        ):
             if k in voc:
                 queried[k] = voc[k]
 
@@ -601,6 +610,7 @@ def _vocoder_to_queried_fft_features(
         "phase_offset_sec": float(v_attrs.get("phase_offset_sec", 0.0)),
         "phase_offset_rad": float(v_attrs.get("phase_offset_rad", 0.0)),
         "phase_offset_deg": float(v_attrs.get("phase_offset_deg", phase_offset_deg)),
+        "lock_in_smooth_px": float(v_attrs.get("lock_in_smooth_px", 0.0)),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)
@@ -688,6 +698,7 @@ def query_fft_features(
     phase_offset_sec = float(kwargs.pop("phase_offset_sec", 0.0))
     phase_offset_rad = float(kwargs.pop("phase_offset_rad", 0.0))
     phase_offset_deg = float(kwargs.pop("phase_offset_deg", 0.0))
+    lock_in_smooth_px = max(0.0, float(kwargs.pop("lock_in_smooth_px", 0.0) or 0.0))
 
     if fft_features_to_process is None:
         fft_features_list = ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
@@ -792,6 +803,7 @@ def query_fft_features(
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
                 phase_offset_deg=phase_offset_deg,
+                lock_in_smooth_px=lock_in_smooth_px,
                 rich_progress=rich_progress_arg,
             )
             return _vocoder_to_queried_fft_features(
@@ -921,17 +933,12 @@ def query_fft_features(
 
     # Project carrier-locked amplitude and phase offset into signed Cartesian lock-in maps (X = A*cos(dphi), Y = A*sin(dphi))
     if want_lock_in and "queried_amplitude" in queried_features and queried_pd_signed is not None:
-        from ..spectral import project_lock_in_phasor
+        from ..spectral import project_lock_in_phasor, smooth_spatial_lock_in_xy
 
         amp_lk = queried_features["queried_amplitude"].float()
         dphi_lk = queried_pd_signed.float()
         li_x = amp_lk * torch.cos(dphi_lk)
         li_y = amp_lk * torch.sin(dphi_lk)
-        li_val = project_lock_in_phasor(li_x, li_y, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg)
-        queried_features["lock_in_x"] = li_x
-        queried_features["lock_in_y"] = li_y
-        queried_features["lock_in"] = li_val
-        queried_features["lock_in_phase"] = torch.atan2(li_y, li_x)
 
         # Estimate off-carrier pixelwise 1D lock-in noise floor sigma_1d from background bins
         amp_src_li = fft_features.get("full_amplitude", fft_features[peak_method]).float()
@@ -947,9 +954,31 @@ def query_fft_features(
         cnt_li = bm_li.float().sum(dim=0).clamp(min=1.0)
         bg_pow_li = ((pos_mag_li ** 2) * bm_li.float()).sum(dim=0) / cnt_li
         sig_1d_li = torch.sqrt((0.5 * bg_pow_li).clamp(min=0.0))
+
+        # Optionally apply carrier-weighted 2D Gaussian smoothing to (X, Y) before projecting pixel maps
+        if lock_in_smooth_px > 0.0 and li_x.dim() >= 2:
+            li_x_proj, li_y_proj, sig_proj = smooth_spatial_lock_in_xy(
+                li_x,
+                li_y,
+                sigma_px=lock_in_smooth_px,
+                weights=amp_lk[carrier_index : carrier_index + 1],
+                null_sigma=sig_1d_li,
+            )
+            assert sig_proj is not None
+        else:
+            li_x_proj, li_y_proj, sig_proj = li_x, li_y, sig_1d_li
+
+        li_val = project_lock_in_phasor(li_x_proj, li_y_proj, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg)
+        queried_features["lock_in_x"] = li_x
+        queried_features["lock_in_y"] = li_y
+        if lock_in_smooth_px > 0.0:
+            queried_features["lock_in_x_smooth"] = li_x_proj
+            queried_features["lock_in_y_smooth"] = li_y_proj
+        queried_features["lock_in"] = li_val
+        queried_features["lock_in_phase"] = torch.atan2(li_y_proj, li_x_proj)
         queried_features["lock_in_null_sigma"] = sig_1d_li
-        denom_z = (1.4142135623730951 * sig_1d_li) if phase_mode == "dual_phase" else sig_1d_li
-        queried_features["lock_in_z"] = torch.where(sig_1d_li > 1e-12, li_val / (denom_z + 1e-8), torch.zeros_like(li_val))
+        denom_z = (1.4142135623730951 * sig_proj) if phase_mode == "dual_phase" else sig_proj
+        queried_features["lock_in_z"] = torch.where(sig_proj > 1e-12, li_val / (denom_z + 1e-8), torch.zeros_like(li_val))
 
     queried_features["argmaxes"] = adjusted_argmaxes
 
@@ -978,6 +1007,7 @@ def query_fft_features(
         "phase_offset_sec": float(phase_offset_sec),
         "phase_offset_rad": float(phase_offset_rad),
         "phase_offset_deg": float(phase_offset_deg),
+        "lock_in_smooth_px": float(lock_in_smooth_px),
     }
     if eff_sampling is not None:
         out_attrs["sampling"] = dict(eff_sampling)

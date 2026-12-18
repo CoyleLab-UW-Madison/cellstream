@@ -26,8 +26,8 @@ import cellstream as cs
 from cellstream.workflows.opto_triage import partition_dmd_zones, rasterize_dmd_rois
 
 CASE_DIR = Path(__file__).resolve().parent
-IMG_PATH = CASE_DIR / "../../base_cases/01_fm_barcodes_and_vocoder/example_timeseries_mini_0.tif"
-MASK_PATH = CASE_DIR / "../../base_cases/02_biosensor_lock_in_with_masks/example_timeseries_mini_0_masks.tif"
+IMG_PATH = (CASE_DIR / "../../../examples/images/example_timeseries_mini_0.tif").resolve()
+MASK_PATH = (CASE_DIR / "../../../examples/masks/example_timeseries_mini_0_masks.tif").resolve()
 OUT_DIR = CASE_DIR / "outputs"
 
 CARRIER_CHANNEL = 1

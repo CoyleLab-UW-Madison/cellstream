@@ -71,6 +71,7 @@ from .spectral import (
     generate_vocoder_features,
     project_lock_in_phasor,
     shift_channel_lag_fourier,
+    smooth_spatial_lock_in_xy,
     extract_cell_inspector_trace_bank,
     unmix_dual_phase,
 )
@@ -197,6 +198,7 @@ __all__ = [
     "generate_vocoder_features",
     "project_lock_in_phasor",
     "shift_channel_lag_fourier",
+    "smooth_spatial_lock_in_xy",
     "extract_cell_inspector_trace_bank",
     "unmix_dual_phase",
     "compute_mask_geometry",

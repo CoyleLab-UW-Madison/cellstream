@@ -49,10 +49,10 @@ python run_tutorial_02.py --gui
 
 You can assemble this workflow manually inside `napari-cellstream` and export a reproducible `.toml` that matches `pipeline.toml`:
 
-1. **Open the movie**: Click **Open Movie** (`Auto` or `In-Memory`) and select `example_timeseries_mini_0.tif`. Confirm the `dt` chip reads `1.00 s`.
+1. **Open the movie**: Click **Open Movie** (`Auto` or `In-Memory`) and select `../../../examples/images/example_timeseries_mini_0.tif` (or launch via `python run_tutorial_02.py --gui`). Confirm the `dt` chip reads `1.00 s`.
 2. **Attach external segmentation masks**:
    - Open the **Masks & Aggregate** tab and choose **Attach Masks**.
-   - Select **From File (TIFF / PNG / NPY)**, browse to `example_timeseries_mini_0_masks.tif`, and click **Attach Masks to Workspace**.
+   - Select **From File (TIFF / PNG / NPY)**, browse to `../../../examples/masks/example_timeseries_mini_0_masks.tif`, and click **Attach Masks to Workspace**.
 3. **Align inter-channel camera delays**:
    - Open the **Preprocess** tab and choose **Lag Align Channels**.
    - Set the reference channel to `1` (MinD carrier) and click **Lag-Align Channels (Fourier)**.

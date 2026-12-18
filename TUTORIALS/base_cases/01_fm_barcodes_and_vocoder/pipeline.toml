@@ -2,7 +2,7 @@
 # Built-in preset equivalent: `fm_barcodes_vocoder`
 
 [defaults]
-images = "./example_timeseries_mini_0.tif"
+images = "../../../examples/images/example_timeseries_mini_0.tif"
 output = "./outputs/fm_barcodes"
 output_mode = "compact"
 carrier_channel = 1

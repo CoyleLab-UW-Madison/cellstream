@@ -28,7 +28,7 @@ This streams the movie in compact mode (`output_mode = "compact"`), performs aut
 
 ### Option A: One-Click Built-In Preset
 1. Open napari (`napari` or `python run_tutorial_04.py --gui`) and launch `Plugins -> napari-cellstream: cellstream spectral analyzer`.
-2. Load `timeseries_for_cwt.tif` via **Open Movie** and load `timeseries_masks_for_cwt.tif` as a `Labels` layer. Verify `dt (s)` reads `3.00`.
+2. Load `../../../examples/cwt/timeseries_for_cwt.tif` via **Open Movie** and load `../../../examples/cwt/timeseries_masks_for_cwt.tif` as a `Labels` layer (or launch via `python run_tutorial_04.py --gui`). Verify `dt (s)` reads `3.00`.
 3. Click **`Load / Apply .toml`** -> **`Starter Presets (.toml)`** -> **`04 - Dynamic Stimulus CWT + Lock-In`** (`dynamic_cwt_lock_in`), set `min_freq_mhz = 30.0`, `max_freq_mhz = 95.0`, and `split_at = 61`, and click Apply (or select **Load `.toml` file...** to load `./pipeline.toml` directly).
 
 ### Option B: Step-by-Step Manual Assembly

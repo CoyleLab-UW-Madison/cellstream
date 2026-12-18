@@ -116,6 +116,8 @@ def extract_single_cell_data(
         "lock_in",
         "lock_in_x",
         "lock_in_y",
+        "lock_in_x_smooth",
+        "lock_in_y_smooth",
         "lock_in_phase",
         "lock_in_z",
         "lock_in_null_sigma",

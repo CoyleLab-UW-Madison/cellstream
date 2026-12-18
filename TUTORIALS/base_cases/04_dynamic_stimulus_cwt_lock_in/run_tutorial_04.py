@@ -31,8 +31,8 @@ import torch
 import cellstream as cs
 
 TUTORIAL_DIR: Path = Path(__file__).resolve().parent
-IMAGE_PATH: Path = TUTORIAL_DIR / "timeseries_for_cwt.tif"
-MASKS_PATH: Path = TUTORIAL_DIR / "timeseries_masks_for_cwt.tif"
+IMAGE_PATH: Path = (TUTORIAL_DIR / "../../../examples/cwt/timeseries_for_cwt.tif").resolve()
+MASKS_PATH: Path = (TUTORIAL_DIR / "../../../examples/cwt/timeseries_masks_for_cwt.tif").resolve()
 OUTPUT_DIR: Path = TUTORIAL_DIR / "outputs"
 
 CARRIER_CHANNEL: int = 0

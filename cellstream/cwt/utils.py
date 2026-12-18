@@ -756,6 +756,8 @@ def generate_cwt_image_cellstreams(
         stitched["_attrs"] = last_attrs
         return stitched
 
+    lock_in_smooth_px = max(0.0, float(cwt_kwargs.pop("lock_in_smooth_px", 0.0) or 0.0))
+
     if min_freq_mhz is not None or max_freq_mhz is not None:
         if sampling is None:
             raise ValueError(
@@ -831,11 +833,33 @@ def generate_cwt_image_cellstreams(
     T, C, X, Y = src.shape
     src_flat = src.reshape(T, C, X * Y)  # keep (T, C, XY) compact buffer; permute per small block
 
+    # When spatial lock-in smoothing is requested, temporarily retain Cartesian (lock_in_x, lock_in_y)
+    # and carrier amp so 2D carrier-weighted Gaussian smoothing can run after reassembling (T, B, Y, X).
+    exec_channel_outputs = {int(c): list(v) for c, v in channel_outputs.items()}
+    temp_spatial_keys: dict[int, list[str]] = {}
+    if lock_in_smooth_px > 0.0:
+        car_idx_eff = int(carrier_channel) if carrier_channel is not None else 0
+        any_li_req = False
+        for c_i, feats_i in list(exec_channel_outputs.items()):
+            if "lock_in" in feats_i or "lock_in_phase" in feats_i:
+                any_li_req = True
+                for req_k in ("lock_in_x", "lock_in_y"):
+                    if req_k not in feats_i:
+                        feats_i.append(req_k)
+                        temp_spatial_keys.setdefault(c_i, []).append(req_k)
+        if any_li_req and 0 <= car_idx_eff < C:
+            if car_idx_eff not in exec_channel_outputs:
+                exec_channel_outputs[car_idx_eff] = ["amp"]
+                temp_spatial_keys.setdefault(car_idx_eff, []).append("amp")
+            elif "amp" not in exec_channel_outputs[car_idx_eff]:
+                exec_channel_outputs[car_idx_eff].append("amp")
+                temp_spatial_keys.setdefault(car_idx_eff, []).append("amp")
+
     # pre-allocate outputs
     logger.info("Pre-allocating output arrays...")
-    final = {c: {} for c in channel_outputs}
-    for c in channel_outputs:
-        for k in channel_outputs[c]:
+    final = {c: {} for c in exec_channel_outputs}
+    for c in exec_channel_outputs:
+        for k in exec_channel_outputs[c]:
             final[c][k] = torch.zeros((X * Y, num_filter_banks, T), dtype=torch.float32)
 
     # setup blocked processing loop parameters
@@ -900,7 +924,7 @@ def generate_cwt_image_cellstreams(
             num_filter_banks=num_filter_banks,
             normalize_amplitudes=normalize_amplitudes,
             carrier_channel=carrier_channel,
-            channel_outputs=channel_outputs,
+            channel_outputs=exec_channel_outputs,
             use_gpu=use_gpu,
             bank_method=bank_method,
             sampling=sampling,
@@ -909,8 +933,8 @@ def generate_cwt_image_cellstreams(
             **cwt_kwargs,
         )
         # Fill in preallocated tensors
-        for c in channel_outputs:
-            for k in channel_outputs[c]:
+        for c in exec_channel_outputs:
+            for k in exec_channel_outputs[c]:
                 val = block_result[c][k]  # (this_block_size, num_filter_banks, T)
                 final[c][k][cursor:end] = val
         cursor = end
@@ -924,11 +948,42 @@ def generate_cwt_image_cellstreams(
             rich_progress.remove_task(task)
 
     # reshape
-    for c in channel_outputs:
-        for k in channel_outputs[c]:
+    for c in exec_channel_outputs:
+        for k in exec_channel_outputs[c]:
             final[c][k] = (
                 final[c][k].permute(2, 1, 0).reshape(T, num_filter_banks, X, Y)
             )
+
+    # Apply optional spatial carrier-weighted Gaussian smoothing to Cartesian (X, Y) before projecting
+    # pixel-level lock_in and lock_in_phase while keeping raw lock_in_x / lock_in_y unsmoothed for mask pooling.
+    if lock_in_smooth_px > 0.0:
+        from ..spectral import project_lock_in_phasor, smooth_spatial_lock_in_xy
+        from ..utils import smooth_temporal_1d
+
+        car_idx_eff = int(carrier_channel) if carrier_channel is not None else 0
+        car_w_t = final.get(car_idx_eff, {}).get("amp")
+        li_sm_frames = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
+        pm_eff = str(cwt_kwargs.get("phase_mode", "dual_phase"))
+        po_deg_eff = float(cwt_kwargs.get("phase_offset_deg", 0.0))
+        for c, feats_c in channel_outputs.items():
+            if ("lock_in" in feats_c or "lock_in_phase" in feats_c) and "lock_in_x" in final[c] and "lock_in_y" in final[c]:
+                lx_t = smooth_temporal_1d(final[c]["lock_in_x"].permute(2, 3, 1, 0), li_sm_frames).permute(3, 2, 0, 1)
+                ly_t = smooth_temporal_1d(final[c]["lock_in_y"].permute(2, 3, 1, 0), li_sm_frames).permute(3, 2, 0, 1)
+                lx_s, ly_s, _ = smooth_spatial_lock_in_xy(
+                    lx_t, ly_t, sigma_px=lock_in_smooth_px, weights=car_w_t
+                )
+                if "lock_in" in feats_c:
+                    final[c]["lock_in"] = project_lock_in_phasor(
+                        lx_s, ly_s, phase_mode=pm_eff, phase_offset_deg=po_deg_eff
+                    )
+                if "lock_in_phase" in feats_c:
+                    final[c]["lock_in_phase"] = torch.atan2(ly_s, lx_s)
+        for c_tmp, t_keys in temp_spatial_keys.items():
+            if c_tmp in final:
+                for tk in t_keys:
+                    final[c_tmp].pop(tk, None)
+                if c_tmp not in channel_outputs and not final[c_tmp]:
+                    final.pop(c_tmp, None)
 
     # adjust to match channel names if need be
     if channel_names is not None:
@@ -972,6 +1027,7 @@ def generate_cwt_image_cellstreams(
         attrs["dt_s"] = 1.0 / float(sampling["fs"])
     if resolved_meta is not None:
         attrs["acquisition"] = resolved_meta.to_dict()
+    attrs["lock_in_smooth_px"] = float(lock_in_smooth_px)
     for k, v in cwt_kwargs.items():
         attrs[k] = v
 

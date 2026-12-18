@@ -242,3 +242,10 @@ def test_tutorial_python_scripts_have_complete_annotations() -> None:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 assert node.returns is not None, f"Missing `->` return annotation on `{node.name}` in {fp}"
+
+
+def test_no_unix_symlinks_in_tutorials_or_examples() -> None:
+    """Prevent Unix git symlinks in tutorials/examples so Windows Git checkouts stay clean."""
+    for folder in (REPO_ROOT / "TUTORIALS", REPO_ROOT / "examples"):
+        symlinks = [p for p in folder.rglob("*") if p.is_symlink()]
+        assert symlinks == [], f"Found Unix symlinks that break Windows checkouts: {symlinks}"

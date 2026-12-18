@@ -63,8 +63,8 @@ import napari_cellstream._image_tools_widgets as _img_tools_mod
 import napari_cellstream._long_movie_widgets as _long_mod
 import napari_cellstream._stft_widget as _stft_mod
 
-MOVIE_PATH: Path = TUTORIAL_DIR / "timeseries_for_cwt.tif"
-MASK_PATH: Path = TUTORIAL_DIR / "timeseries_masks_for_cwt.tif"
+MOVIE_PATH: Path = (TUTORIAL_DIR / "../../../examples/cwt/timeseries_for_cwt.tif").resolve()
+MASK_PATH: Path = (TUTORIAL_DIR / "../../../examples/cwt/timeseries_masks_for_cwt.tif").resolve()
 OUT_MP4: Path = TUTORIAL_DIR / "tutorial_04.mp4"
 KEYFRAMES_DIR: Path = TUTORIAL_DIR / "outputs" / "keyframes"
 

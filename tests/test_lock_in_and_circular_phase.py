@@ -491,3 +491,139 @@ def test_fft_save_full_spectra_and_vocoder_compact_zarr_options(tmp_path):
         assert sk not in ff_grp
     for qk in ("queried_amplitude", "queried_z_score", "frequencies_mhz", "lock_in", "lock_in_z"):
         assert qk in ff_grp
+
+
+def test_spatial_lock_in_smoothing_fft_cwt_stft_and_unsmoothed_mask_pooling():
+    """Verify carrier-weighted Gaussian spatial smoothing on (X, Y) across FFT/Vocoder, CWT, and STFT.
+
+    Specifically checks:
+      1. Pure-noise pixel variance drops sharply under `lock_in_smooth_px > 0`, while exact null-noise
+         variance propagation keeps pixel `lock_in_z` calibrated to unit Rayleigh scale (no inflation).
+      2. Coherent signal inside a cell is preserved while pixel-level SNR rises.
+      3. Single-cell mask pooling (`process_image_cellstreams`) continues using unsmoothed
+         `(lock_in_x, lock_in_y, lock_in_null_sigma)` with zero cross-boundary bleed between touching cells.
+      4. CWT and STFT pixel lock-in movies suppress local shot noise when `lock_in_smooth_px > 0`.
+    """
+    from cellstream.cwt.utils import generate_cwt_image_cellstreams
+    from cellstream.fft.process import process_image_cellstreams
+    from cellstream.fft.utils import generate_fft_features, query_fft_features
+    from cellstream.spectral import generate_vocoder_features, smooth_spatial_lock_in_xy
+    from cellstream.stft.utils import generate_stft_image_cellstreams
+
+    # 1. Analytical variance calibration under pure i.i.d. complex Gaussian noise
+    rng = np.random.default_rng(123)
+    H, W = 48, 48
+    sigma_true = 2.5
+    lx_noise = torch.from_numpy(rng.normal(0.0, sigma_true, size=(2, H, W)).astype(np.float32))
+    ly_noise = torch.from_numpy(rng.normal(0.0, sigma_true, size=(2, H, W)).astype(np.float32))
+    weights = torch.from_numpy(rng.uniform(0.5, 3.0, size=(H, W)).astype(np.float32))
+    sig_in = torch.full((2, H, W), sigma_true, dtype=torch.float32)
+
+    lx_s, ly_s, sig_s = smooth_spatial_lock_in_xy(
+        lx_noise, ly_noise, sigma_px=2.0, weights=weights, null_sigma=sig_in
+    )
+    assert sig_s is not None
+    # Smoothed Cartesian variance should drop dramatically (> 10x) in interior
+    assert float(lx_s[:, 8:-8, 8:-8].std()) < 0.35 * float(lx_noise[:, 8:-8, 8:-8].std())
+    # Exact analytical null_sigma should keep E[(X_s^2 + Y_s^2) / (2 * sig_s^2)] close to 1.0
+    z_sq_half = (lx_s[:, 8:-8, 8:-8] ** 2 + ly_s[:, 8:-8, 8:-8] ** 2) / (2.0 * sig_s[:, 8:-8, 8:-8] ** 2)
+    assert 0.75 < float(z_sq_half.mean()) < 1.25
+
+    # 2. Synthetic 2-channel movie with two touching cells: Cell 1 coupled (amp=10), Cell 2 pure noise (amp=0)
+    T, H2, W2 = 64, 32, 32
+    dt_s = 2.0
+    t = torch.arange(T, dtype=torch.float32) * dt_s
+    f0 = 0.05  # 50 mHz
+    mov = 100.0 + torch.from_numpy(rng.normal(0.0, 2.5, size=(T, 2, H2, W2)).astype(np.float32))
+    masks = torch.zeros((H2, W2), dtype=torch.int32)
+    # Touching along column x=16 to test zero boundary bleed during mask pooling
+    masks[6:26, 4:16] = 1
+    masks[6:26, 16:28] = 2
+
+    # Strong carrier wave in Ch0 across both touching cells
+    wave_c0 = 25.0 * torch.cos(2.0 * np.pi * f0 * t)[:, None, None]
+    mov[:, 0, 6:26, 4:28] += wave_c0
+    # Coupled reporter wave in Ch1 ONLY in Cell 1 (Cell 2 is pure noise)
+    mov[:, 1, 6:26, 4:16] += 10.0 * torch.cos(2.0 * np.pi * f0 * t)[:, None, None]
+
+    # Vocoder with and without spatial smoothing
+    voc_raw = generate_vocoder_features(
+        mov, dt_s=dt_s, min_freq_mhz=20.0, max_freq_mhz=100.0,
+        carrier_channel=0, carrier_lock_outputs=True, lock_in_smooth_px=0.0, device="cpu",
+    )
+    voc_sm = generate_vocoder_features(
+        mov, dt_s=dt_s, min_freq_mhz=20.0, max_freq_mhz=100.0,
+        carrier_channel=0, carrier_lock_outputs=True, lock_in_smooth_px=2.5, device="cpu",
+    )
+    assert voc_sm["_attrs"]["lock_in_smooth_px"] == 2.5
+    assert "lock_in_x_smooth" in voc_sm and "lock_in_y_smooth" in voc_sm
+    # Raw (lock_in_x, lock_in_y, lock_in_null_sigma) remain bit-identical for mask pooling
+    assert torch.allclose(voc_raw["lock_in_x"], voc_sm["lock_in_x"])
+    assert torch.allclose(voc_raw["lock_in_y"], voc_sm["lock_in_y"])
+    assert torch.allclose(voc_raw["lock_in_null_sigma"], voc_sm["lock_in_null_sigma"])
+    # Inside Cell 1 core, pixel-level lock_in_z rises sharply while noise in Cell 2 interior drops
+    cell1_z_raw = float(voc_raw["lock_in_z"][1, 10:22, 6:12].mean())
+    cell1_z_sm = float(voc_sm["lock_in_z"][1, 10:22, 6:12].mean())
+    assert cell1_z_sm > 2.0 * cell1_z_raw
+    cell2_li_raw = float(voc_raw["lock_in"][1, 10:22, 21:26].mean())
+    cell2_li_sm = float(voc_sm["lock_in"][1, 10:22, 21:26].mean())
+    assert cell2_li_sm < 0.5 * cell2_li_raw
+
+    # Vanilla query_fft_features path with lock_in_smooth_px > 0
+    fft_raw = generate_fft_features(mov, normalize_histogram=False, device="cpu", fft_features_to_process=["full_amplitude", "phase", "z_score"])
+    q_raw = query_fft_features(fft_raw, cutoff_frequency_bin=2, carrier_index=0, return_lock_in=True, lock_in_smooth_px=0.0)
+    q_sm = query_fft_features(fft_raw, cutoff_frequency_bin=2, carrier_index=0, return_lock_in=True, lock_in_smooth_px=2.5)
+    assert "lock_in_x_smooth" in q_sm and q_sm["_attrs"]["lock_in_smooth_px"] == 2.5
+    assert torch.allclose(q_raw["lock_in_x"], q_sm["lock_in_x"])
+    assert float(q_sm["lock_in"][1, 10:22, 21:26].mean()) < 0.5 * float(q_raw["lock_in"][1, 10:22, 21:26].mean())
+
+    # Single-cell mask pooling remains identical (zero bleed across x=16 boundary between Cell 1 and Cell 2)
+    df_raw = process_image_cellstreams(
+        mov, masks, cutoff_frequency_bin=2, carrier_index=0,
+        sampling={"fs": 1.0 / dt_s, "N": T}, vocoder=True, lock_in=True,
+        lock_in_smooth_px=0.0, device="cpu", min_freq_mhz=20.0, max_freq_mhz=100.0,
+    )
+    df_sm = process_image_cellstreams(
+        mov, masks, cutoff_frequency_bin=2, carrier_index=0,
+        sampling={"fs": 1.0 / dt_s, "N": T}, vocoder=True, lock_in=True,
+        lock_in_smooth_px=2.5, device="cpu", min_freq_mhz=20.0, max_freq_mhz=100.0,
+    )
+    for col in ("channel_1_lock_in_mean", "channel_1_lock_in_z_mean", "channel_1_lock_in_x_mean"):
+        assert np.allclose(df_raw[col].to_numpy(dtype=np.float64), df_sm[col].to_numpy(dtype=np.float64), atol=1e-4)
+
+    # 3. CWT and STFT spatial lock-in smoothing suppress incoherent pixel noise while keeping lock_in_x unsmoothed
+    cwt_raw = generate_cwt_image_cellstreams(
+        mov, min_scale=20, max_scale=80, blocks=1, use_gpu=False,
+        normalize_histogram=False, mean_center=True, carrier_channel=0,
+        channel_outputs={0: ["amp", "lock_in", "lock_in_x", "lock_in_y"], 1: ["lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"]},
+        sampling={"fs": 1.0 / dt_s, "N": T}, lock_in_smooth_frames=3, lock_in_smooth_px=0.0,
+    )
+    cwt_sm = generate_cwt_image_cellstreams(
+        mov, min_scale=20, max_scale=80, blocks=1, use_gpu=False,
+        normalize_histogram=False, mean_center=True, carrier_channel=0,
+        channel_outputs={0: ["amp", "lock_in", "lock_in_x", "lock_in_y"], 1: ["lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"]},
+        sampling={"fs": 1.0 / dt_s, "N": T}, lock_in_smooth_frames=3, lock_in_smooth_px=2.0,
+    )
+    assert cwt_sm["_attrs"]["lock_in_smooth_px"] == 2.0
+    assert torch.allclose(cwt_raw[1]["lock_in_x"], cwt_sm[1]["lock_in_x"])
+    assert float(cwt_sm[1]["lock_in"][10:-10, 0, 10:22, 21:26].mean()) < 0.6 * float(
+        cwt_raw[1]["lock_in"][10:-10, 0, 10:22, 21:26].mean()
+    )
+
+    stft_raw = generate_stft_image_cellstreams(
+        mov, n_fft=32, hop_length=4, min_bin=1, max_bin=8, blocks=1, use_gpu=False,
+        normalize_histogram=False, mean_center=True, carrier_channel=0,
+        channel_outputs={0: ["amp", "lock_in", "lock_in_x", "lock_in_y"], 1: ["lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"]},
+        sampling={"fs": 1.0 / dt_s, "N": T}, lock_in_smooth_frames=3, lock_in_smooth_px=0.0,
+    )
+    stft_sm = generate_stft_image_cellstreams(
+        mov, n_fft=32, hop_length=4, min_bin=1, max_bin=8, blocks=1, use_gpu=False,
+        normalize_histogram=False, mean_center=True, carrier_channel=0,
+        channel_outputs={0: ["amp", "lock_in", "lock_in_x", "lock_in_y"], 1: ["lock_in", "lock_in_x", "lock_in_y", "lock_in_phase"]},
+        sampling={"fs": 1.0 / dt_s, "N": T}, lock_in_smooth_frames=3, lock_in_smooth_px=2.0,
+    )
+    assert stft_sm["_attrs"]["lock_in_smooth_px"] == 2.0
+    assert torch.allclose(stft_raw[1]["lock_in_x"], stft_sm[1]["lock_in_x"])
+    assert float(stft_sm[1]["lock_in"][:, 0, 10:22, 21:26].mean()) < 0.6 * float(
+        stft_raw[1]["lock_in"][:, 0, 10:22, 21:26].mean()
+    )

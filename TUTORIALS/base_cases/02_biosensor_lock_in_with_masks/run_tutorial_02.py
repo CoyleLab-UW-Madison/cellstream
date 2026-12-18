@@ -35,8 +35,8 @@ import torch
 import cellstream as cs
 
 TUTORIAL_DIR: Path = Path(__file__).resolve().parent
-MOVIE_PATH: Path = TUTORIAL_DIR / "example_timeseries_mini_0.tif"
-MASKS_PATH: Path = TUTORIAL_DIR / "example_timeseries_mini_0_masks.tif"
+MOVIE_PATH: Path = (TUTORIAL_DIR / "../../../examples/images/example_timeseries_mini_0.tif").resolve()
+MASKS_PATH: Path = (TUTORIAL_DIR / "../../../examples/masks/example_timeseries_mini_0_masks.tif").resolve()
 OUTPUT_DIR: Path = TUTORIAL_DIR / "outputs"
 CARRIER_CHANNEL: int = 1
 BIOSENSOR_CHANNEL: int = 0

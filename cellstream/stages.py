@@ -914,6 +914,7 @@ def run_vocoder_stage(
     phase_mode: str = "dual_phase",
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
+    lock_in_smooth_px: float = 0.0,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -949,6 +950,7 @@ def run_vocoder_stage(
             phase_mode=phase_mode,
             phase_offset_sec=phase_offset_sec,
             phase_offset_rad=phase_offset_rad,
+            lock_in_smooth_px=float(lock_in_smooth_px or 0.0),
             compact=compact,
             include_diagnostics=include_diagnostics,
         )
@@ -2064,6 +2066,8 @@ def run_stft_stage(
     return_lock_in: bool = False,
     phase_mode: str = "dual_phase",
     phase_offset_deg: float = 0.0,
+    lock_in_smooth_frames: int = 3,
+    lock_in_smooth_px: float = 0.0,
     compensate_channel_delays: bool = True,
 ) -> Dict[str, Any]:
     """Compute GPU STFT ridges, amplitude maps, and optional carrier lock-in into shared Zarr store(s)."""
@@ -2122,6 +2126,8 @@ def run_stft_stage(
             compensate_channel_delays=bool(compensate_channel_delays),
             phase_mode=str(phase_mode),
             phase_offset_deg=float(phase_offset_deg),
+            lock_in_smooth_frames=int(lock_in_smooth_frames),
+            lock_in_smooth_px=float(lock_in_smooth_px or 0.0),
         )
 
         for c in range(C):
@@ -2217,8 +2223,11 @@ def run_dual_phase_unmix_stage(
                 if fk in root["fft"]:
                     fg = root["fft"][fk]
                     if "lock_in_x" in fg and "lock_in_y" in fg:
-                        lx_px = _squeeze_3d(_read_zarr_np(fg["lock_in_x"]))
-                        ly_px = _squeeze_3d(_read_zarr_np(fg["lock_in_y"]))
+                        # Prefer spatially smoothed (X, Y) for pixel-level unmixed maps when available
+                        kx = "lock_in_x_smooth" if "lock_in_x_smooth" in fg else "lock_in_x"
+                        ky = "lock_in_y_smooth" if "lock_in_y_smooth" in fg else "lock_in_y"
+                        lx_px = _squeeze_3d(_read_zarr_np(fg[kx]))
+                        ly_px = _squeeze_3d(_read_zarr_np(fg[ky]))
                         if "lock_in_phase" in fg:
                             ph_px = _squeeze_3d(_read_zarr_np(fg["lock_in_phase"]))
                         used_src = "fft"

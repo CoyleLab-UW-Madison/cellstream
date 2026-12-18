@@ -30,8 +30,8 @@ from cellstream.workflows.coupling import (
 )
 
 CASE_DIR = Path(__file__).resolve().parent
-IMG_PATH = CASE_DIR / "../../base_cases/04_dynamic_stimulus_cwt_lock_in/timeseries_for_cwt.tif"
-MASK_PATH = CASE_DIR / "../../base_cases/04_dynamic_stimulus_cwt_lock_in/timeseries_masks_for_cwt.tif"
+IMG_PATH = (CASE_DIR / "../../../examples/cwt/timeseries_for_cwt.tif").resolve()
+MASK_PATH = (CASE_DIR / "../../../examples/cwt/timeseries_masks_for_cwt.tif").resolve()
 OUT_DIR = CASE_DIR / "outputs"
 
 CARRIER_CHANNEL = 0

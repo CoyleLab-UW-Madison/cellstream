@@ -200,6 +200,7 @@ def generate_vocoder_features(
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
     phase_offset_deg: float = 0.0,
+    lock_in_smooth_px: float = 0.0,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
     rich_progress: Any = None,
@@ -647,13 +648,30 @@ def generate_vocoder_features(
 
         li_x = amp_lk * torch.cos(dphi_lk)
         li_y = amp_lk * torch.sin(dphi_lk)
-        li_val = project_lock_in_phasor(li_x, li_y, phase_mode=pm, phase_offset_deg=phase_offset_deg)
-        if pm == "dual_phase":
-            li_z = li_val / (math.sqrt(2.0) * sig_lk + 1e-8)
+
+        # Optionally apply carrier-weighted 2D Gaussian smoothing to (X, Y) before projecting
+        # pixel-level amplitude/phase/Z so incoherent shot noise cancels locally while keeping
+        # unsmoothed (lock_in_x, lock_in_y, lock_in_null_sigma) intact for cell-mask pooling.
+        smooth_px = max(0.0, float(lock_in_smooth_px or 0.0))
+        if smooth_px > 0.0 and li_x.dim() >= 2:
+            li_x_proj, li_y_proj, sig_proj = smooth_spatial_lock_in_xy(
+                li_x,
+                li_y,
+                sigma_px=smooth_px,
+                weights=amp_lk[car_idx : car_idx + 1],
+                null_sigma=sig_lk,
+            )
+            assert sig_proj is not None
         else:
-            li_z = li_val / (sig_lk + 1e-8)
+            li_x_proj, li_y_proj, sig_proj = li_x, li_y, sig_lk
+
+        li_val = project_lock_in_phasor(li_x_proj, li_y_proj, phase_mode=pm, phase_offset_deg=phase_offset_deg)
+        if pm == "dual_phase":
+            li_z = li_val / (math.sqrt(2.0) * sig_proj + 1e-8)
+        else:
+            li_z = li_val / (sig_proj + 1e-8)
         li_z = torch.where(flat_lk, torch.zeros_like(li_z), li_z)
-        li_ph = torch.atan2(li_y, li_x)
+        li_ph = torch.atan2(li_y_proj, li_x_proj)
 
         out_dict["amp_phys_locked"] = amp_lk
         out_dict["norm_amp_locked"] = norm_amp_locked.reshape(out_shape)
@@ -661,6 +679,9 @@ def generate_vocoder_features(
         out_dict["phase_diff_locked"] = (dphi_lk % (2.0 * math.pi)).abs()
         out_dict["lock_in_x"] = li_x
         out_dict["lock_in_y"] = li_y
+        if smooth_px > 0.0:
+            out_dict["lock_in_x_smooth"] = li_x_proj
+            out_dict["lock_in_y_smooth"] = li_y_proj
         out_dict["lock_in"] = li_val
         out_dict["lock_in_phase"] = li_ph
         out_dict["lock_in_null_sigma"] = sig_lk
@@ -669,6 +690,7 @@ def generate_vocoder_features(
         attrs["phase_offset_sec"] = float(phase_offset_sec)
         attrs["phase_offset_rad"] = float(phase_offset_rad)
         attrs["phase_offset_deg"] = float(phase_offset_deg)
+        attrs["lock_in_smooth_px"] = smooth_px
     return out_dict
 
 
@@ -1173,6 +1195,93 @@ def project_lock_in_phasor(
         return -lx_np
     th = math.radians(float(phase_offset_deg))
     return lx_np * math.cos(th) + ly_np * math.sin(th)
+
+
+def smooth_spatial_lock_in_xy(
+    lock_in_x: torch.Tensor,
+    lock_in_y: torch.Tensor,
+    sigma_px: float = 0.0,
+    weights: Optional[torch.Tensor] = None,
+    null_sigma: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """
+    Spatially smooth signed Cartesian lock-in maps `(X, Y)` over the trailing `(H, W)`
+    axes using normalized carrier-weighted separable 2D Gaussian convolution.
+
+    Averaging signed `(X, Y)` components locally before taking `hypot(X, Y)` cancels
+    incoherent pixel-level shot noise while keeping sharp cell boundaries (because
+    bright carrier pixels outweigh dark background). When `null_sigma` is supplied,
+    its standard deviation is propagated analytically using the squared Gaussian
+    weights so downstream `lock_in_z` remains calibrated to unit variance under noise.
+    """
+    sig = float(sigma_px or 0.0)
+    if sig <= 0.0 or lock_in_x.dim() < 2:
+        return lock_in_x, lock_in_y, null_sigma
+
+    lx = lock_in_x.float()
+    ly = lock_in_y.float().to(device=lx.device)
+    orig_shape = lx.shape
+    H, W = int(orig_shape[-2]), int(orig_shape[-1])
+    if H < 2 or W < 2:
+        return lx, ly, null_sigma
+
+    dev = lx.device
+    rad = max(1, int(math.ceil(3.0 * sig)))
+    # Clamp kernel radius so reflection padding never exceeds dimension - 1
+    rad_h = min(rad, H - 1)
+    rad_w = min(rad, W - 1)
+
+    coords_h = torch.arange(-rad_h, rad_h + 1, dtype=torch.float32, device=dev)
+    kh = torch.exp(-0.5 * (coords_h / sig) ** 2)
+    kh = kh / kh.sum().clamp(min=1e-12)
+    kh2 = kh.square()
+
+    coords_w = torch.arange(-rad_w, rad_w + 1, dtype=torch.float32, device=dev)
+    kw = torch.exp(-0.5 * (coords_w / sig) ** 2)
+    kw = kw / kw.sum().clamp(min=1e-12)
+    kw2 = kw.square()
+
+    kh_t = kh.view(1, 1, -1, 1)
+    kw_t = kw.view(1, 1, 1, -1)
+    kh2_t = kh2.view(1, 1, -1, 1)
+    kw2_t = kw2.view(1, 1, 1, -1)
+
+    def _conv_sep(t_4d: torch.Tensor, k_y: torch.Tensor, k_x: torch.Tensor) -> torch.Tensor:
+        p = F.pad(t_4d, (rad_w, rad_w, rad_h, rad_h), mode="reflect")
+        p = F.conv2d(p, k_y)
+        p = F.conv2d(p, k_x)
+        return p
+
+    lx_4d = lx.reshape(-1, 1, H, W)
+    ly_4d = ly.reshape(-1, 1, H, W)
+
+    if weights is not None:
+        w_t = torch.broadcast_to(weights.float().to(device=dev), orig_shape).clamp(min=0.0)
+        w_4d = w_t.reshape(-1, 1, H, W)
+        w_sum = _conv_sep(w_4d, kh_t, kw_t)
+        valid_w = w_sum > 1e-12
+        lx_u = _conv_sep(lx_4d, kh_t, kw_t)
+        ly_u = _conv_sep(ly_4d, kh_t, kw_t)
+        lx_w = _conv_sep(w_4d * lx_4d, kh_t, kw_t) / w_sum.clamp(min=1e-12)
+        ly_w = _conv_sep(w_4d * ly_4d, kh_t, kw_t) / w_sum.clamp(min=1e-12)
+        lx_out = torch.where(valid_w, lx_w, lx_u).reshape(orig_shape)
+        ly_out = torch.where(valid_w, ly_w, ly_u).reshape(orig_shape)
+
+        sig_out: Optional[torch.Tensor] = None
+        if null_sigma is not None:
+            s_4d = null_sigma.float().to(device=dev).reshape(-1, 1, H, W)
+            var_u = _conv_sep(s_4d.square(), kh2_t, kw2_t)
+            var_w = _conv_sep((w_4d * s_4d).square(), kh2_t, kw2_t) / w_sum.clamp(min=1e-12).square()
+            sig_out = torch.sqrt(torch.where(valid_w, var_w, var_u).clamp(min=0.0)).reshape(orig_shape)
+        return lx_out, ly_out, sig_out
+
+    lx_out = _conv_sep(lx_4d, kh_t, kw_t).reshape(orig_shape)
+    ly_out = _conv_sep(ly_4d, kh_t, kw_t).reshape(orig_shape)
+    sig_out = None
+    if null_sigma is not None:
+        s_4d = null_sigma.float().to(device=dev).reshape(-1, 1, H, W)
+        sig_out = torch.sqrt(_conv_sep(s_4d.square(), kh2_t, kw2_t).clamp(min=0.0)).reshape(orig_shape)
+    return lx_out, ly_out, sig_out
 
 
 def unmix_dual_phase(

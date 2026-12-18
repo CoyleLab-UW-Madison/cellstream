@@ -3,7 +3,7 @@
 # Execute: cellstream run pipeline_with_hook.toml
 
 [defaults]
-images = "../../base_cases/01_fm_barcodes_and_vocoder/example_timeseries_mini_0.tif"
+images = "../../../examples/images/example_timeseries_mini_0.tif"
 output = "./outputs/toml_hook"
 output_mode = "compact"
 carrier_channel = 1

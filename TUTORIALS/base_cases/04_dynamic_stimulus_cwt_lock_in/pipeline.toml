@@ -2,8 +2,8 @@
 # Built-in preset equivalent: `dynamic_cwt_lock_in`
 
 [defaults]
-images = "./timeseries_for_cwt.tif"
-masks = "./timeseries_masks_for_cwt.tif"
+images = "../../../examples/cwt/timeseries_for_cwt.tif"
+masks = "../../../examples/cwt/timeseries_masks_for_cwt.tif"
 output = "./outputs/dynamic_cwt"
 output_mode = "compact"
 carrier_channel = 0

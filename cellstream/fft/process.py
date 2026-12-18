@@ -377,6 +377,7 @@ def process_image_cellstreams(
             phase_offset_sec=phase_offset_sec_val,
             phase_offset_rad=phase_offset_rad_val,
             phase_offset_deg=phase_offset_deg_val,
+            lock_in_smooth_px=float(kwargs.get("lock_in_smooth_px", 0.0) or 0.0),
         )
         req_feats = kwargs.get("fft_features_to_process") or ["full_amplitude", "normalized_amplitude", "z_score", "phase"]
         queried_fft_features = _vocoder_to_queried_fft_features(

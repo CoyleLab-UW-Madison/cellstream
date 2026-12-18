@@ -34,7 +34,7 @@ import torch
 import cellstream as cs
 
 TUTORIAL_DIR: Path = Path(__file__).resolve().parent
-MOVIE_PATH: Path = TUTORIAL_DIR / "example_timeseries_mini_0.tif"
+MOVIE_PATH: Path = (TUTORIAL_DIR / "../../../examples/images/example_timeseries_mini_0.tif").resolve()
 OUTPUT_DIR: Path = TUTORIAL_DIR / "outputs"
 CARRIER_CHANNEL: int = 1
 RESPONDER_CHANNEL: int = 0

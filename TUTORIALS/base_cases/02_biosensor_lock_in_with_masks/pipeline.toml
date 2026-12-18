@@ -2,8 +2,8 @@
 # Built-in preset equivalent: `biosensor_lock_in`
 
 [defaults]
-images = "./example_timeseries_mini_0.tif"
-masks = "./example_timeseries_mini_0_masks.tif"
+images = "../../../examples/images/example_timeseries_mini_0.tif"
+masks = "../../../examples/masks/example_timeseries_mini_0_masks.tif"
 output = "./outputs/biosensor_lock_in"
 output_mode = "compact"
 carrier_channel = 1

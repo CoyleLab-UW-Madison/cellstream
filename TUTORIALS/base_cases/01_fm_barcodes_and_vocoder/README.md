@@ -47,7 +47,7 @@ python run_tutorial_01.py --gui
 
 You can assemble this workflow manually inside `napari-cellstream` and export a reproducible `.toml` that matches `pipeline.toml`:
 
-1. **Open the movie**: Click **Open Movie** (`Auto` or `In-Memory`) and select `example_timeseries_mini_0.tif`. Confirm the `dt` chip reads `1.00 s`.
+1. **Open the movie**: Click **Open Movie** (`Auto` or `In-Memory`) and select `../../../examples/images/example_timeseries_mini_0.tif` (or launch via `python run_tutorial_01.py --gui`). Confirm the `dt` chip reads `1.00 s`.
 2. **Inspect a carrier pixel (optional)**: `Shift+Click` an oscillating cell in the canvas to inspect its time trace and power spectrum in the **Pixel Inspector**, then click **Sync Band -> Transforms** to populate the `mHz` search window.
 3. **Run Phase Vocoder + Lock-In FFT**:
    - Open the **Spectral** tab and choose **FFT Features**.

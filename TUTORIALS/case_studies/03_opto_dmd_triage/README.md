@@ -11,8 +11,8 @@ This case study demonstrates `rasterize_dmd_rois` and `partition_dmd_zones` from
 
 ## Base Case Built On
 
-- **Base Case `01` (`fm_barcodes_vocoder`)**: `../../base_cases/01_fm_barcodes_and_vocoder/example_timeseries_mini_0.tif` (`361 x 2 x 250 x 250`, Channel 1 = MinD carrier).
-- **Attached Masks (from Base Case `02`)**: `../../base_cases/02_biosensor_lock_in_with_masks/example_timeseries_mini_0_masks.tif`.
+- **Base Case `01` (`fm_barcodes_vocoder`)**: `../../../examples/images/example_timeseries_mini_0.tif` (`361 x 2 x 250 x 250`, Channel 1 = MinD carrier).
+- **Attached Masks (from Base Case `02`)**: `../../../examples/masks/example_timeseries_mini_0_masks.tif`.
 
 ## How to Run
 
