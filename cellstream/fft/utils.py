@@ -955,13 +955,13 @@ def query_fft_features(
         bg_pow_li = ((pos_mag_li ** 2) * bm_li.float()).sum(dim=0) / cnt_li
         sig_1d_li = torch.sqrt((0.5 * bg_pow_li).clamp(min=0.0))
 
-        # Optionally apply carrier-weighted 2D Gaussian smoothing to (X, Y) before projecting pixel maps
+        # Optionally apply unweighted 2D Gaussian smoothing to (X, Y) before projecting pixel maps
         if lock_in_smooth_px > 0.0 and li_x.dim() >= 2:
             li_x_proj, li_y_proj, sig_proj = smooth_spatial_lock_in_xy(
                 li_x,
                 li_y,
                 sigma_px=lock_in_smooth_px,
-                weights=amp_lk[carrier_index : carrier_index + 1],
+                weights=None,
                 null_sigma=sig_1d_li,
             )
             assert sig_proj is not None

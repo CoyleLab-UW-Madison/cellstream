@@ -510,7 +510,7 @@ def test_spatial_lock_in_smoothing_fft_cwt_stft_and_unsmoothed_mask_pooling():
     from cellstream.spectral import generate_vocoder_features, smooth_spatial_lock_in_xy
     from cellstream.stft.utils import generate_stft_image_cellstreams
 
-    # 1. Analytical variance calibration under pure i.i.d. complex Gaussian noise
+    # 1. Analytical variance calibration under pure i.i.d. complex Gaussian noise (unweighted + weighted)
     rng = np.random.default_rng(123)
     H, W = 48, 48
     sigma_true = 2.5
@@ -519,15 +519,23 @@ def test_spatial_lock_in_smoothing_fft_cwt_stft_and_unsmoothed_mask_pooling():
     weights = torch.from_numpy(rng.uniform(0.5, 3.0, size=(H, W)).astype(np.float32))
     sig_in = torch.full((2, H, W), sigma_true, dtype=torch.float32)
 
-    lx_s, ly_s, sig_s = smooth_spatial_lock_in_xy(
-        lx_noise, ly_noise, sigma_px=2.0, weights=weights, null_sigma=sig_in
-    )
-    assert sig_s is not None
-    # Smoothed Cartesian variance should drop dramatically (> 10x) in interior
-    assert float(lx_s[:, 8:-8, 8:-8].std()) < 0.35 * float(lx_noise[:, 8:-8, 8:-8].std())
-    # Exact analytical null_sigma should keep E[(X_s^2 + Y_s^2) / (2 * sig_s^2)] close to 1.0
-    z_sq_half = (lx_s[:, 8:-8, 8:-8] ** 2 + ly_s[:, 8:-8, 8:-8] ** 2) / (2.0 * sig_s[:, 8:-8, 8:-8] ** 2)
-    assert 0.75 < float(z_sq_half.mean()) < 1.25
+    for w_arg in (None, weights):
+        lx_s, ly_s, sig_s = smooth_spatial_lock_in_xy(
+            lx_noise, ly_noise, sigma_px=2.0, weights=w_arg, null_sigma=sig_in
+        )
+        assert sig_s is not None
+        # Smoothed Cartesian variance should drop dramatically (> 10x) in interior
+        assert float(lx_s[:, 8:-8, 8:-8].std()) < 0.35 * float(lx_noise[:, 8:-8, 8:-8].std())
+        # Exact analytical null_sigma should keep E[(X_s^2 + Y_s^2) / (2 * sig_s^2)] close to 1.0
+        z_sq_half = (lx_s[:, 8:-8, 8:-8] ** 2 + ly_s[:, 8:-8, 8:-8] ** 2) / (2.0 * sig_s[:, 8:-8, 8:-8] ** 2)
+        assert 0.75 < float(z_sq_half.mean()) < 1.25
+
+    # Verify unweighted pixel smoothing decays smoothly outside a bright spot (no 3*sigma Voronoi bubble dilation)
+    lx_spot = torch.zeros((1, 32, 32), dtype=torch.float32)
+    ly_spot = torch.zeros((1, 32, 32), dtype=torch.float32)
+    lx_spot[0, 15:17, 15:17] = 50.0
+    lx_sp_s, _, _ = smooth_spatial_lock_in_xy(lx_spot, ly_spot, sigma_px=2.0, weights=None)
+    assert float(lx_sp_s[0, 16, 16 + 5]) < 0.1 * float(lx_sp_s[0, 16, 16])
 
     # 2. Synthetic 2-channel movie with two touching cells: Cell 1 coupled (amp=10), Cell 2 pure noise (amp=0)
     T, H2, W2 = 64, 32, 32

@@ -834,26 +834,16 @@ def generate_cwt_image_cellstreams(
     src_flat = src.reshape(T, C, X * Y)  # keep (T, C, XY) compact buffer; permute per small block
 
     # When spatial lock-in smoothing is requested, temporarily retain Cartesian (lock_in_x, lock_in_y)
-    # and carrier amp so 2D carrier-weighted Gaussian smoothing can run after reassembling (T, B, Y, X).
+    # so unweighted 2D Gaussian smoothing can run after reassembling (T, B, Y, X).
     exec_channel_outputs = {int(c): list(v) for c, v in channel_outputs.items()}
     temp_spatial_keys: dict[int, list[str]] = {}
     if lock_in_smooth_px > 0.0:
-        car_idx_eff = int(carrier_channel) if carrier_channel is not None else 0
-        any_li_req = False
         for c_i, feats_i in list(exec_channel_outputs.items()):
             if "lock_in" in feats_i or "lock_in_phase" in feats_i:
-                any_li_req = True
                 for req_k in ("lock_in_x", "lock_in_y"):
                     if req_k not in feats_i:
                         feats_i.append(req_k)
                         temp_spatial_keys.setdefault(c_i, []).append(req_k)
-        if any_li_req and 0 <= car_idx_eff < C:
-            if car_idx_eff not in exec_channel_outputs:
-                exec_channel_outputs[car_idx_eff] = ["amp"]
-                temp_spatial_keys.setdefault(car_idx_eff, []).append("amp")
-            elif "amp" not in exec_channel_outputs[car_idx_eff]:
-                exec_channel_outputs[car_idx_eff].append("amp")
-                temp_spatial_keys.setdefault(car_idx_eff, []).append("amp")
 
     # pre-allocate outputs
     logger.info("Pre-allocating output arrays...")
@@ -954,14 +944,12 @@ def generate_cwt_image_cellstreams(
                 final[c][k].permute(2, 1, 0).reshape(T, num_filter_banks, X, Y)
             )
 
-    # Apply optional spatial carrier-weighted Gaussian smoothing to Cartesian (X, Y) before projecting
+    # Apply optional unweighted 2D Gaussian smoothing to Cartesian (X, Y) before projecting
     # pixel-level lock_in and lock_in_phase while keeping raw lock_in_x / lock_in_y unsmoothed for mask pooling.
     if lock_in_smooth_px > 0.0:
         from ..spectral import project_lock_in_phasor, smooth_spatial_lock_in_xy
         from ..utils import smooth_temporal_1d
 
-        car_idx_eff = int(carrier_channel) if carrier_channel is not None else 0
-        car_w_t = final.get(car_idx_eff, {}).get("amp")
         li_sm_frames = int(cwt_kwargs.get("lock_in_smooth_frames", 5))
         pm_eff = str(cwt_kwargs.get("phase_mode", "dual_phase"))
         po_deg_eff = float(cwt_kwargs.get("phase_offset_deg", 0.0))
@@ -970,7 +958,7 @@ def generate_cwt_image_cellstreams(
                 lx_t = smooth_temporal_1d(final[c]["lock_in_x"].permute(2, 3, 1, 0), li_sm_frames).permute(3, 2, 0, 1)
                 ly_t = smooth_temporal_1d(final[c]["lock_in_y"].permute(2, 3, 1, 0), li_sm_frames).permute(3, 2, 0, 1)
                 lx_s, ly_s, _ = smooth_spatial_lock_in_xy(
-                    lx_t, ly_t, sigma_px=lock_in_smooth_px, weights=car_w_t
+                    lx_t, ly_t, sigma_px=lock_in_smooth_px, weights=None
                 )
                 if "lock_in" in feats_c:
                     final[c]["lock_in"] = project_lock_in_phasor(

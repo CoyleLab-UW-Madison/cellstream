@@ -649,16 +649,17 @@ def generate_vocoder_features(
         li_x = amp_lk * torch.cos(dphi_lk)
         li_y = amp_lk * torch.sin(dphi_lk)
 
-        # Optionally apply carrier-weighted 2D Gaussian smoothing to (X, Y) before projecting
-        # pixel-level amplitude/phase/Z so incoherent shot noise cancels locally while keeping
-        # unsmoothed (lock_in_x, lock_in_y, lock_in_null_sigma) intact for cell-mask pooling.
+        # Optionally apply unweighted 2D Gaussian smoothing to (X, Y) before projecting
+        # pixel-level amplitude/phase/Z so incoherent shot noise cancels locally without
+        # normalized-convolution dilation halos, while keeping unsmoothed (lock_in_x, lock_in_y,
+        # lock_in_null_sigma) intact for carrier-weighted single-cell mask pooling.
         smooth_px = max(0.0, float(lock_in_smooth_px or 0.0))
         if smooth_px > 0.0 and li_x.dim() >= 2:
             li_x_proj, li_y_proj, sig_proj = smooth_spatial_lock_in_xy(
                 li_x,
                 li_y,
                 sigma_px=smooth_px,
-                weights=amp_lk[car_idx : car_idx + 1],
+                weights=None,
                 null_sigma=sig_lk,
             )
             assert sig_proj is not None
@@ -1206,13 +1207,15 @@ def smooth_spatial_lock_in_xy(
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """
     Spatially smooth signed Cartesian lock-in maps `(X, Y)` over the trailing `(H, W)`
-    axes using normalized carrier-weighted separable 2D Gaussian convolution.
+    axes using separable 2D Gaussian convolution (with optional normalized weighting).
 
     Averaging signed `(X, Y)` components locally before taking `hypot(X, Y)` cancels
-    incoherent pixel-level shot noise while keeping sharp cell boundaries (because
-    bright carrier pixels outweigh dark background). When `null_sigma` is supplied,
-    its standard deviation is propagated analytically using the squared Gaussian
-    weights so downstream `lock_in_z` remains calibrated to unit variance under noise.
+    incoherent pixel-level shot noise while avoiding Rayleigh floor inflation. Leave
+    `weights=None` for unmasked 2D images (avoids normalized-convolution dilation and
+    Voronoi seam artifacts around bright puncta); supply `weights` only when smoothing
+    within an explicit support mask. When `null_sigma` is supplied, its standard
+    deviation is propagated analytically using the squared Gaussian kernel weights so
+    downstream `lock_in_z` remains calibrated to unit variance under pure noise.
     """
     sig = float(sigma_px or 0.0)
     if sig <= 0.0 or lock_in_x.dim() < 2:
