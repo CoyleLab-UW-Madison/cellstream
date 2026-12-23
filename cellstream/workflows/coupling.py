@@ -51,6 +51,9 @@ def compute_piecewise_coupled_cwt(
     max_freq_mhz: float = 60.0,
     num_scales: int = 24,
     morlet_w: float = 6.0,
+    detrend: str = "linear",
+    detrend_window_s: Optional[Union[float, str]] = None,
+    savgol_polyorder: int = 2,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -113,7 +116,24 @@ def compute_piecewise_coupled_cwt(
         artifact_mask[s0:s1] = False
 
         seg_t = tr[:, :, s0:s1].to(dev)  # (N, C, L_seg)
-        seg_det = orthonormal_poly_detrend(seg_t.permute(2, 0, 1), degree=1).permute(1, 2, 0)
+        det_mode = str(detrend).strip().lower() if detrend is not None else "linear"
+        if det_mode == "savgol":
+            from ..utils import resolve_savgol_window_frames, savgol_detrend_1d
+
+            w_sg = resolve_savgol_window_frames(
+                L_seg,
+                detrend_window_s=detrend_window_s,
+                dt_s=dt_val,
+                min_freq_mhz=min_freq_mhz,
+                polyorder=savgol_polyorder,
+            )
+            seg_det = savgol_detrend_1d(seg_t, window_frames=w_sg, polyorder=savgol_polyorder, dim=-1)
+        elif det_mode == "mean":
+            seg_det = seg_t - seg_t.mean(dim=-1, keepdim=True)
+        elif det_mode in ("none", "", "false"):
+            seg_det = seg_t
+        else:
+            seg_det = orthonormal_poly_detrend(seg_t.permute(2, 0, 1), degree=1).permute(1, 2, 0)
 
         pad = min(L_seg - 1, max(4, L_seg // 2))
         seg_pad = F.pad(seg_det, (pad, pad), mode="reflect")
@@ -190,6 +210,10 @@ def compute_spatial_lock_in_coupling(
     phase_mode: str = "dual_phase",
     spatial_weight: str = "carrier",
     lock_in_smooth_frames: int = 5,
+    detrend: Optional[str] = None,
+    detrend_window_s: Optional[Union[float, str]] = None,
+    savgol_polyorder: int = 2,
+    fg_stride: int = 1,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
@@ -238,8 +262,32 @@ def compute_spatial_lock_in_coupling(
     if m_t.dim() == 4:
         m_t = m_t.squeeze(1)
 
+    # Gather only foreground segmented pixels (optionally strided) so large 30-min FOVs
+    # never allocate full-frame `(T, B, Y, X)` CWT feature buffers.
+    fg_2d = (m_t > 0).any(dim=0).cpu() if m_t.dim() == 3 else (m_t > 0).cpu()
+    stride_eff = max(1, int(fg_stride))
+    if stride_eff > 1:
+        subgrid = torch.zeros_like(fg_2d, dtype=torch.bool)
+        subgrid[::stride_eff, ::stride_eff] = True
+        fg_2d = fg_2d & subgrid
+    fg_ys, fg_xs = torch.where(fg_2d)
+    m_fg_count = int(fg_ys.numel())
+
+    if 0 < m_fg_count < int(H * W):
+        cwt_img = torch.empty((T, C, m_fg_count, 1), dtype=img_4d.dtype)
+        ys_dev = fg_ys.to(img_4d.device)
+        xs_dev = fg_xs.to(img_4d.device)
+        for t0 in range(0, T, 64):
+            t1 = min(T, t0 + 64)
+            cwt_img[t0:t1, :, :, 0] = img_4d[t0:t1][:, :, ys_dev, xs_dev].cpu()
+        m_cpu = m_t.cpu()
+        m_eval = m_cpu[:, fg_ys, fg_xs].unsqueeze(-1) if m_cpu.dim() == 3 else m_cpu[fg_ys, fg_xs].unsqueeze(-1)
+    else:
+        cwt_img = img_4d
+        m_eval = m_t
+
     cwt_res = generate_cwt_image_cellstreams(
-        img_4d,
+        cwt_img,
         carrier_channel=car_idx,
         channel_outputs=ch_outputs,
         sampling={"fs": 1.0 / dt_val, "N": T},
@@ -248,7 +296,10 @@ def compute_spatial_lock_in_coupling(
         wavelet=("morlet", {"mu": float(morlet_w)}),
         channel_delays_s=channel_delays_s,
         normalize_histogram=False,
-        mean_center=True,
+        mean_center=(detrend is None or str(detrend).strip().lower() in ("none", "", "mean")),
+        detrend=detrend,
+        detrend_window_s=detrend_window_s,
+        savgol_polyorder=savgol_polyorder,
         freq_unit="mhz",
         blocks="auto",
         use_gpu=use_gpu,
@@ -273,13 +324,15 @@ def compute_spatial_lock_in_coupling(
         if s1 - s0 < 4:
             continue
         artifact_mask[s0:s1] = False
-        m_seg = m_t[s0:s1] if m_t.dim() == 3 else m_t
+        m_seg = m_eval[s0:s1] if m_eval.dim() == 3 else m_eval
         ca_seg = car_amp_full[s0:s1]
         cf_seg = car_freq_full[s0:s1]
         cp_seg = car_phase_full[s0:s1]
 
-        ca_m, _ = extract_cwt_cellstreams(ca_seg, m_seg)
-        cf_m, _ = extract_cwt_cellstreams(cf_seg, m_seg, weights=ca_seg if spatial_weight == "carrier" else None)
+        w_opt = ca_seg if str(spatial_weight).strip().lower() == "carrier" else None
+        # Exact OLS carrier-weighted denominator sum(A^2)/sum(A) when spatial_weight == "carrier"
+        ca_m, _ = extract_cwt_cellstreams(ca_seg, m_seg, weights=w_opt)
+        cf_m, _ = extract_cwt_cellstreams(cf_seg, m_seg, weights=w_opt)
         cp_m, _ = extract_cwt_cellstreams(cp_seg, m_seg, circular=True, circular_wrap="signed")
 
         max_m = int(ca_m.shape[0])
@@ -289,7 +342,6 @@ def compute_spatial_lock_in_coupling(
                 car_freq_mhz[row_i, s0:s1] = cf_m[cid, 0].cpu().numpy()
                 car_phase[row_i, s0:s1] = cp_m[cid, 0].cpu().numpy()
 
-        w_opt = ca_seg if str(spatial_weight).strip().lower() == "carrier" else None
         for ch in sig_chs:
             lx_seg = cwt_res[ch]["lock_in_x"][s0:s1]
             ly_seg = cwt_res[ch]["lock_in_y"][s0:s1]

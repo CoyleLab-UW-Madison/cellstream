@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -153,9 +153,189 @@ def _slice_to_float_tensor(
     return torch.from_numpy(np.ascontiguousarray(arr_slice, dtype=np.float32)).to(dev)
 
 
+def compute_shift_band_rms_px(
+    shifts_yx: Union[torch.Tensor, np.ndarray],
+    dt_s: float = 1.0,
+    min_freq_mhz: float = 18.0,
+    max_freq_mhz: float = 48.0,
+) -> float:
+    """
+    Measure oscillatory RMS displacement (pixels) of a `(T, 2)` `(dy, dx)` registration
+    shift curve inside a biological carrier frequency passband `[min_freq_mhz, max_freq_mhz]`.
+
+    Wave-safe registration should yield near-zero (`< 0.05 px`) carrier-band RMS so
+    intracellular traveling waves are not cancelled out by stage-drift warping.
+    """
+    s_np = (
+        shifts_yx.detach().cpu().numpy().astype(np.float64)
+        if isinstance(shifts_yx, torch.Tensor)
+        else np.asarray(shifts_yx, dtype=np.float64)
+    )
+    if s_np.ndim == 1:
+        s_np = s_np[:, None]
+    T = int(s_np.shape[0])
+    if T < 16 or float(dt_s) <= 0.0:
+        return 0.0
+    s_det = s_np - np.linspace(s_np[0], s_np[-1], T)
+    freqs_mhz = np.fft.rfftfreq(T, d=float(dt_s)) * 1000.0
+    band = (freqs_mhz >= float(min_freq_mhz)) & (freqs_mhz <= float(max_freq_mhz))
+    if not np.any(band):
+        return 0.0
+    spec = np.fft.rfft(s_det, axis=0)
+    spec_band = np.zeros_like(spec)
+    spec_band[band] = spec[band]
+    s_band = np.fft.irfft(spec_band, n=T, axis=0)
+    return float(np.sqrt(np.mean(np.sum(s_band**2, axis=1))))
+
+
+def build_log_consensus_stack(
+    img: Union[torch.Tensor, np.ndarray],
+    channels: Optional[Sequence[int]] = None,
+    ref_frame: int = 5,
+    upper_percentile: float = 99.7,
+    min_cap_adu: float = 150.0,
+    chunk_frames: int = 16,
+) -> torch.Tensor:
+    """
+    Construct a floating-debris-immune 3D `(T, H, W)` `log1p`-compressed structural stack
+    across one or more channels so ultra-bright (`20,000+ ADU`) detached mitotic/apoptotic
+    cells cannot hijack whitened phase cross-correlation away from adherent cells.
+    """
+    if img.ndim == 3:
+        T, H, W = int(img.shape[0]), int(img.shape[1]), int(img.shape[2])
+        f_ref = _slice_to_float_tensor(img[min(max(0, int(ref_frame)), T - 1) : min(max(0, int(ref_frame)), T - 1) + 1], torch.device("cpu"))[0].numpy()
+        p50 = float(np.percentile(f_ref, 50.0))
+        cap = max(float(min_cap_adu), float(np.percentile(f_ref, float(upper_percentile))) - p50)
+        scale = 1.0 / max(math.log1p(cap), 1.0)
+        out_3d = torch.empty((T, H, W), dtype=torch.float32)
+        step = max(1, int(chunk_frames))
+        for t0 in range(0, T, step):
+            t1 = min(T, t0 + step)
+            sl = (_slice_to_float_tensor(img[t0:t1], torch.device("cpu")) - p50).clamp(min=0.0, max=cap)
+            out_3d[t0:t1] = torch.log1p(sl) * scale
+        return out_3d
+
+    if img.ndim != 4:
+        raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, C, Y, X) array, got {img.ndim}D.")
+
+    T, C, H, W = (int(x) for x in img.shape)
+    ch_list = [int(c) for c in channels] if channels is not None else list(range(C))
+    ch_list = [c for c in ch_list if 0 <= c < C]
+    if not ch_list:
+        ch_list = [0]
+
+    r_idx = min(max(0, int(ref_frame)), T - 1)
+    f_ref_all = _slice_to_float_tensor(img[r_idx : r_idx + 1], torch.device("cpu"))[0].numpy()
+    p50s: Dict[int, float] = {}
+    caps: Dict[int, float] = {}
+    scales: Dict[int, float] = {}
+    for c in ch_list:
+        p50_c = float(np.percentile(f_ref_all[c], 50.0))
+        cap_c = max(float(min_cap_adu), float(np.percentile(f_ref_all[c], float(upper_percentile))) - p50_c)
+        p50s[c] = p50_c
+        caps[c] = cap_c
+        scales[c] = 1.0 / max(math.log1p(cap_c), 1.0)
+
+    struct_3d = torch.empty((T, H, W), dtype=torch.float32)
+    step = max(1, int(chunk_frames))
+    for t0 in range(0, T, step):
+        t1 = min(T, t0 + step)
+        blk = _slice_to_float_tensor(img[t0:t1], torch.device("cpu"))
+        acc = torch.zeros((t1 - t0, H, W), dtype=torch.float32)
+        for c in ch_list:
+            sl = (blk[:, c] - p50s[c]).clamp(min=0.0, max=caps[c])
+            acc = acc + torch.log1p(sl) * scales[c]
+        struct_3d[t0:t1] = acc
+    return struct_3d
+
+
+def smooth_shifts_piecewise(
+    shifts_yx: Union[torch.Tensor, np.ndarray],
+    dt_s: float = 1.0,
+    smooth_window_s: float = 34.0,
+    despike_frames: int = 5,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+) -> torch.Tensor:
+    """
+    Despike single-frame focus/debris glitches with a 1D median filter and apply
+    piecewise 1D Gaussian low-pass smoothing (`sigma = 0.5 * smooth_window_s / dt_s`)
+    independently across clean temporal `segments`, interpolating linearly across any
+    excised perturbation gaps so acute pipetting bumps never smear into pre/post epochs.
+    """
+    from scipy import ndimage as ndi
+
+    was_tensor = isinstance(shifts_yx, torch.Tensor)
+    out_dev = shifts_yx.device if was_tensor else torch.device("cpu")
+    s_in = (
+        shifts_yx.detach().cpu().numpy().astype(np.float64)
+        if was_tensor
+        else np.asarray(shifts_yx, dtype=np.float64)
+    )
+    T = int(s_in.shape[0])
+    if T <= 2:
+        return torch.as_tensor(s_in.astype(np.float32), device=out_dev)
+
+    if segments is None:
+        seg_list = [(0, T)]
+    else:
+        seg_list = [(max(0, int(a)), min(T, int(b))) for a, b in segments if int(b) > int(a)]
+        seg_list.sort(key=lambda x: x[0])
+        if not seg_list:
+            seg_list = [(0, T)]
+
+    eff_dt = max(float(dt_s), 0.2)
+    sig_frames = max(1.0, (0.5 * float(smooth_window_s)) / eff_dt) if float(smooth_window_s) > 0.0 else 0.0
+    med_k = max(1, int(despike_frames))
+
+    s_out = s_in.copy()
+    n_axes = s_in.shape[1] if s_in.ndim > 1 else 1
+    if s_in.ndim == 1:
+        s_out = s_out[:, None]
+
+    for ax in range(n_axes):
+        for i0, i1 in seg_list:
+            seg_len = i1 - i0
+            if seg_len <= 1:
+                continue
+            cur = s_out[i0:i1, ax]
+            if med_k >= 3:
+                cur = ndi.median_filter(cur, size=min(med_k, seg_len), mode="nearest")
+            if sig_frames > 0.0 and seg_len >= 3:
+                # Preserve linear thermal stage-drift slope so boundary clamping (`mode='nearest'`)
+                # does not flatten constant-velocity drift near segment endpoints.
+                cap_k = min(5, max(1, seg_len // 4))
+                y_start = float(np.median(cur[:cap_k]))
+                y_end = float(np.median(cur[-cap_k:]))
+                trend = np.linspace(y_start, y_end, seg_len, dtype=np.float64)
+                cur = trend + ndi.gaussian_filter1d(cur - trend, sigma=min(sig_frames, float(seg_len)), mode="nearest")
+            s_out[i0:i1, ax] = cur
+
+        # Bridge leading, inter-segment, and trailing excised frames cleanly
+        first_s0 = seg_list[0][0]
+        if first_s0 > 0:
+            s_out[:first_s0, ax] = s_out[first_s0, ax]
+        for idx_s in range(len(seg_list) - 1):
+            prev_end = seg_list[idx_s][1]
+            next_start = seg_list[idx_s + 1][0]
+            if next_start > prev_end:
+                s_out[prev_end:next_start, ax] = np.linspace(
+                    s_out[prev_end - 1, ax],
+                    s_out[next_start, ax],
+                    next_start - prev_end + 2,
+                )[1:-1]
+        last_s1 = seg_list[-1][1]
+        if last_s1 < T:
+            s_out[last_s1:, ax] = s_out[last_s1 - 1, ax]
+
+    s_out = s_out - s_out[0:1]
+    if s_in.ndim == 1:
+        s_out = s_out[:, 0]
+    return torch.from_numpy(s_out.astype(np.float32)).to(out_dev)
+
+
 def compute_wave_safe_shifts(
     img: Union[torch.Tensor, np.ndarray],
-    reg_channel: int = 0,
+    reg_channel: Union[int, Sequence[int], str] = 0,
     dt_s: float = 1.0,
     temporal_block_s: Optional[float] = None,
     dog_sigma: Tuple[float, float] = (2.0, 18.0),
@@ -163,22 +343,47 @@ def compute_wave_safe_shifts(
     upsample_factor: int = 10,
     max_shift_px: Optional[float] = None,
     two_pass: bool = True,
+    log_compress: bool = False,
+    smooth_window_s: Optional[float] = None,
+    despike_frames: Optional[int] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
     device: Optional[Union[str, torch.device]] = None,
     chunk_frames: int = 32,
 ) -> torch.Tensor:
     """
     Compute wave-safe subpixel translation shifts `(T, 2)` as `(dy, dx)` in pixels
-    using optional temporal-block medians (averaging out traveling waves), column-median
-    sCMOS FPN suppression, Difference-of-Gaussians bandpass filtering, and 2-pass bounded
-    phase cross-correlation in bounded chunks on CPU or CUDA.
+    using optional `log1p`-compressed multi-channel structural consensus (immune to
+    ultra-bright floating debris), optional temporal-block medians or piecewise
+    median-despiked Gaussian carrier-band smoothing (`smooth_window_s`), column-median
+    sCMOS FPN suppression, Difference-of-Gaussians bandpass filtering, and 2-pass
+    bounded phase cross-correlation on CPU or CUDA.
     """
     is_tensor = isinstance(img, torch.Tensor)
-    if img.ndim == 3:
-        frames_view = img
-    elif img.ndim == 4:
-        frames_view = img[:, int(reg_channel), :, :]
+    use_consensus = (
+        isinstance(reg_channel, str)
+        or isinstance(reg_channel, (list, tuple))
+        or bool(log_compress)
+    )
+    if use_consensus:
+        if isinstance(reg_channel, str):
+            tok = reg_channel.strip().lower()
+            if tok not in ("consensus", "all", "log_consensus"):
+                raise ValueError(
+                    f"Unsupported reg_channel='{reg_channel}'. Expected int, sequence of ints, or 'consensus'."
+                )
+            ch_sel = None
+        elif isinstance(reg_channel, (list, tuple)):
+            ch_sel = [int(c) for c in reg_channel]
+        else:
+            ch_sel = [int(reg_channel)]
+        frames_view = build_log_consensus_stack(img, channels=ch_sel, chunk_frames=min(16, max(1, int(chunk_frames))))
     else:
-        raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, C, Y, X) array, got {img.ndim}D.")
+        if img.ndim == 3:
+            frames_view = img
+        elif img.ndim == 4:
+            frames_view = img[:, int(reg_channel), :, :]
+        else:
+            raise ValueError(f"Expected 3D (T, Y, X) or 4D (T, C, Y, X) array, got {img.ndim}D.")
 
     T, H, W = int(frames_view.shape[0]), int(frames_view.shape[1]), int(frames_view.shape[2])
     out_dev = img.device if is_tensor else torch.device("cpu")
@@ -280,15 +485,80 @@ def compute_wave_safe_shifts(
         shifts_work = shifts_p2 - origin_offset
 
     if not use_blocks:
-        return shifts_work.to(out_dev)
+        shifts_full = shifts_work.to(out_dev)
+    else:
+        # Interpolate block shifts back to full T frames
+        t_grid = np.arange(T, dtype=np.float64)
+        c_np = np.asarray(centers, dtype=np.float64)
+        s_np = shifts_work.numpy()
+        dy_interp = np.interp(t_grid, c_np, s_np[:, 0])
+        dx_interp = np.interp(t_grid, c_np, s_np[:, 1])
+        shifts_full = torch.from_numpy(np.stack([dy_interp, dx_interp], axis=-1).astype(np.float32)).to(out_dev)
 
-    # Interpolate block shifts back to full T frames
-    t_grid = np.arange(T, dtype=np.float64)
-    c_np = np.asarray(centers, dtype=np.float64)
-    s_np = shifts_work.numpy()
-    dy_interp = np.interp(t_grid, c_np, s_np[:, 0])
-    dx_interp = np.interp(t_grid, c_np, s_np[:, 1])
-    return torch.from_numpy(np.stack([dy_interp, dx_interp], axis=-1).astype(np.float32)).to(out_dev)
+    eff_smooth_s = float(smooth_window_s) if (smooth_window_s is not None and float(smooth_window_s) > 0.0) else 0.0
+    eff_despike = int(despike_frames) if despike_frames is not None else (5 if eff_smooth_s > 0.0 else 0)
+    if eff_smooth_s > 0.0 or eff_despike >= 3:
+        shifts_full = smooth_shifts_piecewise(
+            shifts_full,
+            dt_s=dt_s,
+            smooth_window_s=eff_smooth_s,
+            despike_frames=eff_despike,
+            segments=segments,
+        )
+    return shifts_full
+
+
+def compute_log_consensus_shifts(
+    img: Union[torch.Tensor, np.ndarray],
+    *,
+    channels: Optional[Sequence[int]] = None,
+    dt_s: float = 1.0,
+    smooth_window_s: float = 34.0,
+    despike_frames: int = 5,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
+    dog_sigma: Tuple[float, float] = (2.0, 18.0),
+    max_shift_px: float = 45.0,
+    upsample_factor: int = 10,
+    device: Optional[Union[str, torch.device]] = None,
+    chunk_frames: int = 16,
+    return_perframe: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Debris-immune multi-channel `log1p`-consensus subpixel shift estimator with
+    5-frame median glitch despiking and seam-safe piecewise Gaussian smoothing.
+
+    Returns smoothed `(T, 2)` `(dy, dx)` shifts by default, or `(shifts_smoothed, shifts_perframe)`
+    when `return_perframe=True`.
+    """
+    from .cwt.utils import _resolve_temporal_segments
+
+    eff_segs = _resolve_temporal_segments(img, split_at=split_at, segments=segments)
+    reg_ch_arg: Union[Sequence[int], str] = list(channels) if channels is not None else "consensus"
+    shifts_perframe = compute_wave_safe_shifts(
+        img,
+        reg_channel=reg_ch_arg,
+        dt_s=dt_s,
+        temporal_block_s=None,
+        dog_sigma=dog_sigma,
+        upsample_factor=upsample_factor,
+        max_shift_px=max_shift_px,
+        log_compress=True,
+        smooth_window_s=None,
+        despike_frames=0,
+        device=device,
+        chunk_frames=chunk_frames,
+    )
+    shifts_smooth = smooth_shifts_piecewise(
+        shifts_perframe,
+        dt_s=dt_s,
+        smooth_window_s=smooth_window_s,
+        despike_frames=despike_frames,
+        segments=eff_segs,
+    )
+    if return_perframe:
+        return shifts_smooth, shifts_perframe
+    return shifts_smooth
 
 
 def apply_shifts_to_image(
@@ -420,7 +690,7 @@ def warp_label_masks(
 def register_wave_safe(
     img: Union[torch.Tensor, np.ndarray],
     masks: Optional[Union[torch.Tensor, np.ndarray]] = None,
-    reg_channel: int = 0,
+    reg_channel: Union[int, Sequence[int], str] = 0,
     dt_s: Optional[float] = None,
     temporal_block_s: Optional[float] = None,
     dog_sigma: Tuple[float, float] = (2.0, 18.0),
@@ -431,6 +701,11 @@ def register_wave_safe(
     mode: str = "bicubic",
     padding_mode: str = "reflection",
     return_shifts: bool = False,
+    log_compress: bool = False,
+    smooth_window_s: Optional[float] = None,
+    despike_frames: Optional[int] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
     device: Optional[Union[str, torch.device]] = None,
     chunk_frames: int = 32,
     metadata: Optional[Any] = None,
@@ -444,12 +719,14 @@ def register_wave_safe(
     auto-reading `dt_s` (`s`) from attached metadata when omitted and returning a
     `CellStreamTensor` with metadata preserved.
     """
+    from .cwt.utils import _resolve_temporal_segments
     from .tensor import attach_metadata, resolve_image_and_metadata
 
     raw_img, resolved_meta, _ = resolve_image_and_metadata(img, metadata=metadata, z_policy="max")
     eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0) else (
         float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s and float(resolved_meta.dt_s) > 0) else 1.0
     )
+    eff_segs = _resolve_temporal_segments(raw_img, split_at=split_at, segments=segments)
 
     shifts = compute_wave_safe_shifts(
         raw_img,
@@ -461,6 +738,10 @@ def register_wave_safe(
         upsample_factor=upsample_factor,
         max_shift_px=max_shift_px,
         two_pass=True,
+        log_compress=log_compress,
+        smooth_window_s=smooth_window_s,
+        despike_frames=despike_frames,
+        segments=eff_segs,
         device=device,
         chunk_frames=chunk_frames,
     )
@@ -484,7 +765,13 @@ def register_wave_safe(
             reg_masks = warp_label_masks(m_t, shifts) if m_t.dim() == 3 else m_t.clone()
 
     if resolved_meta is not None and isinstance(reg_img, torch.Tensor):
-        reg_img = attach_metadata(reg_img, resolved_meta, copy_metadata=False)
+        meta_reg = resolved_meta.transformed(z_reduced=(reg_img.dim() < 5))
+        meta_reg.stage_telemetry = dict(meta_reg.stage_telemetry)
+        meta_reg.stage_telemetry["reg_max_shift_px"] = round(max_drift, 4)
+        meta_reg.stage_telemetry["reg_carrier_band_rms_px"] = round(
+            compute_shift_band_rms_px(shifts, dt_s=eff_dt), 5
+        )
+        reg_img = attach_metadata(reg_img, meta_reg, copy_metadata=False)
 
     if masks is not None and return_shifts:
         return reg_img, reg_masks, shifts
@@ -512,7 +799,20 @@ def _run_wave_safe_timeseries(
     if ds < 0.999:
         comp_dev = torch.device(dev) if dev is not None else (src.device if isinstance(src, torch.Tensor) else torch.device("cpu"))
         out_dev = src.device if isinstance(src, torch.Tensor) else torch.device("cpu")
-        reg_view = src if src.ndim == 3 else src[:, int(reg_channel)]
+        is_multi_reg = isinstance(reg_channel, (str, list, tuple)) or bool(ws_kw.get("log_compress", False))
+        if is_multi_reg:
+            if isinstance(reg_channel, str):
+                ch_sel = None
+            elif isinstance(reg_channel, (list, tuple)):
+                ch_sel = [int(c) for c in reg_channel]
+            else:
+                ch_sel = [int(reg_channel)]
+            reg_view = build_log_consensus_stack(src, channels=ch_sel, chunk_frames=min(16, max(1, chunk_frames)))
+            ws_kw_sub = dict(ws_kw)
+            ws_kw_sub["log_compress"] = False
+        else:
+            reg_view = src if src.ndim == 3 else src[:, int(reg_channel)]
+            ws_kw_sub = ws_kw
         T = int(reg_view.shape[0])
         small_chunks = []
         for s in range(0, T, chunk_frames):
@@ -520,9 +820,9 @@ def _run_wave_safe_timeseries(
             blk = _slice_to_float_tensor(reg_view[s:e], comp_dev)
             small_chunks.append(downsample(blk, ds).cpu())
         reg_small = torch.cat(small_chunks, dim=0)
-        s0, s1 = ws_kw.pop("dog_sigma", (2.0, 18.0))
+        s0, s1 = ws_kw_sub.pop("dog_sigma", (2.0, 18.0))
         scaled_sigma = (max(0.8, float(s0) * ds), max(2.0, float(s1) * ds))
-        max_sh = ws_kw.pop("max_shift_px", None)
+        max_sh = ws_kw_sub.pop("max_shift_px", None)
         scaled_max_sh = float(max_sh) * ds if max_sh is not None else None
         shifts = compute_wave_safe_shifts(
             reg_small,
@@ -531,7 +831,7 @@ def _run_wave_safe_timeseries(
             max_shift_px=scaled_max_sh,
             device=comp_dev,
             chunk_frames=chunk_frames,
-            **ws_kw,
+            **ws_kw_sub,
         ).to(out_dev) / ds
         reg_img, _ = apply_shifts_to_image(
             src,
@@ -573,15 +873,22 @@ def register_and_transform_image_timeseries(
     """
     from .utils import _normalize_compact_4d, normalize_dims
 
-    if str(registration_mode).upper() in ("WAVE_SAFE", "PHASE", "PHASE_CORR"):
+    mode_up = str(registration_mode).upper()
+    if mode_up in ("WAVE_SAFE", "WAVE_SAFE_LOG", "LOG_CONSENSUS", "PHASE", "PHASE_CORR"):
         src = _normalize_compact_4d(img, 1)
+        ws_extra = dict(wave_safe_kwargs)
+        if mode_up in ("WAVE_SAFE_LOG", "LOG_CONSENSUS"):
+            ws_extra.setdefault("log_compress", True)
+            if mode_up == "LOG_CONSENSUS":
+                reg_channel = "consensus"
+                ws_extra.setdefault("smooth_window_s", 34.0)
         return _run_wave_safe_timeseries(
             src,
             reg_channel=reg_channel,
             downsample_factor=downsample_factor,
             padding_mode=padding_mode,
             return_tmats=return_tmats,
-            **wave_safe_kwargs,
+            **ws_extra,
         )
 
     img = normalize_dims(img, 1)

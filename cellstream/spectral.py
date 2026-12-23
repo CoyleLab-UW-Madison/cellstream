@@ -736,6 +736,207 @@ def detect_perturbation_gap(
     return i0, i1
 
 
+def detect_pfs_zslew_gap(
+    z_trace_um: Sequence[float] | np.ndarray,
+    dt_s: float = 1.0,
+    *,
+    search_window_s: Optional[Tuple[float, float]] = None,
+    min_step_um: float = 1.1,
+    min_total_slew_um: float = 2.0,
+    onset_tol_um: float = 0.75,
+    settle_tol_um: float = 1.25,
+    settle_step_um: float = 0.45,
+    pre_pad_s: float = 10.0,
+    post_pad_s: float = 8.0,
+) -> Optional[Tuple[int, int]]:
+    """
+    Bracket an acute axial meniscus / Perfect-Focus-System (PFS) Z-drive slew from
+    hardware `Z Coord [µm]` telemetry (`z_trace_um`), returning `(pre_end, post_start)`
+    frame indices that exclude the entire focus transient from initial departure through
+    post-addition optical settling.
+
+    Unlike protocol-hardcoded windowing, locates the dominant axial slew anywhere in
+    the recording (or inside an optional `search_window_s=(t_min_s, t_max_s)` interval)
+    and returns `None` on undisturbed control recordings.
+    """
+    zs = np.asarray(z_trace_um, dtype=np.float64).reshape(-1)
+    T = int(len(zs))
+    eff_dt = max(float(dt_s), 0.05)
+    if T < 16 or not np.all(np.isfinite(zs)):
+        return None
+
+    edge_guard = min(8, max(3, T // 15))
+    if search_window_s is not None and len(search_window_s) == 2:
+        f0 = max(edge_guard, int(round(float(search_window_s[0]) / eff_dt)))
+        f1 = min(T - edge_guard, int(round(float(search_window_s[1]) / eff_dt)))
+    else:
+        f0, f1 = edge_guard, T - edge_guard
+    if f1 <= f0 + 3:
+        return None
+
+    dz_step = np.abs(np.diff(zs, prepend=zs[0]))
+    sub_dz = dz_step[f0:f1]
+    pk_rel = int(np.argmax(sub_dz))
+    pk_idx = f0 + pk_rel
+    dz_max = float(sub_dz[pk_rel])
+
+    # Also detect smooth multi-frame meniscus slews where single-frame |dZ| < min_step_um
+    k_roll = min(max(2, int(round(12.0 / eff_dt))), max(2, (f1 - f0) // 2))
+    r0 = max(0, f0 - k_roll // 2)
+    r1 = min(T - k_roll, f1)
+    if r1 > r0:
+        roll_dz = np.abs(zs[r0 + k_roll : r1 + k_roll] - zs[r0:r1])
+        roll_pk_rel = int(np.argmax(roll_dz))
+        roll_max = float(roll_dz[roll_pk_rel])
+        if dz_max < float(min_step_um) and roll_max >= float(min_total_slew_um):
+            pk_idx = r0 + roll_pk_rel + (k_roll // 2)
+    else:
+        roll_max = 0.0
+
+    if dz_max < float(min_step_um) and roll_max < float(min_total_slew_um):
+        return None
+
+    # Local pre-addition Z baseline prior to the slew window
+    pre_win_frames = max(6, int(round(150.0 / eff_dt)))
+    pre_guard_frames = max(3, int(round(30.0 / eff_dt)))
+    b_pre_end = max(4, pk_idx - pre_guard_frames)
+    b_pre_start = max(1, b_pre_end - pre_win_frames)
+    z_pre_base = float(np.median(zs[b_pre_start:b_pre_end]))
+
+    # Post-addition settled Z baseline after the acute meniscus relaxation
+    post_delay_frames = max(4, int(round(45.0 / eff_dt)))
+    post_win_frames = max(6, int(round(120.0 / eff_dt)))
+    b_post_start = min(T - 4, pk_idx + post_delay_frames)
+    b_post_end = min(T, max(b_post_start + 4, b_post_start + post_win_frames))
+    z_post_base = float(np.median(zs[b_post_start:b_post_end]))
+
+    if abs(z_post_base - z_pre_base) < float(min_total_slew_um) and dz_max < float(min_step_um):
+        return None
+
+    # First departure > onset_tol_um from pre-addition baseline leading into pk_idx
+    lookback = max(4, int(round(75.0 / eff_dt)))
+    scan_pre_0 = max(2, pk_idx - lookback)
+    dep = np.where(np.abs(zs[scan_pre_0 : pk_idx + 1] - z_pre_base) > float(onset_tol_um))[0]
+    onset_idx = (scan_pre_0 + int(dep[0])) if len(dep) > 0 else pk_idx
+    pre_pad_f = max(2, int(round(float(pre_pad_s) / eff_dt)))
+    pre_end = onset_idx - pre_pad_f
+
+    # First calm settling within settle_tol_um of post baseline with small frame-to-frame |dZ|
+    lookahead = max(6, int(round(150.0 / eff_dt)))
+    scan_post_1 = min(T - 2, pk_idx + lookahead)
+    calm = (np.abs(zs - z_post_base) <= float(settle_tol_um)) & (dz_step <= float(settle_step_um))
+    # Require 2 consecutive calm frames so transient zero-crossings do not trigger early
+    calm_2 = calm[:-1] & calm[1:]
+    cand_post = np.where(calm_2[pk_idx:scan_post_1])[0]
+    settle_idx = (pk_idx + int(cand_post[0])) if len(cand_post) > 0 else min(T - 4, pk_idx + post_delay_frames)
+    post_pad_f = max(2, int(round(float(post_pad_s) / eff_dt)))
+    post_start = settle_idx + post_pad_f
+
+    pre_end = max(6, int(pre_end))
+    post_start = min(T - 6, max(pre_end + 2, int(post_start)))
+    if pre_end < 6 or (T - post_start) < 6 or post_start <= pre_end:
+        return None
+    return pre_end, post_start
+
+
+def detect_perturbation_seam(
+    image_or_traces: Union[torch.Tensor, np.ndarray],
+    *,
+    metadata: Optional[Any] = None,
+    nd2_path: Optional[Union[str, Any]] = None,
+    dt_s: Optional[float] = None,
+    search_window_s: Optional[Tuple[float, float]] = None,
+    pad_frames: Optional[int] = None,
+    z_thresh: float = 4.5,
+    nominal_split_s: Optional[Tuple[float, float]] = None,
+) -> Tuple[Optional[Tuple[int, int]], Dict[str, Any]]:
+    """
+    Resolve clean `(pre_end, post_start)` perturbation seam bounds by fusing:
+      1. Hardware axial PFS/meniscus `Z Coord [µm]` slew telemetry (`detect_pfs_zslew_gap`)
+         from attached `AcquisitionMetadata` or an `.nd2` file path, and
+      2. Global optical intensity/pipetting transient detection (`detect_perturbation_gap`).
+
+    Returns `(gap_tuple_or_None, info_dict)` where `info_dict` records `method` and
+    `dz_total_um`. When neither detector triggers (e.g. an untouched control well),
+    returns `nominal_split_s` if supplied, otherwise `(None, {'method': 'none', ...})`.
+    """
+    from .tensor import extract_metadata
+
+    T = int(image_or_traces.shape[0])
+    resolved_meta = extract_metadata(image_or_traces, metadata, copy_obj=False)
+    eff_dt = (
+        float(dt_s)
+        if (dt_s is not None and float(dt_s) > 0.0)
+        else (float(resolved_meta.dt_s) if (resolved_meta is not None and resolved_meta.dt_s) else 1.0)
+    )
+
+    z_trace: Optional[np.ndarray] = None
+    if resolved_meta is not None and isinstance(resolved_meta.stage_telemetry, dict):
+        zt_meta = resolved_meta.stage_telemetry.get("z_trace_um")
+        if isinstance(zt_meta, (list, tuple, np.ndarray)) and len(zt_meta) == T:
+            z_trace = np.asarray(zt_meta, dtype=np.float64)
+
+    if z_trace is None and nd2_path is not None:
+        try:
+            import nd2
+
+            with nd2.ND2File(str(nd2_path)) as f:
+                ev = f.events(orient="records") or []
+            if ev:
+                z_col = next((k for k in ev[0].keys() if "Z Coord" in k or "ZDrive" in k or k == "Z"), None)
+                if z_col is not None:
+                    zs_raw = [float(e[z_col]) for e in ev if z_col in e and e[z_col] == e[z_col]]
+                    if len(zs_raw) >= T:
+                        stride = max(1, len(zs_raw) // T)
+                        z_trace = np.asarray(zs_raw[::stride][:T], dtype=np.float64)
+        except Exception:
+            z_trace = None
+
+    pfs_gap: Optional[Tuple[int, int]] = None
+    dz_total_um = 0.0
+    if z_trace is not None and len(z_trace) == T:
+        pfs_gap = detect_pfs_zslew_gap(z_trace, dt_s=eff_dt, search_window_s=search_window_s)
+        if pfs_gap is not None:
+            dz_total_um = float(
+                abs(np.median(z_trace[pfs_gap[1] : min(T, pfs_gap[1] + 30)]) - np.median(z_trace[max(0, pfs_gap[0] - 30) : pfs_gap[0]]))
+            )
+        else:
+            dz_total_um = float(np.max(z_trace) - np.min(z_trace))
+
+    eff_pad = int(pad_frames) if pad_frames is not None else max(2, int(round(10.0 / max(eff_dt, 0.2))))
+    if search_window_s is not None and len(search_window_s) == 2:
+        w0 = max(0, int(round(float(search_window_s[0]) / eff_dt)))
+        w1 = min(T, int(round(float(search_window_s[1]) / eff_dt)))
+        sub_gap = (
+            detect_perturbation_gap(image_or_traces[w0:w1], pad_frames=eff_pad, z_thresh=z_thresh)
+            if (w1 - w0) >= 16
+            else None
+        )
+        int_gap = (w0 + sub_gap[0], w0 + sub_gap[1]) if sub_gap is not None else None
+    else:
+        int_gap = detect_perturbation_gap(image_or_traces, pad_frames=eff_pad, z_thresh=z_thresh)
+
+    if int_gap is not None and (int_gap[0] < 6 or (T - int_gap[1]) < 6 or int_gap[1] <= int_gap[0]):
+        int_gap = None
+
+    if pfs_gap is not None and int_gap is not None:
+        pre_end = min(pfs_gap[0], int_gap[0])
+        post_start = max(pfs_gap[1], int_gap[1])
+        return (pre_end, post_start), {"method": "pfs_zslew+intensity_gap", "dz_total_um": round(dz_total_um, 3)}
+    if pfs_gap is not None:
+        return pfs_gap, {"method": "pfs_zslew_bracket", "dz_total_um": round(dz_total_um, 3)}
+    if int_gap is not None:
+        return int_gap, {"method": "intensity_gap", "dz_total_um": round(dz_total_um, 3)}
+
+    if nominal_split_s is not None and len(nominal_split_s) == 2:
+        n0 = max(6, min(T - 8, int(round(float(nominal_split_s[0]) / eff_dt))))
+        n1 = max(n0 + 2, min(T - 6, int(round(float(nominal_split_s[1]) / eff_dt))))
+        if n1 > n0 and (T - n1) >= 6:
+            return (n0, n1), {"method": "nominal_window", "dz_total_um": round(dz_total_um, 3)}
+
+    return None, {"method": "none", "dz_total_um": round(dz_total_um, 3)}
+
+
 def compute_piecewise_coupled_cwt(
     cell_traces: Union[torch.Tensor, np.ndarray],
     dt_s: float = 1.0,
@@ -1373,6 +1574,14 @@ def extract_cell_inspector_trace_bank(
     min_freq_mhz: Optional[float] = None,
     max_freq_mhz: Optional[float] = None,
     z_score_map: Optional[Union[torch.Tensor, np.ndarray]] = None,
+    segments: Optional[Sequence[Tuple[int, int]]] = None,
+    split_at: Optional[Union[str, int, Sequence[int]]] = None,
+    detrend: str = "linear",
+    detrend_window_s: Optional[Union[float, str]] = None,
+    savgol_polyorder: int = 2,
+    align_mode: str = "hilbert",
+    phase_ref_slice: Optional[Tuple[int, int]] = None,
+    return_delay_map: bool = False,
     device: Optional[str] = None,
     batch_pixels: int = 32768,
 ) -> Dict[str, Any]:
@@ -1381,15 +1590,31 @@ def extract_cell_inspector_trace_bank(
     segmented cell in a single low-memory pass over the movie:
 
       - `peak_px`:       `(N, T, C)` raw trace of each cell's highest-carrier-SNR (or centroid) pixel.
-      - `phase_aligned`: `(N, T, C)` continuous carrier-phase Hilbert-aligned trace with exact
-                         zero-sum common-mode rejection (`coherence_r <= 0.85`), leveraging
-                         Hilbert transform linearity along time (`Re(sum w * H(x)) = sum w_r*x - H[sum w_i*x]`).
+      - `phase_aligned`: `(N, T, C)` carrier-phase-aligned trace across each cell/compartment:
+                         * `align_mode="hilbert"` (default): continuous Hilbert phase rotation with
+                           exact zero-sum common-mode rejection (`coherence_r <= 0.85`).
+                         * `align_mode="time_shift"`: fractional-frame time-shift alignment
+                           `x_p(t + tau_p)` strictly by each pixel's carrier arrival delay `tau_p(y, x)`
+                           relative to the cell's `peak_yx` pixel (preserving anharmonic wave shape
+                           and physical ADU peak-to-trough amplitude).
       - `pole_ab`:       `(N, T, C)` carrier-defined bipolar `(Pole A - Pole B) / 2` trace.
       - `cell_mean`:     `(N, T, C)` unweighted spatial mean across mask pixels.
       - `cell_ids`:      `(N,)` int32 sorted positive mask IDs.
       - `peak_yx`:       `(N, 2)` int32 `(row_y, col_x)` coordinates of each cell's peak pixel.
+
+    Supports seam-safe piecewise evaluation (`segments` / `split_at`) and quadratic
+    Savitzky-Golay slow-bleach detrending (`detrend="savgol"`) so acute stimulus or
+    PFS meniscus seams never bleed across `PRE` / `POST` epochs. When `return_delay_map=True`,
+    also returns `"arrival_delay_s_map"` `(H, W)` (seconds) and `"carrier_freq_hz"` `(N,)`.
     """
     from scipy.signal import hilbert
+
+    from .cwt.utils import _resolve_temporal_segments
+    from .tensor import extract_metadata
+
+    resolved_meta = extract_metadata(movie, copy_obj=False)
+    if (dt_s is None or float(dt_s) <= 0.0) and resolved_meta is not None and resolved_meta.dt_s:
+        dt_s = float(resolved_meta.dt_s)
 
     if isinstance(movie, torch.Tensor):
         mov_t = movie.detach()
@@ -1406,6 +1631,24 @@ def extract_cell_inspector_trace_bank(
     T, C, H, W = (int(x) for x in mov_t.shape)
     if T < 4 or C < 1:
         return {}
+
+    al_mode = str(align_mode).strip().lower()
+    if al_mode not in ("hilbert", "time_shift"):
+        raise ValueError(f"Unsupported align_mode='{align_mode}'. Expected 'hilbert' or 'time_shift'.")
+    det_mode = str(detrend).strip().lower() if detrend is not None else "linear"
+    if det_mode not in ("linear", "savgol", "mean"):
+        raise ValueError(f"Unsupported detrend='{detrend}'. Expected 'linear', 'savgol', or 'mean'.")
+
+    seg_src = movie if hasattr(movie, "_metadata") else mov_t
+    resolved_segs = _resolve_temporal_segments(seg_src, split_at=split_at, segments=segments)
+    seg_list: List[Tuple[int, int]] = (
+        [(int(a), int(b)) for a, b in resolved_segs if (int(b) - int(a)) >= 4]
+        if resolved_segs is not None
+        else [(0, T)]
+    )
+    if not seg_list:
+        seg_list = [(0, T)]
+    has_split = len(seg_list) > 1 or seg_list[0] != (0, T)
 
     m_np = masks.detach().cpu().numpy() if isinstance(masks, torch.Tensor) else np.asarray(masks)
     if m_np.ndim == 3:
@@ -1481,13 +1724,23 @@ def extract_cell_inspector_trace_bank(
     peak_px = peak_px_t.float().permute(2, 0, 1).contiguous().cpu().numpy().astype(np.float32, copy=False)
 
     # 2. Estimate shared cell carrier frequency bin k0 & per-pixel complex phasor z_car on carrier channel
+    #    Use explicit `phase_ref_slice` when supplied, or the longest clean segment so pipetting/stimulus
+    #    seams never corrupt spatial carrier phase estimation.
     from .utils import get_compute_device
 
+    if phase_ref_slice is not None:
+        ph_s0 = max(0, min(T - 4, int(phase_ref_slice[0])))
+        ph_s1 = max(ph_s0 + 4, min(T, int(phase_ref_slice[1])))
+    else:
+        ph_s0, ph_s1 = max(seg_list, key=lambda ab: ab[1] - ab[0])
+    T_ph = ph_s1 - ph_s0
+    eff_dt_val = float(dt_s) if (dt_s is not None and float(dt_s) > 0.0) else 1.0
+
     dev = torch.device(device) if device is not None else get_compute_device(use_gpu=True)
-    n_f = T // 2 + 1
+    n_f = T_ph // 2 + 1
     k_lo, k_hi = min(2, max(1, n_f - 1)), max(1, n_f - 1)
     if dt_s is not None and float(dt_s) > 0:
-        freqs_mhz = np.fft.rfftfreq(T, d=float(dt_s)) * 1000.0
+        freqs_mhz = np.fft.rfftfreq(T_ph, d=eff_dt_val) * 1000.0
         if min_freq_mhz is not None and float(min_freq_mhz) > 0:
             cand_lo = np.where(freqs_mhz >= float(min_freq_mhz))[0]
             if len(cand_lo) > 0:
@@ -1501,20 +1754,20 @@ def extract_cell_inspector_trace_bank(
 
     K = k_hi - k_lo + 1
     bs = max(1024, int(batch_pixels))
-    t_lin_d = torch.linspace(-1.0, 1.0, T, dtype=torch.float32, device=dev)
+    t_lin_d = torch.linspace(-1.0, 1.0, T_ph, dtype=torch.float32, device=dev)
     denom_t_d = float(torch.sum(t_lin_d * t_lin_d).item()) or 1e-12
-    win_d = torch.from_numpy(np.hanning(T).astype(np.float32)).to(dev)
+    win_d = torch.from_numpy(np.hanning(T_ph).astype(np.float32)).to(dev)
 
-    mov_car_cpu = mov_t[:, car_ch]  # (T, H, W) view without copying memory
+    mov_car_cpu = mov_t[ph_s0:ph_s1, car_ch]  # (T_ph, H, W) view without copying memory
     fg_ys_t = torch.from_numpy(fg_ys)
     fg_xs_t = torch.from_numpy(fg_xs)
     inv_t_cpu = torch.from_numpy(inv_idx)
 
-    # Pass 1: find shared cell carrier peak bin k0[c]
+    # Pass 1: find shared cell carrier peak bin k0[c] (and parabolic sub-bin physical frequency)
     cell_pow = torch.zeros((K, N), dtype=torch.float64, device=dev)
     for s in range(0, M, bs):
         e = min(s + bs, M)
-        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)  # (T, B)
+        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)  # (T_ph, B)
         blk = torch.nan_to_num(blk, nan=0.0)
         blk_c = blk - blk.mean(dim=0, keepdim=True)
         slope = (blk_c * t_lin_d[:, None]).sum(dim=0, keepdim=True) / denom_t_d
@@ -1524,8 +1777,25 @@ def extract_cell_inspector_trace_bank(
         inv_b = inv_t_cpu[s:e].to(dev)
         cell_pow.index_add_(1, inv_b, pow_blk)
 
-    k0_c = (k_lo + torch.argmax(cell_pow, dim=0)).cpu().numpy()  # (N,)
+    rel_pk = torch.argmax(cell_pow, dim=0).cpu().numpy()  # (N,)
+    k0_c = k_lo + rel_pk
     k0_c_d = torch.from_numpy(k0_c.astype(np.int64)).to(dev)
+
+    # Sub-bin log-parabolic carrier frequency f0_hz[c] for physical arrival-delay conversion tau(x, y)
+    cp_np = np.maximum(cell_pow.cpu().numpy(), 1e-18)  # (K, N)
+    k_frac = k0_c.astype(np.float64)
+    if K >= 3:
+        mid_ok = (rel_pk > 0) & (rel_pk < (K - 1))
+        if np.any(mid_ok):
+            idx_m = np.where(mid_ok)[0]
+            r_m = rel_pk[idx_m]
+            la = 0.5 * np.log(cp_np[r_m - 1, idx_m])
+            lb = 0.5 * np.log(cp_np[r_m, idx_m])
+            lg = 0.5 * np.log(cp_np[r_m + 1, idx_m])
+            den_p = la - 2.0 * lb + lg
+            delta_p = np.where(np.abs(den_p) > 1e-12, np.clip(0.5 * (la - lg) / np.where(np.abs(den_p) > 1e-12, den_p, 1.0), -0.5, 0.5), 0.0)
+            k_frac[idx_m] = k_frac[idx_m] + delta_p
+    f0_hz_c = np.maximum(k_frac / (float(T_ph) * eff_dt_val), 1e-6)  # (N,)
 
     # Pass 2: gather complex carrier phasor z_car[p] at each cell's shared bin k0[c]
     z_car_r = np.empty(M, dtype=np.float64)
@@ -1633,30 +1903,140 @@ def extract_cell_inspector_trace_bank(
         acc_cpx_r.index_add_(1, inv_b, pix_b * w_cr_t[s:e].to(dev)[None, :])
         acc_cpx_i.index_add_(1, inv_b, pix_b * w_ci_t[s:e].to(dev)[None, :])
 
+    # Per-pixel carrier arrival delay tau_s[p] relative to each cell's peak_yx reference pixel
+    # (falling back to the cell's highest-|z_car| pixel if peak_yx sits near a standing-wave node)
+    ord_za = np.lexsort((z_abs, inv_idx))
+    end_za = np.r_[np.nonzero(np.diff(inv_idx[ord_za]))[0], M - 1]
+    max_za_idx_c = ord_za[end_za]
+    ref_fg_idx_c = np.where(z_abs[best_fg_idx] >= 0.25 * z_abs[max_za_idx_c], best_fg_idx, max_za_idx_c)
+    z_ref_c = z_car[ref_fg_idx_c]  # (N,)
+    phi_rel_p = np.angle(z_car * np.conj(z_ref_c[inv_idx]))
+    tau_s_p = -(phi_rel_p / (2.0 * math.pi * f0_hz_c[inv_idx]))
+    lag_frames_p = tau_s_p / eff_dt_val
+
     # Reshape to (N, T, C) on CPU
     sum_mean = acc_mean.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
     sum_pole = acc_pole.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
     sum_r = acc_cpx_r.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
     sum_i = acc_cpx_i.reshape(T, C, N).permute(2, 0, 1).cpu().numpy()
 
-    # Exact linear detrend along time (commutes identically with spatial weighting)
-    t_lin_np = np.linspace(-1.0, 1.0, T, dtype=np.float64)
-    denom_np = max(float(np.sum(t_lin_np ** 2)), 1e-12)
+    from .utils import resolve_savgol_window_frames, savgol_detrend_1d
 
-    def _detrend_ntc(arr_ntc: np.ndarray) -> np.ndarray:
-        c0 = arr_ntc - np.mean(arr_ntc, axis=1, keepdims=True)
-        sl = np.sum(c0 * t_lin_np[None, :, None], axis=1, keepdims=True) / denom_np
-        return c0 - sl * t_lin_np[None, :, None]
+    def _detrend_segment_ntc(seg_ntc: np.ndarray) -> np.ndarray:
+        L_s = int(seg_ntc.shape[1])
+        if L_s <= 1:
+            return seg_ntc - np.mean(seg_ntc, axis=1, keepdims=True)
+        if det_mode == "mean":
+            return seg_ntc - np.mean(seg_ntc, axis=1, keepdims=True)
+        if det_mode == "savgol":
+            w_sg = resolve_savgol_window_frames(
+                L_s,
+                detrend_window_s=detrend_window_s,
+                dt_s=eff_dt_val,
+                min_freq_mhz=min_freq_mhz,
+                polyorder=savgol_polyorder,
+            )
+            return (
+                savgol_detrend_1d(torch.from_numpy(seg_ntc.astype(np.float32)), window_frames=w_sg, polyorder=savgol_polyorder, dim=1)
+                .numpy()
+                .astype(np.float64)
+            )
+        t_lin_s = np.linspace(-1.0, 1.0, L_s, dtype=np.float64)
+        den_s = max(float(np.sum(t_lin_s**2)), 1e-12)
+        c0 = seg_ntc - np.mean(seg_ntc, axis=1, keepdims=True)
+        sl = np.sum(c0 * t_lin_s[None, :, None], axis=1, keepdims=True) / den_s
+        return c0 - sl * t_lin_s[None, :, None]
 
-    pole_ab = _detrend_ntc(sum_pole).astype(np.float32, copy=False)
-    r_det = _detrend_ntc(sum_r)
-    i_det = _detrend_ntc(sum_i)
-    # Hilbert linearity: Re(sum (w_r + i w_i) * (x + i H[x])) = sum w_r*x - H[sum w_i*x]
-    hilb_i = np.imag(hilbert(i_det, axis=1))
-    phase_aligned = (r_det - hilb_i).astype(np.float32, copy=False)
+    fill_seam = np.nan if has_split else 0.0
+    pole_ab = np.full((N, T, C), fill_seam, dtype=np.float32)
+    phase_aligned = np.full((N, T, C), fill_seam, dtype=np.float32)
+
+    for s0, s1 in seg_list:
+        pole_ab[:, s0:s1, :] = _detrend_segment_ntc(sum_pole[:, s0:s1, :]).astype(np.float32, copy=False)
+        if al_mode == "hilbert":
+            r_det = _detrend_segment_ntc(sum_r[:, s0:s1, :])
+            i_det = _detrend_segment_ntc(sum_i[:, s0:s1, :])
+            # Hilbert linearity per clean segment: Re(sum (w_r + i w_i) * (x + i H[x])) = sum w_r*x - H[sum w_i*x]
+            hilb_i = np.imag(hilbert(i_det, axis=1))
+            phase_aligned[:, s0:s1, :] = (r_det - hilb_i).astype(np.float32, copy=False)
+
+    if al_mode == "time_shift":
+        # Vectorized fractional-frame time-shift alignment x_p(t + lag_frames_p) per clean segment,
+        # preserving anharmonic crest/trough waveform shape and physical ADU peak-to-trough amplitude.
+        lag_t_all = torch.from_numpy(lag_frames_p.astype(np.float32))
+        for s0, s1 in seg_list:
+            L_s = int(s1 - s0)
+            if L_s < 2:
+                continue
+            w_sg_seg = (
+                resolve_savgol_window_frames(
+                    L_s,
+                    detrend_window_s=detrend_window_s,
+                    dt_s=eff_dt_val,
+                    min_freq_mhz=min_freq_mhz,
+                    polyorder=savgol_polyorder,
+                )
+                if det_mode == "savgol"
+                else 0
+            )
+            t_grid = torch.arange(L_s, dtype=torch.float32, device=dev)  # (L_s,)
+            t_lin_seg = torch.linspace(-1.0, 1.0, L_s, dtype=torch.float32, device=dev)
+            den_seg = float(torch.sum(t_lin_seg * t_lin_seg).item()) or 1e-12
+
+            num_acc = torch.zeros((L_s * C, N), dtype=torch.float64, device=dev)
+            cnt_acc = torch.zeros((L_s, N), dtype=torch.float64, device=dev)
+
+            for p_s in range(0, M, bs):
+                p_e = min(p_s + bs, M)
+                B_p = p_e - p_s
+                # Shape: (L_s, C, B_p) -> (B_p * C, L_s)
+                raw_b = mov_t[s0:s1, :, fg_ys_t[p_s:p_e], fg_xs_t[p_s:p_e]].to(dev, dtype=torch.float32)
+                raw_b = torch.nan_to_num(raw_b, nan=0.0)
+                bc_l = raw_b.permute(2, 1, 0).reshape(B_p * C, L_s)
+
+                if det_mode == "savgol":
+                    det_bc = savgol_detrend_1d(bc_l, window_frames=w_sg_seg, polyorder=savgol_polyorder, dim=-1)
+                elif det_mode == "mean":
+                    det_bc = bc_l - bc_l.mean(dim=-1, keepdim=True)
+                else:
+                    c0_b = bc_l - bc_l.mean(dim=-1, keepdim=True)
+                    sl_b = (c0_b * t_lin_seg[None, :]).sum(dim=-1, keepdim=True) / den_seg
+                    det_bc = c0_b - sl_b * t_lin_seg[None, :]
+
+                # Evaluate det_bc(t + lag_frames_p) via 1D linear interpolation
+                lag_b = lag_t_all[p_s:p_e].to(dev)  # (B_p,)
+                t_query = t_grid[None, :] + lag_b[:, None]  # (B_p, L_s)
+                valid_q = (t_query >= 0.0) & (t_query <= float(L_s - 1))
+                t_clamped = t_query.clamp(0.0, float(L_s - 1))
+                idx0 = torch.floor(t_clamped).long()
+                idx1 = (idx0 + 1).clamp(max=L_s - 1)
+                frac = (t_clamped - idx0.float()).unsqueeze(1)  # (B_p, 1, L_s)
+
+                det_bcl = det_bc.reshape(B_p, C, L_s)
+                idx0_e = idx0.unsqueeze(1).expand(-1, C, -1)
+                idx1_e = idx1.unsqueeze(1).expand(-1, C, -1)
+                v0 = torch.gather(det_bcl, 2, idx0_e)
+                v1 = torch.gather(det_bcl, 2, idx1_e)
+                interp_bcl = (v0 + frac * (v1 - v0)) * valid_q.unsqueeze(1).float()
+
+                # Scatter-sum valid shifted samples and pixel counts per cell: (L_s * C, B_p) -> (L_s * C, N)
+                inv_b = inv_t_cpu[p_s:p_e].to(dev)
+                num_acc.index_add_(1, inv_b, interp_bcl.permute(2, 1, 0).reshape(L_s * C, B_p).double())
+                cnt_acc.index_add_(1, inv_b, valid_q.T.double())
+
+            num_ntc = num_acc.reshape(L_s, C, N).permute(2, 0, 1).cpu().numpy()
+            cnt_nt = cnt_acc.T.cpu().numpy()[:, :, None]  # (N, L_s, 1)
+            seg_aligned = np.where(cnt_nt > 0.0, num_ntc / np.maximum(cnt_nt, 1.0), np.nan)
+            phase_aligned[:, s0:s1, :] = seg_aligned.astype(np.float32, copy=False)
+
     cell_mean = sum_mean.astype(np.float32, copy=False)
+    if has_split:
+        cell_mean_split = np.full_like(cell_mean, np.nan)
+        for s0, s1 in seg_list:
+            cell_mean_split[:, s0:s1, :] = cell_mean[:, s0:s1, :]
+        cell_mean = cell_mean_split
 
-    return {
+    out_bank: Dict[str, Any] = {
         "cell_ids": cell_ids_u.astype(np.int32, copy=False),
         "peak_px": peak_px,
         "phase_aligned": phase_aligned,
@@ -1665,10 +2045,19 @@ def extract_cell_inspector_trace_bank(
         "peak_yx": peak_yx,
         "_attrs": {
             "carrier_channel": int(car_ch),
-            "dt_s": float(dt_s) if (dt_s is not None and float(dt_s) > 0) else 1.0,
+            "dt_s": eff_dt_val,
             "n_cells": int(N),
             "n_frames": int(T),
             "n_channels": int(C),
+            "align_mode": al_mode,
+            "detrend": det_mode,
+            "segments": [(int(a), int(b)) for a, b in seg_list],
             "format": "cellstream_cell_traces_v1",
         },
     }
+    if return_delay_map:
+        tau_map = np.full((H, W), np.nan, dtype=np.float32)
+        tau_map[fg_ys, fg_xs] = tau_s_p.astype(np.float32)
+        out_bank["arrival_delay_s_map"] = tau_map
+        out_bank["carrier_freq_hz"] = f0_hz_c.astype(np.float32)
+    return out_bank

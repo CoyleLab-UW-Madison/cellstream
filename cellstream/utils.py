@@ -413,6 +413,144 @@ def smooth_temporal_1d(tensor_nbt: torch.Tensor, window_frames: int | None) -> t
     return smoothed.reshape(orig_shape)
 
 
+def resolve_savgol_window_frames(
+    n_frames: int,
+    *,
+    detrend_window: int | None = None,
+    detrend_window_s: float | str | None = None,
+    dt_s: float | None = None,
+    min_freq_mhz: float | None = None,
+    polyorder: int = 2,
+) -> int:
+    """
+    Resolve an odd Savitzky-Golay slow-drift window length (in frames) clamped safely
+    to `[polyorder + 2, n_frames]` so slow photobleaching and boundary slope ramps are
+    removed without attenuating biological carrier oscillations.
+
+    When `detrend_window` (frames) is omitted, scales automatically in physical seconds
+    (`detrend_window_s`, defaulting to `max(110.0, 1.15 * max_carrier_period_s)`).
+    """
+    t_len = max(1, int(n_frames))
+    p_ord = max(0, int(polyorder))
+    max_odd = t_len if (t_len % 2 == 1) else max(1, t_len - 1)
+    min_odd = (p_ord + 2) if ((p_ord + 2) % 2 == 1) else (p_ord + 3)
+
+    if detrend_window is not None and int(detrend_window) >= 3:
+        raw_w = int(detrend_window)
+    else:
+        eff_dt = float(dt_s) if (dt_s is not None and float(dt_s) > 0.0) else 2.0
+        if detrend_window_s is not None and not (
+            isinstance(detrend_window_s, str) and detrend_window_s.strip().lower() == "auto"
+        ):
+            win_s = max(eff_dt * float(min_odd), float(detrend_window_s))
+        else:
+            max_period_s = (
+                1000.0 / float(min_freq_mhz)
+                if (min_freq_mhz is not None and float(min_freq_mhz) > 0.0)
+                else 85.0
+            )
+            win_s = max(110.0, 1.15 * max_period_s)
+        raw_w = max(min_odd, int(round(win_s / eff_dt)))
+
+    if raw_w % 2 == 0:
+        raw_w += 1
+    if max_odd < min_odd:
+        return max_odd
+    return min(max(raw_w, min_odd), max_odd)
+
+
+def savgol_smooth_1d(
+    tensor: torch.Tensor,
+    window_frames: int,
+    polyorder: int = 2,
+    dim: int = -1,
+) -> torch.Tensor:
+    """
+    Pure-PyTorch 1D Savitzky-Golay polynomial baseline estimator matching
+    `scipy.signal.savgol_filter(..., mode='interp')` on CPU, CUDA, or Apple MPS.
+
+    Fits exact local least-squares polynomials of degree `polyorder` right up to both
+    segment boundaries (`mode='interp'`), eliminating both DC offset and local slope
+    without reflection-padding cusps.
+    """
+    x = tensor if tensor.is_floating_point() else tensor.float()
+    if x.numel() == 0:
+        return x.clone()
+
+    ndim = x.dim()
+    ax = dim if dim >= 0 else (ndim + dim)
+    if ax != ndim - 1:
+        perm = [i for i in range(ndim) if i != ax] + [ax]
+        inv_perm = [0] * ndim
+        for new_i, old_i in enumerate(perm):
+            inv_perm[old_i] = new_i
+        x_work = x.permute(*perm).contiguous()
+    else:
+        inv_perm = None
+        x_work = x
+
+    orig_shape = x_work.shape
+    t_len = int(orig_shape[-1])
+    if t_len <= 1:
+        out = x_work.clone()
+        return out.permute(*inv_perm).contiguous() if inv_perm is not None else out
+
+    p_ord = max(0, min(int(polyorder), t_len - 1))
+    max_odd = t_len if (t_len % 2 == 1) else (t_len - 1)
+    w = int(window_frames)
+    if w % 2 == 0:
+        w += 1
+    w = min(w, max_odd)
+
+    flat = x_work.reshape(-1, t_len)
+    has_nan = bool(torch.isnan(flat).any().item())
+    if has_nan:
+        nan_mask = torch.isnan(flat)
+        row_means = torch.nanmean(flat, dim=-1, keepdim=True)
+        row_means = torch.where(torch.isfinite(row_means), row_means, torch.zeros_like(row_means))
+        flat = torch.where(nan_mask, row_means, flat)
+
+    if w <= p_ord + 1 or t_len <= p_ord + 2:
+        # Global polynomial fit across the entire short segment
+        u = torch.linspace(-1.0, 1.0, t_len, dtype=torch.float64)
+        vander = torch.stack([u**p for p in range(p_ord + 1)], dim=1)
+        q_mat, _ = torch.linalg.qr(vander)
+        proj = (q_mat @ q_mat.T).to(device=flat.device, dtype=flat.dtype)
+        sm_flat = flat @ proj.T
+    else:
+        # Orthonormal QR projection matrix H = Q @ Q^T over [-1, 1] gives both the center
+        # FIR kernel H[half, :] and exact boundary polynomial fits H[:half, :], H[half+1:, :].
+        u = torch.linspace(-1.0, 1.0, w, dtype=torch.float64)
+        vander = torch.stack([u**p for p in range(p_ord + 1)], dim=1)
+        q_mat, _ = torch.linalg.qr(vander)
+        proj = (q_mat @ q_mat.T).to(device=flat.device, dtype=flat.dtype)
+        half = w // 2
+        left = flat[:, :w] @ proj[:half, :].T
+        mid = F.conv1d(flat.unsqueeze(1), proj[half, :].view(1, 1, w)).squeeze(1)
+        right = flat[:, t_len - w :] @ proj[half + 1 :, :].T
+        sm_flat = torch.cat([left, mid, right], dim=-1)
+
+    if has_nan:
+        sm_flat = torch.where(nan_mask, torch.full_like(sm_flat, float("nan")), sm_flat)
+
+    out = sm_flat.reshape(orig_shape)
+    return out.permute(*inv_perm).contiguous() if inv_perm is not None else out
+
+
+def savgol_detrend_1d(
+    tensor: torch.Tensor,
+    window_frames: int,
+    polyorder: int = 2,
+    dim: int = -1,
+) -> torch.Tensor:
+    """
+    Subtract a pure-PyTorch 1D Savitzky-Golay slow baseline (`mode='interp'`) along `dim`
+    to remove photobleaching and boundary slope cusps while preserving faster oscillations.
+    """
+    x = tensor if tensor.is_floating_point() else tensor.float()
+    return x - savgol_smooth_1d(x, window_frames=window_frames, polyorder=polyorder, dim=dim)
+
+
 def traces_to_4d(
     traces: torch.Tensor | np.ndarray | Sequence[Any],
     time_dim: int = -1,

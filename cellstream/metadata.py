@@ -349,6 +349,12 @@ class AcquisitionMetadata:
             out.stage_telemetry = dict(out.stage_telemetry)
             out.stage_telemetry["applied_z_policy"] = str(z_policy)
 
+        if "z_trace_um" in out.stage_telemetry and isinstance(out.stage_telemetry["z_trace_um"], list):
+            zt_orig = out.stage_telemetry["z_trace_um"]
+            if len(zt_orig) == T:
+                out.stage_telemetry = dict(out.stage_telemetry)
+                out.stage_telemetry["z_trace_um"] = [float(zt_orig[int(i)]) for i in indices]
+
         return out
 
 
@@ -800,10 +806,23 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
             )
 
         # Stage & PFS telemetry
+        z_ev_key: Optional[str] = None
+        if ev:
+            sample_keys = list(ev[0].keys())
+            z_ev_key = next((k for k in sample_keys if "Z Coord" in k or "ZDrive" in k or k == "Z"), None)
         xs_um = [float(e["X Coord [µm]"]) for e in ev if "X Coord [µm]" in e and e["X Coord [µm]"] == e["X Coord [µm]"]]
         ys_um = [float(e["Y Coord [µm]"]) for e in ev if "Y Coord [µm]" in e and e["Y Coord [µm]"] == e["Y Coord [µm]"]]
-        zs_um = [float(e["Z Coord [µm]"]) for e in ev if "Z Coord [µm]" in e and e["Z Coord [µm]"] == e["Z Coord [µm]"]]
+        zs_um = (
+            [float(e[z_ev_key]) for e in ev if z_ev_key in e and e[z_ev_key] == e[z_ev_key]]
+            if z_ev_key is not None
+            else []
+        )
         pfs_vals = [int(e["PFS Status"]) for e in ev if "PFS Status" in e and e["PFS Status"] == e["PFS Status"]]
+
+        z_trace_t: List[float] = []
+        if Z == 1 and T > 1 and len(zs_um) >= T:
+            stride_z = max(1, len(zs_um) // T)
+            z_trace_t = [round(float(v), 3) for v in zs_um[::stride_z][:T]]
 
         if len(xs_um) > 1 and len(ys_um) > 1:
             x0, y0 = xs_um[0], ys_um[0]
@@ -822,6 +841,8 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
             "pfs_locked_frac": round(pfs_locked_frac, 4) if pfs_locked_frac is not None else None,
             "channel_delays_source": channel_delays_source,
         }
+        if len(z_trace_t) == T and (stage_z_range_um >= 0.25 or T <= 4096):
+            stage_telemetry["z_trace_um"] = z_trace_t
         if channel_midpoint_times_s:
             stage_telemetry["channel_midpoint_times_s"] = channel_midpoint_times_s
 
@@ -846,6 +867,10 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
         if Z > 1:
             warnings_list.append(
                 f"Volumetric Z-stack detected (Z={Z}); specify z_policy ('max', 'best_focus', 'focus_weighted', 'keep', etc.)."
+            )
+        if Z == 1 and stage_z_range_um >= 2.0:
+            warnings_list.append(
+                f"Axial PFS/meniscus Z-slew of {stage_z_range_um:.2f} um detected; split/seam-aware transforms recommended."
             )
         if pfs_locked_frac is not None and pfs_locked_frac < 0.95:
             warnings_list.append(f"PFS lock dropped below 95% (locked={pfs_locked_frac * 100:.1f}%).")

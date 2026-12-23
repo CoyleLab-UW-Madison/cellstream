@@ -839,13 +839,21 @@ def run_compartments_stage(
     compartment_mode: str = "nuclear_cyto",
     guard_dilation_px: int = 1,
     annulus_width_px: int = 5,
+    core_erosion_px: int = 8,
+    fallback_core_px: Optional[int] = 5,
+    erosions_px: Sequence[float] = (0, 3, 6, 9),
     dmd_guard_dilation_px: int = 8,
     min_area_px: int = 16,
 ) -> Dict[str, Any]:
-    """Partition nuclear/cytoplasmic masks and/or DMD optical stimulation zones in Zarr store(s)."""
+    """Partition nuclear/cytoplasmic masks, concentric shells, erosion cascades, or DMD zones in Zarr store(s)."""
+    from .compartments import build_erosion_cascade, build_nuclear_compartments
+
     mode_l = str(compartment_mode).lower()
-    if mode_l not in ("nuclear_cyto", "dmd", "both"):
-        raise ValueError(f"Unsupported compartment_mode '{compartment_mode}'. Use 'nuclear_cyto', 'dmd', or 'both'.")
+    valid_modes = ("nuclear_cyto", "nuclear_concentric", "erosion_cascade", "dmd", "both")
+    if mode_l not in valid_modes:
+        raise ValueError(
+            f"Unsupported compartment_mode '{compartment_mode}'. Use one of {valid_modes}."
+        )
 
     updated: List[str] = []
     for sp in iter_zarr_stores(zarr_path):
@@ -871,6 +879,28 @@ def run_compartments_stage(
             )
             _write_zarr_array(root, "nuclear_masks", nuc_m)
             _write_zarr_array(root, "cyto_masks", cyto_m)
+
+        if mode_l == "nuclear_concentric":
+            lbl_2d = masks_np[masks_np.shape[0] // 2] if masks_np.ndim >= 3 else masks_np
+            shells = build_nuclear_compartments(
+                lbl_2d,
+                core_erosion_px=int(core_erosion_px),
+                fallback_core_px=int(fallback_core_px) if fallback_core_px is not None else None,
+                cyto_guard_px=max(1, int(guard_dilation_px)),
+                cyto_width_px=max(2, int(annulus_width_px)),
+                min_nuc_area_px=max(16, int(min_area_px)),
+                border_margin_px=0,
+            )
+            for sk, sv in shells.items():
+                _write_zarr_array(root, f"compartments/{sk}", sv)
+            _write_zarr_array(root, "nuclear_masks", shells["nuc_core"])
+            _write_zarr_array(root, "cyto_masks", shells["cyto_annulus"])
+
+        if mode_l == "erosion_cascade":
+            lbl_2d = masks_np[masks_np.shape[0] // 2] if masks_np.ndim >= 3 else masks_np
+            cascade = build_erosion_cascade(lbl_2d, erosions_px=erosions_px, min_area_px=max(4, int(min_area_px)))
+            for ck, cv in cascade.items():
+                _write_zarr_array(root, f"compartments/{ck}", cv)
 
         if mode_l in ("dmd", "both"):
             H, W = int(ts.shape[-2]), int(ts.shape[-1])

@@ -62,6 +62,11 @@ def query_cwt_block(
     sampling: Optional[Dict[str, Any]] = None,
     freqs_lookup: Optional[Union[np.ndarray, torch.Tensor]] = None,
     freq_unit: str = "hz",
+    fg_mask: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    detrend: Optional[str] = None,
+    detrend_window: Optional[int] = None,
+    detrend_window_s: Optional[Union[float, str]] = None,
+    savgol_polyorder: int = 2,
     **cwt_kwargs: Any,
 ) -> Dict[int, Dict[str, torch.Tensor]]:
     """
@@ -78,7 +83,8 @@ def query_cwt_block(
             to lock instantaneous scale and phase across all other channels.
         channel_outputs: Mapping `{channel_idx: [feature_names, ...]}` requesting any of
             `"amp"`, `"freq"`, `"phase"` (`[-pi, pi]` rad), `"phase_difference"` (`[0, 2*pi)` rad),
-            `"z_score"`, `"normalized_amp"`, `"lock_in"`, `"lock_in_phase"`, `"lock_in_x"`, `"lock_in_y"`.
+            `"z_score"`, `"normalized_amp"`, `"lock_in"`, `"lock_in_phase"`, `"lock_in_x"`,
+            `"lock_in_y"`, `"lock_in_coupling_pct"`.
         use_gpu: Evaluate FFT filter banks on CUDA or Apple MPS when available.
         bank_method: Ridge selection policy across `[min_scale, max_scale]`:
             `"max_pool"` partitions scales into `num_filter_banks` subbands;
@@ -87,6 +93,15 @@ def query_cwt_block(
             frequency conversion (`Hz` or `mHz`) and sequential channel-delay compensation (`s`).
         freqs_lookup: Optional precomputed 1D scale-to-frequency lookup table.
         freq_unit: Physical frequency unit when `sampling` is provided (`"hz"` or `"mhz"`).
+        fg_mask: Optional boolean/integer foreground mask of length `N` (or flattenable to `N`).
+            When supplied, evaluates CWT strictly on foreground pixels (`fg_mask > 0`) and fills
+            background slots with zeros.
+        detrend: Optional per-trace pre-CWT baseline removal (`None`, `"mean"`, `"linear"`, or
+            `"savgol"`). `"savgol"` subtracts a quadratic (`savgol_polyorder`) Savitzky-Golay
+            slow baseline (`mode='interp'`), eliminating `padtype='reflect'` photobleaching cusps.
+        detrend_window: Explicit Savitzky-Golay window length in frames when `detrend="savgol"`.
+        detrend_window_s: Physical Savitzky-Golay window duration in seconds (or `"auto"`).
+        savgol_polyorder: Polynomial degree for `detrend="savgol"` (default `2`).
         **cwt_kwargs: Wavelet and lock-in parameters (`wavelet`, `scales`, `nv`, `l1_norm`,
             `padtype`, `batch_chunk`, `phase_mode`, `lock_in_smooth_frames`, `phase_offset_deg`).
 
@@ -101,7 +116,76 @@ def query_cwt_block(
 
     # Prepare shapes
     BATCH_SIZE, C, T = data.shape
+    if fg_mask is not None:
+        fg_t = fg_mask if isinstance(fg_mask, torch.Tensor) else torch.as_tensor(np.asarray(fg_mask))
+        fg_bool = (fg_t.reshape(-1) > 0).cpu()
+        if int(fg_bool.numel()) != BATCH_SIZE:
+            raise ValueError(
+                f"`fg_mask` has {fg_bool.numel()} elements, expected N={BATCH_SIZE} matching `data.shape[0]`."
+            )
+        fg_idx = torch.where(fg_bool)[0]
+        if int(fg_idx.numel()) < BATCH_SIZE:
+            masked_results: Dict[int, Dict[str, torch.Tensor]] = {c: {} for c in range(C)}
+            if int(fg_idx.numel()) == 0:
+                for ch_k, outs_k in channel_outputs.items():
+                    if 0 <= int(ch_k) < C:
+                        for fk in outs_k:
+                            dt_out = torch.long if (fk == "freq" and sampling is None) else torch.float32
+                            masked_results[int(ch_k)][fk] = torch.zeros(
+                                (BATCH_SIZE, num_filter_banks, T), dtype=dt_out
+                            )
+                return masked_results
+
+            sub_res = query_cwt_block(
+                data[fg_idx.to(data.device)],
+                min_scale=min_scale,
+                max_scale=max_scale,
+                num_filter_banks=num_filter_banks,
+                normalize_amplitudes=normalize_amplitudes,
+                carrier_channel=carrier_channel,
+                channel_outputs=channel_outputs,
+                use_gpu=use_gpu,
+                bank_method=bank_method,
+                sampling=sampling,
+                freqs_lookup=freqs_lookup,
+                freq_unit=freq_unit,
+                fg_mask=None,
+                detrend=detrend,
+                detrend_window=detrend_window,
+                detrend_window_s=detrend_window_s,
+                savgol_polyorder=savgol_polyorder,
+                **cwt_kwargs,
+            )
+            for ch_k, ch_d in sub_res.items():
+                for fk, f_val in ch_d.items():
+                    buf = torch.zeros((BATCH_SIZE, num_filter_banks, T), dtype=f_val.dtype)
+                    buf[fg_idx] = f_val
+                    masked_results.setdefault(ch_k, {})[fk] = buf
+            return masked_results
+
     target_device = _select_cwt_device(bool(use_gpu), data.device)
+    detrend_mode = str(detrend).strip().lower() if detrend is not None else "none"
+    if detrend_mode not in ("none", "", "false", "mean", "linear", "savgol"):
+        raise ValueError(
+            f"Unsupported CWT detrend='{detrend}'. Expected None, 'mean', 'linear', or 'savgol'."
+        )
+    savgol_win_frames: Optional[int] = None
+    if detrend_mode == "savgol":
+        from ..utils import resolve_savgol_window_frames
+
+        dt_eff = (
+            1.0 / float(sampling["fs"])
+            if (sampling is not None and sampling.get("fs") and float(sampling["fs"]) > 0.0)
+            else cwt_kwargs.get("dt_s")
+        )
+        savgol_win_frames = resolve_savgol_window_frames(
+            T,
+            detrend_window=detrend_window,
+            detrend_window_s=detrend_window_s,
+            dt_s=dt_eff,
+            min_freq_mhz=cwt_kwargs.get("min_freq_mhz"),
+            polyorder=savgol_polyorder,
+        )
 
     wavelet = cwt_kwargs.get("wavelet", "gmw")
     scales_spec = cwt_kwargs.get("scales", "log-piecewise")
@@ -151,6 +235,16 @@ def query_cwt_block(
         need_mean_std = bool("z_score" in returns_ch)
 
         ch_in = data[:, channel, :].to(device=target_device, dtype=torch.float32)
+        if detrend_mode == "savgol" and savgol_win_frames is not None:
+            from ..utils import savgol_detrend_1d
+
+            ch_in = savgol_detrend_1d(ch_in, window_frames=savgol_win_frames, polyorder=savgol_polyorder, dim=-1)
+        elif detrend_mode == "linear":
+            from ..spectral import orthonormal_poly_detrend
+
+            ch_in = orthonormal_poly_detrend(ch_in.T, degree=1).T.contiguous()
+        elif detrend_mode == "mean":
+            ch_in = ch_in - ch_in.mean(dim=-1, keepdim=True)
         try:
             return cwt_subband_and_stats(
                 ch_in,
@@ -252,7 +346,7 @@ def query_cwt_block(
             # selected by the carrier channel (carrier-locked demodulation).
             twx_sel = torch.gather(twx_sub, 1, ch_carrier_freq)
 
-            lock_in_tokens = ("lock_in", "lock_in_phase", "lock_in_x", "lock_in_y")
+            lock_in_tokens = ("lock_in", "lock_in_phase", "lock_in_x", "lock_in_y", "lock_in_coupling_pct")
             has_lock_in = any(tok in returns for tok in lock_in_tokens)
 
             need_amp = (
@@ -331,16 +425,22 @@ def query_cwt_block(
                 if "lock_in_y" in returns:
                     results[channel]["lock_in_y"] = ly.cpu()
 
-                if ("lock_in" in returns) or ("lock_in_phase" in returns):
+                if ("lock_in" in returns) or ("lock_in_phase" in returns) or ("lock_in_coupling_pct" in returns):
                     from ..spectral import project_lock_in_phasor
 
                     lx_s = smooth_temporal_1d(lx, lock_in_smooth_frames)
                     ly_s = smooth_temporal_1d(ly, lock_in_smooth_frames)
-                    if "lock_in" in returns:
+                    if ("lock_in" in returns) or ("lock_in_coupling_pct" in returns):
                         li_val = project_lock_in_phasor(
                             lx_s, ly_s, phase_mode=phase_mode, phase_offset_deg=phase_offset_deg
                         )
-                        results[channel]["lock_in"] = li_val.cpu()
+                        if "lock_in" in returns:
+                            results[channel]["lock_in"] = li_val.cpu()
+                        if "lock_in_coupling_pct" in returns:
+                            car_denom = smooth_temporal_1d(
+                                ch_carrier_amp[:, :num_filter_banks, :], lock_in_smooth_frames
+                            ).clamp(min=1e-6)
+                            results[channel]["lock_in_coupling_pct"] = (100.0 * li_val / car_denom).cpu()
                     if "lock_in_phase" in returns:
                         results[channel]["lock_in_phase"] = torch.atan2(ly_s, lx_s).cpu()
 
@@ -376,6 +476,7 @@ def _infer_blocks(
     buffer_fraction: float = 0.5,
     min_scale: Optional[int] = None,
     max_scale: Optional[int] = None,
+    active_pixels: Optional[int] = None,
     **cwt_kwargs: Any,
 ) -> int:
     """
@@ -383,7 +484,7 @@ def _infer_blocks(
     within `buffer_fraction` of available GPU VRAM or system RAM.
     """
     T, C, X, Y = img_shape
-    total_pixels = X * Y
+    total_pixels = max(1, int(active_pixels)) if active_pixels is not None else (X * Y)
 
     if use_gpu and torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -460,9 +561,9 @@ def _resolve_temporal_segments(
     if isinstance(split_at, str):
         tok = split_at.strip().lower()
         if tok == "auto":
-            from ..spectral import detect_perturbation_gap
+            from ..spectral import detect_perturbation_seam
 
-            gap = detect_perturbation_gap(src)
+            gap, _ = detect_perturbation_seam(src, pad_frames=2)
             if gap is not None:
                 s0, s1 = int(gap[0]), int(gap[1])
                 return [(0, s0), (s1, T)]
@@ -500,6 +601,11 @@ def generate_cwt_image_cellstreams(
     return_timeseries: bool = False,
     temporal_stride: int = 1,
     detrend_window: Optional[int] = None,
+    detrend: Optional[str] = None,
+    detrend_window_s: Optional[Union[float, str]] = None,
+    savgol_polyorder: int = 2,
+    fg_mask: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    fg_stride: int = 1,
     freq_unit: str = "hz",
     split_at: Optional[Union[str, int, Sequence[int]]] = None,
     segments: Optional[Sequence[Tuple[int, int]]] = None,
@@ -569,6 +675,7 @@ def generate_cwt_image_cellstreams(
     z_policy = cwt_kwargs.pop("z_policy", "max")
     compensate_channel_delays = bool(cwt_kwargs.pop("compensate_channel_delays", True))
     explicit_delays = cwt_kwargs.pop("channel_delays_s", None)
+    precomputed_norm_stats = cwt_kwargs.pop("_precomputed_norm_stats", None)
     disable_tqdm = rich_progress is not None
     t_stride = max(1, int(temporal_stride))
 
@@ -609,6 +716,10 @@ def generate_cwt_image_cellstreams(
             src = downsample(src, eff_ds)
             if resolved_meta is not None:
                 resolved_meta = resolved_meta.transformed(downsample_by=eff_ds, z_reduced=True)
+
+    fg_mask_work = fg_mask
+    if fg_mask_work is not None and eff_ds is not None:
+        fg_mask_work = downsample(fg_mask_work, eff_ds, is_mask=True)
 
     if sampling is not None and t_stride > 1:
         sampling = dict(sampling)
@@ -706,6 +817,19 @@ def generate_cwt_image_cellstreams(
             if explicit_delays is not None:
                 seg_kw["channel_delays_s"] = explicit_delays
             seg_kw["compensate_channel_delays"] = compensate_channel_delays
+            if precomputed_norm_stats is not None:
+                fm_full, fs_full = precomputed_norm_stats
+                seg_kw["_precomputed_norm_stats"] = (fm_full[i0:i1], fs_full[i0:i1])
+            seg_fg = (
+                fg_mask_work[i0:i1]
+                if (
+                    fg_mask_work is not None
+                    and hasattr(fg_mask_work, "shape")
+                    and len(fg_mask_work.shape) >= 3
+                    and int(fg_mask_work.shape[0]) == T_full
+                )
+                else fg_mask_work
+            )
 
             seg_res = generate_cwt_image_cellstreams(
                 seg_src,
@@ -726,6 +850,11 @@ def generate_cwt_image_cellstreams(
                 return_timeseries=return_timeseries,
                 temporal_stride=1,
                 detrend_window=detrend_window,
+                detrend=detrend,
+                detrend_window_s=detrend_window_s,
+                savgol_polyorder=savgol_polyorder,
+                fg_mask=seg_fg,
+                fg_stride=fg_stride,
                 freq_unit=freq_unit,
                 split_at=None,
                 segments=None,
@@ -788,12 +917,46 @@ def generate_cwt_image_cellstreams(
         else:
             channel_names = None
 
+    detrend_mode = str(detrend).strip().lower() if detrend is not None else "none"
+    if detrend_mode not in ("none", "", "false", "mean", "linear", "savgol"):
+        raise ValueError(
+            f"Unsupported CWT detrend='{detrend}'. Expected None, 'mean', 'linear', or 'savgol'."
+        )
+    savgol_win_frames: Optional[int] = None
+    if detrend_mode == "savgol":
+        from ..utils import resolve_savgol_window_frames, savgol_detrend_1d
+
+        dt_eff = (
+            1.0 / float(sampling["fs"])
+            if (sampling is not None and sampling.get("fs") and float(sampling["fs"]) > 0.0)
+            else dt_s_arg
+        )
+        savgol_win_frames = resolve_savgol_window_frames(
+            int(src.shape[0]),
+            detrend_window=detrend_window,
+            detrend_window_s=detrend_window_s,
+            dt_s=dt_eff,
+            min_freq_mhz=min_freq_mhz,
+            polyorder=savgol_polyorder,
+        )
+
+    block_detrend_arg: Optional[str] = None
     if not use_compact_cwt:
         if normalize_histogram is not False:
-            logger.info("Performing histogram normalization on image ...")
-            src = norm_hist(src)
+            if precomputed_norm_stats is not None:
+                fm_p, fs_p = precomputed_norm_stats
+                src = (src.float() - fm_p.to(src.device)) / (fs_p.to(src.device) + 1e-8)
+            else:
+                logger.info("Performing histogram normalization on image ...")
+                src = norm_hist(src)
 
-        if detrend_window is not None and int(detrend_window) >= 3:
+        if detrend_mode == "savgol" and savgol_win_frames is not None:
+            src = savgol_detrend_1d(src.float(), window_frames=savgol_win_frames, polyorder=savgol_polyorder, dim=0)
+        elif detrend_mode == "linear":
+            from ..spectral import orthonormal_poly_detrend
+
+            src = orthonormal_poly_detrend(src.float(), degree=1)
+        elif detrend_window is not None and int(detrend_window) >= 3:
             T_len, C_len, X_len, Y_len = src.shape
             pad = min(int(detrend_window) // 2, max(0, T_len - 1))
             if pad >= 1:
@@ -803,7 +966,7 @@ def generate_cwt_image_cellstreams(
                 trend = torch.nn.functional.avg_pool1d(padded, kernel_size=k_eff, stride=1)
                 src = (flat - trend).reshape(C_len, X_len, Y_len, T_len).permute(3, 0, 1, 2).contiguous()
 
-        if mean_center is not False:
+        if (mean_center is not False or detrend_mode == "mean") and detrend_mode not in ("savgol", "linear"):
             logger.info("Mean centering timeseries ...")
             src = src - src.mean(axis=0)
 
@@ -811,26 +974,49 @@ def generate_cwt_image_cellstreams(
         preprocessed_timeseries = src
     else:
         if normalize_histogram is not False:
-            logger.info("Computing compact histogram normalization stats for CWT ...")
-            frame_means, frame_stds = compute_frame_norm_stats(src)
+            if precomputed_norm_stats is not None:
+                frame_means, frame_stds = precomputed_norm_stats
+            else:
+                logger.info("Computing compact histogram normalization stats for CWT ...")
+                frame_means, frame_stds = compute_frame_norm_stats(src)
             frame_means_blk = frame_means.permute(2, 1, 0)  # (1, C, T)
             frame_stds_blk = frame_stds.permute(2, 1, 0)
         else:
             frame_means_blk, frame_stds_blk = None, None
         preprocessed_timeseries = None
-
-    if blocks == "auto":
-            blocks = _infer_blocks(
-                src.shape,
-                use_gpu=use_gpu,
-                channel_outputs=channel_outputs,
-                min_scale=min_scale,
-                max_scale=max_scale,
-                **cwt_kwargs,
-            )
-            logger.info(f"Automatically determined block size: {blocks}")
+        if detrend_mode in ("savgol", "linear"):
+            block_detrend_arg = detrend_mode
 
     T, C, X, Y = src.shape
+    fg_idx_flat: Optional[torch.Tensor] = None
+    if fg_mask_work is not None:
+        fg_t = fg_mask_work if isinstance(fg_mask_work, torch.Tensor) else torch.as_tensor(np.asarray(fg_mask_work))
+        if fg_t.dim() == 4:
+            fg_t = fg_t.squeeze(1)
+        fg_2d = (fg_t > 0).any(dim=0) if fg_t.dim() == 3 else (fg_t > 0)
+        if tuple(fg_2d.shape) != (X, Y):
+            raise ValueError(f"`fg_mask` spatial shape {tuple(fg_2d.shape)} does not match image {(X, Y)}.")
+        stride_eff = max(1, int(fg_stride))
+        if stride_eff > 1:
+            subgrid = torch.zeros_like(fg_2d, dtype=torch.bool)
+            subgrid[::stride_eff, ::stride_eff] = True
+            fg_2d = fg_2d & subgrid
+        fg_idx_flat = torch.where(fg_2d.reshape(-1).cpu())[0]
+
+    n_active_px = int(fg_idx_flat.numel()) if fg_idx_flat is not None else (X * Y)
+
+    if blocks == "auto":
+        blocks = _infer_blocks(
+            src.shape,
+            use_gpu=use_gpu,
+            channel_outputs=channel_outputs,
+            min_scale=min_scale,
+            max_scale=max_scale,
+            active_pixels=max(1, n_active_px),
+            **cwt_kwargs,
+        )
+        logger.info(f"Automatically determined block size: {blocks}")
+
     src_flat = src.reshape(T, C, X * Y)  # keep (T, C, XY) compact buffer; permute per small block
 
     # When spatial lock-in smoothing is requested, temporarily retain Cartesian (lock_in_x, lock_in_y)
@@ -853,10 +1039,10 @@ def generate_cwt_image_cellstreams(
             final[c][k] = torch.zeros((X * Y, num_filter_banks, T), dtype=torch.float32)
 
     # setup blocked processing loop parameters
-    total_pixels = X * Y
-    blocks = min(blocks, total_pixels)
-    block_size = total_pixels // blocks
-    remainder = total_pixels % blocks
+    total_pixels = n_active_px
+    eff_blocks = min(int(blocks), max(1, total_pixels)) if total_pixels > 0 else 0
+    block_size = (total_pixels // eff_blocks) if eff_blocks > 0 else 0
+    remainder = (total_pixels % eff_blocks) if eff_blocks > 0 else 0
 
     # pre-calculate scale-to-frequency lookup table once
     freqs_lookup = None
@@ -878,25 +1064,31 @@ def generate_cwt_image_cellstreams(
     if rich_progress:
         if rich_sub_task is not None:
             task = rich_sub_task
-            rich_progress.update(task, description=f"[cyan]Computing CWT for {rich_cell_name}...", total=blocks, completed=0)
+            rich_progress.update(task, description=f"[cyan]Computing CWT for {rich_cell_name}...", total=max(1, eff_blocks), completed=0)
         else:
-            task = rich_progress.add_task(f"[cyan]Computing CWT for {rich_cell_name}...", total=blocks)
+            task = rich_progress.add_task(f"[cyan]Computing CWT for {rich_cell_name}...", total=max(1, eff_blocks))
 
     cursor = 0  # position in block to process
     is_src_tensor = isinstance(src_flat, torch.Tensor)
+    block_cwt_kw = dict(cwt_kwargs)
+    if min_freq_mhz is not None:
+        block_cwt_kw.setdefault("min_freq_mhz", float(min_freq_mhz))
     
-    for b in tqdm(range(blocks), desc="CWT Blocks", leave=False, dynamic_ncols=True, disable=disable_tqdm):
+    for b in tqdm(range(eff_blocks), desc="CWT Blocks", leave=False, dynamic_ncols=True, disable=disable_tqdm):
         this_block_size = block_size + (1 if b < remainder else 0)
         end = cursor + this_block_size
+        pix_sel = fg_idx_flat[cursor:end] if fg_idx_flat is not None else slice(cursor, end)
         if is_src_tensor:
-            blk_tct = src_flat[:, :, cursor:end].float()
+            idx_dev = pix_sel.to(src_flat.device) if isinstance(pix_sel, torch.Tensor) else pix_sel
+            blk_tct = src_flat[:, :, idx_dev].float()
         else:
-            blk_tct = torch.from_numpy(np.ascontiguousarray(src_flat[:, :, cursor:end], dtype=np.float32))
+            idx_np = pix_sel.numpy() if isinstance(pix_sel, torch.Tensor) else pix_sel
+            blk_tct = torch.from_numpy(np.ascontiguousarray(src_flat[:, :, idx_np], dtype=np.float32))
         block = blk_tct.permute(2, 1, 0).contiguous()  # (this_block_size, C, T)
         if use_compact_cwt:
             if frame_means_blk is not None and frame_stds_blk is not None:
                 block = (block - frame_means_blk) / (frame_stds_blk + 1e-8)
-            if detrend_window is not None and int(detrend_window) >= 3:
+            if block_detrend_arg is None and detrend_window is not None and int(detrend_window) >= 3:
                 pad = min(int(detrend_window) // 2, max(0, T - 1))
                 if pad >= 1:
                     k_eff = 2 * pad + 1
@@ -904,7 +1096,7 @@ def generate_cwt_image_cellstreams(
                     padded_b = torch.nn.functional.pad(flat_b, (pad, pad), mode="reflect")
                     trend_b = torch.nn.functional.avg_pool1d(padded_b, kernel_size=k_eff, stride=1)
                     block = (flat_b - trend_b).reshape(this_block_size, C, T)
-            if mean_center is not False:
+            if (mean_center is not False or detrend_mode == "mean") and block_detrend_arg is None:
                 block = block - block.mean(dim=-1, keepdim=True)
 
         block_result = query_cwt_block(
@@ -920,16 +1112,20 @@ def generate_cwt_image_cellstreams(
             sampling=sampling,
             freqs_lookup=freqs_lookup,
             freq_unit=freq_unit,
-            **cwt_kwargs,
+            detrend=block_detrend_arg,
+            detrend_window=savgol_win_frames if block_detrend_arg == "savgol" else detrend_window,
+            detrend_window_s=detrend_window_s,
+            savgol_polyorder=savgol_polyorder,
+            **block_cwt_kw,
         )
         # Fill in preallocated tensors
         for c in exec_channel_outputs:
             for k in exec_channel_outputs[c]:
                 val = block_result[c][k]  # (this_block_size, num_filter_banks, T)
-                final[c][k][cursor:end] = val
+                final[c][k][pix_sel] = val
         cursor = end
         if progress_cb is not None:
-            progress_cb(b + 1, blocks)
+            progress_cb(b + 1, eff_blocks)
         if rich_progress:
             rich_progress.advance(task)
             
@@ -1016,6 +1212,14 @@ def generate_cwt_image_cellstreams(
     if resolved_meta is not None:
         attrs["acquisition"] = resolved_meta.to_dict()
     attrs["lock_in_smooth_px"] = float(lock_in_smooth_px)
+    if detrend_mode not in ("none", "", "false"):
+        attrs["detrend"] = detrend_mode
+    if savgol_win_frames is not None:
+        attrs["savgol_window_frames"] = int(savgol_win_frames)
+        attrs["savgol_polyorder"] = int(savgol_polyorder)
+    if fg_idx_flat is not None:
+        attrs["n_foreground_pixels"] = int(n_active_px)
+        attrs["fg_stride"] = int(max(1, int(fg_stride)))
     for k, v in cwt_kwargs.items():
         attrs[k] = v
 
@@ -1203,9 +1407,28 @@ def extract_lock_in_cellstreams(
         phase_mean = torch.where(missing, x_mean, phase_mean)
         phase_std = torch.where(missing, x_std, phase_std)
 
-    return {
+    out_li: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {
         "lock_in": (amp_mean, amp_std),
         "lock_in_phase": (phase_mean, phase_std),
         "lock_in_x": (x_tau, x_std),
         "lock_in_y": (y_tau, y_std),
     }
+    if carrier_amp is not None:
+        # Exact through-the-origin OLS denominator: carrier-weighted self-amplitude sum(A^2)/sum(A)
+        # when spatial_weight == "carrier", matching `cellstream.analysis.extract_single_cell_data`.
+        car_m, _ = extract_cwt_cellstreams(
+            carrier_amp,
+            track_masks,
+            nan_for_missing=nan_for_missing,
+            time_chunk_size=time_chunk_size,
+            weights=w_use,
+        )
+        car_tau = smooth_temporal_1d(car_m, lock_in_smooth_frames).clamp(min=1e-6)
+        cp_mean = 100.0 * amp_mean / car_tau
+        cp_std = 100.0 * amp_std / car_tau
+        if nan_for_missing:
+            missing = torch.isnan(x_mean)
+            cp_mean = torch.where(missing, x_mean, cp_mean)
+            cp_std = torch.where(missing, x_std, cp_std)
+        out_li["lock_in_coupling_pct"] = (cp_mean, cp_std)
+    return out_li
