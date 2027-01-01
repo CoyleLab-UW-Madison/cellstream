@@ -8,7 +8,7 @@ When measuring a wave-coupled signaling reporter or biosensor in a second fluore
 
 `cellstream` resolves this in two steps:
 1. **Fourier channel lag alignment (`lag_align`)**: Removes sub-frame sequential acquisition delays (`channel_delays_s`) between channels in Fourier space so hardware timing offsets do not corrupt biological phase measurements.
-2. **Carrier-Weighted Spatial Lock-In (`fft` with `vocoder = true`, `lock_in = true`)**: Demodulates every pixel in the biosensor channel against the local MinD carrier frequency and phase, then averages the signed Cartesian phasors `(X, Y)` across each attached cell mask weighted by the local carrier wave amplitude. Coherent biological coupling adds constructively across the cell while incoherent noise averages toward zero, returning both coupling amplitude (`lock_in_mean`) and carrier-relative phase lag (`lock_in_phase_mean`).
+2. **Carrier-Weighted Spatial Lock-In (`fft` with `vocoder = true`, `lock_in = true`)**: Demodulates every pixel in the biosensor channel against the local MinD carrier frequency and phase, then averages the signed Cartesian phasors `(X, Y)` across each attached cell mask weighted by the local carrier wave amplitude. Coherent biological coupling adds constructively across the cell while incoherent noise averages toward zero, returning both coupling amplitude (`{ch}_lock_in`) and carrier-relative phase lag (`{ch}_lock_in_phase_rad`).
 
 ## Files in This Folder
 
@@ -70,6 +70,6 @@ You can assemble this workflow manually inside `napari-cellstream` and export a 
 
 ## Expected Outputs
 
-- `./outputs/biosensor_lock_in/example_timeseries_mini_0.zarr`: Compact Zarr store (`~6.9 MB`, timeseries omitted) containing `fft/*` maps, attached `masks`, `cell_traces`, and embedded `tables/fft_cells`.
-- `./outputs/biosensor_lock_in/example_timeseries_mini_0_fft_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell Phase Vocoder and Spatial Lock-In summary table.
+- `./outputs/biosensor_lock_in/example_timeseries_mini_0.zarr`: Compact Zarr store (`~6.9 MB`, timeseries omitted) containing `fft/*` maps, attached `masks`, `cell_traces`, and embedded `tables/cells`.
+- `./outputs/biosensor_lock_in/example_timeseries_mini_0_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell Phase Vocoder and Spatial Lock-In summary table.
 - `./outputs/tutorial_02_lock_in_diagnostic.png`: 3-panel summary figure from `run_tutorial_02.py`.

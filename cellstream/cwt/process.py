@@ -224,6 +224,9 @@ def process_cwt_image_cellstreams(
     segments: Optional[Sequence[Tuple[int, int]]] = None,
     fg_only: Union[bool, str] = "auto",
     fg_stride: int = 1,
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    include_background: bool = False,
     **cwt_kwargs: Any,
 ) -> Union[pd.DataFrame, Tuple[Any, ...]]:
     """
@@ -292,6 +295,8 @@ def process_cwt_image_cellstreams(
                 segments=segments,
                 fg_only=fg_only,
                 fg_stride=fg_stride,
+                device=device,
+                include_background=include_background,
                 **ep_kw,
             )
             if isinstance(res, tuple):
@@ -357,9 +362,6 @@ def process_cwt_image_cellstreams(
     explicit_meta = metadata_arg if metadata_arg is not None else acquisition_metadata
     image = normalize_dims(image, 1, z_policy=z_policy)
 
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
-
     if downsample_by is not None:
         image = downsample(image, downsample_by)
         if masks is not None:
@@ -385,6 +387,10 @@ def process_cwt_image_cellstreams(
 
     sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(int(C_in))}
+
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_cwt_scales
 
@@ -400,7 +406,7 @@ def process_cwt_image_cellstreams(
     if masks is None:
         from ..utils import get_compute_device
         seg_car = int(carrier_channel) if carrier_channel is not None else 0
-        seg_dev = str(get_compute_device(use_gpu=use_gpu))
+        seg_dev = str(device) if device is not None else str(get_compute_device(use_gpu=use_gpu))
         masks, _ = resolve_or_auto_segment_masks(
             image,
             masks=None,
@@ -533,6 +539,7 @@ def process_cwt_image_cellstreams(
             metadata=fg_meta,
             split_at=None,
             segments=resolved_segs if has_split_segs else None,
+            device=device,
             **cwt_exec_kw,
         )
         eval_masks_map: Dict[str, torch.Tensor] = {}
@@ -565,6 +572,7 @@ def process_cwt_image_cellstreams(
             fg_stride=1,
             split_at=None,
             segments=resolved_segs if has_split_segs else None,
+            device=device,
             **cwt_exec_kw,
         )
         eval_masks_map = masks_map
@@ -573,6 +581,21 @@ def process_cwt_image_cellstreams(
         cwt_features["_attrs"]["acquisition"] = acquisition_metadata
 
     carrier_amp_tensor = _resolve_carrier_amp_tensor(cwt_features, carrier_channel, channel_names)
+
+    # Determine active mask IDs across all frames and submasks so background (0) and
+    # absent gap IDs in non-contiguous masks are excluded by default.
+    cwt_present_sets = [
+        np.unique((mt.detach().cpu().numpy() if isinstance(mt, torch.Tensor) else np.asarray(mt)).astype(np.int64, copy=False))
+        for mt in masks_map.values()
+        if mt.numel() > 0
+    ]
+    cwt_all_present = np.unique(np.concatenate(cwt_present_sets)) if cwt_present_sets else np.array([], dtype=np.int64)
+    cwt_active_fg = cwt_all_present[cwt_all_present > 0]
+    active_ids_cwt = (
+        np.unique(np.concatenate([np.array([0], dtype=np.int64), cwt_active_fg]))
+        if include_background
+        else cwt_active_fg
+    )
 
     # Compile results into a tidy/long-form dataframe using vectorized ops
     dfs = []
@@ -671,8 +694,14 @@ def process_cwt_image_cellstreams(
                             fast_cell_summary[c_idx][f"{key}_std"] = temp_std[c_idx, b_idx].item()
 
                 # --- Tidy Long-Form DataFrame Assembly ---
+                sel_cids = active_ids_cwt[active_ids_cwt < num_cells]
+                if sel_cids.size == 0:
+                    continue
+                means_sel = means_np[sel_cids]
+                stds_sel = stds_np[sel_cids]
+
                 cell_ids, bank_indices, frames = np.meshgrid(
-                    np.arange(num_cells),
+                    sel_cids,
                     np.arange(num_banks),
                     np.arange(T_len),
                     indexing="ij",
@@ -690,8 +719,8 @@ def process_cwt_image_cellstreams(
                         "channel": ch_key,
                         "feature": feat_key,
                         "filter_bank": bank_indices.ravel(),
-                        "mean": means_np.ravel(),
-                        "std": stds_np.ravel(),
+                        "mean": means_sel.ravel(),
+                        "std": stds_sel.ravel(),
                     }
                 )
                 if is_multi_mask:

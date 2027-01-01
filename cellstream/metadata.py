@@ -232,6 +232,16 @@ class AcquisitionMetadata:
     dmd_rois: List[Dict[str, Any]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
+    @property
+    def axes(self) -> str:
+        """Read-only shorthand alias for `raw_axes`."""
+        return self.raw_axes
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        """Read-only shorthand alias for `raw_shape`."""
+        return self.raw_shape
+
     def to_dict(self) -> Dict[str, Any]:
         return sanitize_metadata(asdict(self))
 

@@ -11,7 +11,7 @@ carrier_channel = 1
 # Step 1 (Base Case 01): Phase Vocoder FM barcode extraction on Ch1 (MinD) & Ch0 (MinE)
 [[jobs]]
 type = "vocoder"
-d_channel = 1
+carrier_channel = 1
 e_channel = 0
 min_freq_mhz = 10.0
 max_freq_mhz = 85.0
@@ -19,7 +19,7 @@ max_freq_mhz = 85.0
 # Step 2 (Base Case 01): Mask-free iso-frequency domain segmentation & single-cell table
 [[jobs]]
 type = "segment_domains"
-d_channel = 1
+carrier_channel = 1
 e_channel = 0
 
 # Step 3 (Extended Case Study): Custom Python hook for 2D manifold demodulation & aclonal coherence

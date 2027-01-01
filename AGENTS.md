@@ -1,6 +1,6 @@
 # AGENTS.md — `cellstream`
 
-`cellstream` is a PyTorch-accelerated microscopy signal-processing and biophysical oscillation analysis library (`v0.2.0`), built around Zarr-backed composable pipelines and interactive Python/IPython primitives.
+`cellstream` is a PyTorch-accelerated microscopy signal-processing and biophysical oscillation analysis library (`v0.3.0` / `cellstream3`), built around Zarr-backed composable pipelines, canonical `/tables/cells` schemas, and interactive Python/IPython primitives.
 
 ## 1. Core Operating Principles
 

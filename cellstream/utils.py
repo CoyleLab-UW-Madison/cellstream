@@ -460,10 +460,12 @@ def resolve_savgol_window_frames(
 
 
 def savgol_smooth_1d(
-    tensor: torch.Tensor,
-    window_frames: int,
+    tensor: torch.Tensor | np.ndarray | Sequence[Any],
+    window_frames: int | None = None,
     polyorder: int = 2,
     dim: int = -1,
+    *,
+    window_length: int | None = None,
 ) -> torch.Tensor:
     """
     Pure-PyTorch 1D Savitzky-Golay polynomial baseline estimator matching
@@ -471,9 +473,15 @@ def savgol_smooth_1d(
 
     Fits exact local least-squares polynomials of degree `polyorder` right up to both
     segment boundaries (`mode='interp'`), eliminating both DC offset and local slope
-    without reflection-padding cusps.
+    without reflection-padding cusps. Accepts `torch.Tensor`, NumPy arrays, or array-like
+    sequences, and supports SciPy's `window_length=` alias for `window_frames`.
     """
-    x = tensor if tensor.is_floating_point() else tensor.float()
+    if window_frames is None:
+        if window_length is None:
+            raise TypeError("savgol_smooth_1d() missing required argument: 'window_frames' (or 'window_length').")
+        window_frames = window_length
+    t_in = tensor if isinstance(tensor, torch.Tensor) else torch.as_tensor(np.asarray(tensor))
+    x = t_in if t_in.is_floating_point() else t_in.float()
     if x.numel() == 0:
         return x.clone()
 
@@ -538,16 +546,25 @@ def savgol_smooth_1d(
 
 
 def savgol_detrend_1d(
-    tensor: torch.Tensor,
-    window_frames: int,
+    tensor: torch.Tensor | np.ndarray | Sequence[Any],
+    window_frames: int | None = None,
     polyorder: int = 2,
     dim: int = -1,
+    *,
+    window_length: int | None = None,
 ) -> torch.Tensor:
     """
     Subtract a pure-PyTorch 1D Savitzky-Golay slow baseline (`mode='interp'`) along `dim`
     to remove photobleaching and boundary slope cusps while preserving faster oscillations.
+    Accepts `torch.Tensor`, NumPy arrays, or array-like sequences, and supports SciPy's
+    `window_length=` alias for `window_frames`.
     """
-    x = tensor if tensor.is_floating_point() else tensor.float()
+    if window_frames is None:
+        if window_length is None:
+            raise TypeError("savgol_detrend_1d() missing required argument: 'window_frames' (or 'window_length').")
+        window_frames = window_length
+    t_in = tensor if isinstance(tensor, torch.Tensor) else torch.as_tensor(np.asarray(tensor))
+    x = t_in if t_in.is_floating_point() else t_in.float()
     return x - savgol_smooth_1d(x, window_frames=window_frames, polyorder=polyorder, dim=dim)
 
 

@@ -1,4 +1,4 @@
-# cellstream (`0.2.0` / `cellstream2`)
+# cellstream (`0.3.0.dev0` / `cellstream3`)
 
 Fast, PyTorch-accelerated digital signal processing, spectral restoration, and declarative workflows for single-cell and tissue microscopy.
 
@@ -27,7 +27,7 @@ img = cs.load_image("experiment.nd2")
 img = cs.register_wave_safe(img)                             # auto-uses dt_s, keeps metadata
 
 # 2. Sub-bin Phase Vocoder FFT (or classic CUDA batched FFT when vocoder=False)
-df_fft = cs.fft.process_image_cellstreams(img, masks=None, carrier_index=0, min_freq_mhz=10, max_freq_mhz=80, vocoder=True)
+df_fft = cs.fft.process_image_cellstreams(img, masks=None, carrier_channel=0, min_freq_mhz=10, max_freq_mhz=80, vocoder=True)
 
 # 3. Seam-safe stimulus-coupled CWT with Spatial Lock-In (no cross-jump wavelet bleed)
 #    Use `split_at=150` (or `split_at="auto"`) for one movie, or `{"pre": pre, "post": post}` for separate files:
@@ -206,7 +206,7 @@ masks_2d, feat = cs.segment_fm_barcodes(movie_tcyx, carrier_channel=1, dt_s=2.0,
 masks_3d = cs.segment_fm_barcodes(movie_tzcyx, carrier_channel=0, dt_s=2.0, z_policy="keep")
 
 # Or omit `masks` directly in FFT, CWT (including Lock-In), and STFT pipelines
-df, auto_masks = cs.fft.process_image_cellstreams(movie_tcyx, masks=None, carrier_index=1, return_masks=True)
+df, auto_masks = cs.fft.process_image_cellstreams(movie_tcyx, masks=None, carrier_channel=1, return_masks=True)
 ```
 
 Complete runnable scripts and sample data live under `examples/` (`examples/fft/`, `examples/cwt/`, `examples/stft/`, `examples/phase/`, `examples/pixels/`, `examples/spatial/`, `examples/workflows/`, and archived configs in `examples/legacy/`), including [cellstream_fft_example___auto_fm_segmentation.py](examples/fft/cellstream_fft_example___auto_fm_segmentation.py). End-to-end tutorials and biological case studies live under [`TUTORIALS/base_cases/`](TUTORIALS/base_cases/) and [`TUTORIALS/case_studies/`](TUTORIALS/case_studies/).

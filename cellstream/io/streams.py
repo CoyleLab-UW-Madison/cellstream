@@ -46,6 +46,11 @@ class MemoryPlan:
     recommended_mode: str  # "in_memory_chunked", "ring_buffer", "t_chunked_zarr"
     staging_dir: str
 
+    @property
+    def mode(self) -> str:
+        """Read-only shorthand alias for `recommended_mode`."""
+        return self.recommended_mode
+
 
 def _get_memory_stats() -> Tuple[int, int, int]:
     """Return `(available_ram_bytes, available_vram_bytes, shm_free_bytes)`."""

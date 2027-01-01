@@ -51,26 +51,31 @@ def query_stft_block(
     win_length: int | None = None,
     hop_length: int = 1,
     freq_unit: str = "hz",
+    device: str | torch.device | None = None,
     **torch_stft_kwargs: Any,
 ) -> dict[int, dict[str, torch.Tensor]]:
     """
     Compute Hann-windowed STFT spectrograms on an `(N_pixels, C, T)` pixel batch and
     extract carrier-locked amplitude, normalized amplitude, spectral SNR `z_score`,
     phase (`[-pi, pi]` rad), cross-channel phase difference (`[0, 2*pi)` rad),
-    Cartesian lock-in projections, and dominant frequency (`Hz` or `mHz`) across
-    `num_filter_banks`.
+    Cartesian lock-in projections, and dominant frequency (`freq` in `Hz`/`mHz`,
+    `freq_mhz` always in `mHz`) across `num_filter_banks`.
 
     Returns
     -------
     dict[int, dict[str, torch.Tensor]]
         Mapping `{channel_idx: {feature_name: tensor_of_shape_(N_pixels, num_filter_banks, T_out)}}`.
     """
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
-
     hop_len = max(1, int(hop_length))
     BATCH_SIZE, C, T = data.shape
-    target_device = get_compute_device(use_gpu=True) if use_gpu else data.device
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(C)}
+    target_device = (
+        torch.device(device)
+        if device is not None
+        else (get_compute_device(use_gpu=True) if use_gpu else data.device)
+    )
 
     raw_window = torch_stft_kwargs.pop("window", None)
     phase_mode = str(torch_stft_kwargs.pop("phase_mode", "dual_phase")).strip().lower()
@@ -326,6 +331,16 @@ def query_stft_block(
                     results[channel]["freq"] = ch_carrier_freq_converted[:, :num_filter_banks, :].cpu()
                 else:
                     results[channel]["freq"] = ch_carrier_freq[:, :num_filter_banks, :].cpu() + min_bin
+            if "freq_mhz" in returns:
+                if sampling is not None:
+                    f_mhz_t = (
+                        ch_carrier_freq_converted
+                        if str(freq_unit).lower() == "mhz"
+                        else (ch_carrier_freq_converted * 1000.0)
+                    )
+                    results[channel]["freq_mhz"] = f_mhz_t[:, :num_filter_banks, :].cpu()
+                else:
+                    results[channel]["freq_mhz"] = ch_carrier_freq[:, :num_filter_banks, :].cpu() + min_bin
 
         del Twx_sub, psum, fmean, fstd
 
@@ -406,6 +421,7 @@ def generate_stft_image_cellstreams(
     hop_length: int = 1,
     detrend_window: int | None = None,
     freq_unit: str = "hz",
+    device: str | torch.device | None = None,
     **torch_stft_kwargs: Any,
 ) -> dict[Any, Any]:
     """
@@ -450,9 +466,7 @@ def generate_stft_image_cellstreams(
     explicit_delays = torch_stft_kwargs.pop("channel_delays_s", None)
     lock_in_smooth_px = max(0.0, float(torch_stft_kwargs.pop("lock_in_smooth_px", 0.0) or 0.0))
     hop_len = max(1, int(hop_length))
-
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
+    use_gpu_eff = (torch.device(device).type in ("cuda", "mps")) if device is not None else bool(use_gpu)
 
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
@@ -490,6 +504,10 @@ def generate_stft_image_cellstreams(
         resolved_meta.sizes["C"] = int(src.shape[1])
         resolved_meta.sizes["Y"] = int(src.shape[2])
         resolved_meta.sizes["X"] = int(src.shape[3])
+
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(int(src.shape[1]))}
 
     # Translate physical frequency bounds (mHz) into discrete STFT bin indices for window length n_fft
     if min_freq_mhz is not None or max_freq_mhz is not None:
@@ -562,7 +580,7 @@ def generate_stft_image_cellstreams(
     if blocks == "auto":
         n_blocks = _infer_blocks(
             src.shape,
-            use_gpu=use_gpu,
+            use_gpu=use_gpu_eff,
             channel_outputs=channel_outputs,
             n_fft=n_fft,
             hop_length=hop_len,
@@ -639,12 +657,13 @@ def generate_stft_image_cellstreams(
             normalize_amplitudes=normalize_amplitudes,
             carrier_channel=carrier_channel,
             channel_outputs=exec_channel_outputs,
-            use_gpu=use_gpu,
+            use_gpu=use_gpu_eff,
             bank_method=bank_method,
             sampling=sampling,
             n_fft=n_fft,
             hop_length=hop_len,
             freq_unit=freq_unit,
+            device=device,
             **torch_stft_kwargs,
         )
         for c in exec_channel_outputs:

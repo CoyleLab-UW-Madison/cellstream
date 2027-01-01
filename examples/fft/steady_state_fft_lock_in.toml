@@ -10,7 +10,7 @@
 #   - `<stem>.zarr`              (compact Zarr with FM masks, full-field lock_in / lock_in_x /
 #                                 lock_in_y / lock_in_phase / lock_in_z maps, and /tables/*)
 #   - `<stem>_fm_masks.tif`      (auto-segmented oscillating cell masks)
-#   - `<stem>_fft_cells.parquet` (single-cell Carrier-Weighted In-Phase Lock-In table)
+#   - `<stem>_cells.parquet`     (single-cell Carrier-Weighted In-Phase Lock-In table)
 
 [defaults]
 images = "../images"

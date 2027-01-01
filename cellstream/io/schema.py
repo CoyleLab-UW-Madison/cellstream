@@ -523,7 +523,14 @@ def canonicalize_cell_table(
         canon_ch = ch_rename_map.get(orig_ch, orig_ch)
         new_col = f"{canon_ch}_{fam}_sd{mask_sfx}" if is_sd else f"{canon_ch}_{fam}{mask_sfx}"
         if new_col not in per_ch_data:
-            per_ch_data[new_col] = df[col].to_numpy()
+            vals_arr = df[col].to_numpy()
+            if not is_sd and fam in ("phase_rad", "lock_in_phase_rad"):
+                v_f = np.asarray(vals_arr, dtype=np.float64)
+                wrapped = np.where(np.isfinite(v_f), np.arctan2(np.sin(v_f), np.cos(v_f)), v_f)
+                vals_arr = wrapped.astype(
+                    np.float32 if np.issubdtype(np.asarray(vals_arr).dtype, np.floating) else np.float64
+                )
+            per_ch_data[new_col] = vals_arr
 
     # Ensure canonical `{ch}_lock_in_coupling_pct` exists whenever `{ch}_lock_in` is present
     car_amp_key = f"{car_ch_name}_amp"

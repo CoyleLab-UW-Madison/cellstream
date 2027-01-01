@@ -262,6 +262,7 @@ def create_dataframe(
     masks_filename: str | None = None,
     *,
     include_background: bool = False,
+    valid_ids: Sequence[int] | np.ndarray | None = None,
 ) -> pd.DataFrame:
     """
     Convert per-cell tensor summaries from `extract_single_cell_data` into a wide-form
@@ -274,6 +275,10 @@ def create_dataframe(
         If `False` (default), excludes background label `cell_id == 0` so single-cell
         tables contain foreground cells (`cell_id >= 1`) only. Set `True` to include
         row `0` for background diagnostics.
+    valid_ids : sequence of int or ndarray, optional
+        Optional sorted label IDs actually present in the segmentation mask(s). When
+        supplied, absent gap IDs in non-contiguous masks (e.g. hand-edited or area-filtered
+        masks) are omitted rather than emitted as phantom zero-pixel rows.
     """
     first_mask_key = next(iter(results))
     first_stat_key = next(iter(results[first_mask_key]))
@@ -283,9 +288,21 @@ def create_dataframe(
         num_channels = results[first_mask_key][first_stat_key].shape[0]
         channel_names = [f"Channel {i}" for i in range(num_channels)]
 
-    row_slice = slice(0, num_cells) if include_background else slice(1, num_cells)
+    if valid_ids is not None:
+        id_arr = np.asarray(valid_ids, dtype=np.int64).ravel()
+        min_id = 0 if include_background else 1
+        id_arr = id_arr[(id_arr >= min_id) & (id_arr < num_cells)]
+        if include_background and num_cells > 0 and (id_arr.size == 0 or int(id_arr[0]) != 0):
+            id_arr = np.concatenate([np.array([0], dtype=np.int64), id_arr])
+        id_arr = np.unique(id_arr)
+        row_idx: Any = torch.as_tensor(id_arr, dtype=torch.long)
+        cell_id_col = id_arr
+    else:
+        row_idx = slice(0, num_cells) if include_background else slice(1, num_cells)
+        cell_id_col = torch.arange(num_cells)[row_idx].detach().cpu().numpy()
+
     df_data: dict[str, Any] = {
-        "cell_id": torch.arange(num_cells)[row_slice].detach().cpu().numpy(),
+        "cell_id": cell_id_col,
         "image_filename": image_filename,
         "mask_filename": masks_filename,
     }
@@ -299,7 +316,8 @@ def create_dataframe(
             stat_suffix = "_sd" if is_sd else "_mean"
             for ch_idx, ch_name in enumerate(channel_names):
                 colname = f"{ch_name}_{base}{stat_suffix}{suffix}"
-                df_data[colname] = tensor[ch_idx, row_slice].detach().cpu().numpy()
+                sel = tensor[ch_idx, row_idx.to(tensor.device) if isinstance(row_idx, torch.Tensor) else row_idx]
+                df_data[colname] = sel.detach().cpu().numpy()
 
     return pd.DataFrame(df_data)
 

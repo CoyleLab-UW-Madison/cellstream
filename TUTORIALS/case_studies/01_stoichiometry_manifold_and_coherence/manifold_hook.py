@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from cellstream.io import load_dataframe_safely, open_pipeline_zarr
+from cellstream.io import open_pipeline_zarr, read_cell_table, resolve_column_alias
 from cellstream.manifolds import apply_manifold_demodulation, fit_reference_manifold
 from cellstream.workflows.stemcell_manifold import compute_spatial_coherence_and_geometry
 
@@ -47,22 +47,24 @@ def attach_manifold_and_coherence(
     if masks_2d.ndim == 3:
         masks_2d = masks_2d[0]
 
-    tbl_hint = root.attrs.get("cells_table")
-    df_path = Path(str(tbl_hint)) if tbl_hint else (out_dir / f"{stem}_cells.parquet")
-    df = load_dataframe_safely(df_path)
+    df = read_cell_table(root, fallback_dir=out_dir, stem=stem)
+    if df is None or df.empty:
+        raise FileNotFoundError(f"No single-cell table found in {store_path} or {out_dir}")
 
-    if "z_score_mean" in df.columns:
-        osc = df[df["z_score_mean"] >= float(z_min)].copy()
+    z_col = resolve_column_alias(df, "carrier_z_score")
+    if z_col is not None:
+        osc = df[df[z_col] >= float(z_min)].copy()
         if len(osc) < 5:
             osc = df.copy()
     else:
         osc = df.copy()
 
+    freq_col = resolve_column_alias(osc, "carrier_freq_mhz", raise_on_missing=True)
     manifold = fit_reference_manifold(
         osc,
         x_col="D_mean",
         y_col="E_mean",
-        target_col="freq_mhz_mean",
+        target_col=freq_col,
         bins=16,
         smooth_sigma=1.2,
     )
@@ -72,7 +74,7 @@ def attach_manifold_and_coherence(
         masks=masks_2d,
         pixel_um=float(pixel_um),
         radius_um=float(radius_um),
-        freq_col="freq_mhz_mean",
+        freq_col=freq_col,
         stoich_col="log2_ED",
         min_stoich_diff=float(min_stoich_diff),
     )
@@ -86,7 +88,7 @@ def attach_manifold_and_coherence(
 
     axes[0].scatter(
         enriched["log2_ED"],
-        enriched["freq_mhz_mean"],
+        enriched[freq_col],
         c=enriched["dF_manifold"],
         cmap="coolwarm",
         s=36,

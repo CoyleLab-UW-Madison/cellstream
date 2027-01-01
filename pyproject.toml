@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cellstream"
-version = "0.2.0"
+version = "0.3.0.dev0"
 description = "PyTorch-accelerated digital signal processing, 3D/5D spectral restoration, and declarative workflows for single-cell and tissue microscopy"
 authors = [{ name = "Coyle Lab @ UW-Madison" }]
 readme = "README.md"

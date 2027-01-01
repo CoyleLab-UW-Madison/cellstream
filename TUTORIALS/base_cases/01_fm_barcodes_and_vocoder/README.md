@@ -64,7 +64,7 @@ You can assemble this workflow manually inside `napari-cellstream` and export a 
 
 ## Expected Outputs
 
-- `./outputs/fm_barcodes/example_timeseries_mini_0.zarr`: Compact Zarr store (`~6.9 MB`, timeseries omitted) containing `fft/raw_timeseries/*` maps, auto-segmented `masks`, `cell_traces`, and embedded `tables/fft_cells`.
+- `./outputs/fm_barcodes/example_timeseries_mini_0.zarr`: Compact Zarr store (`~6.9 MB`, timeseries omitted) containing `fft/raw_timeseries/*` maps, auto-segmented `masks`, `cell_traces`, and embedded `tables/cells`.
 - `./outputs/fm_barcodes/example_timeseries_mini_0_fm_masks.tif`: 2D integer label mask of iso-frequency oscillatory domains.
-- `./outputs/fm_barcodes/example_timeseries_mini_0_fft_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell frequency, CFAR Z-score, amplitude, and Spatial Lock-In summary table.
+- `./outputs/fm_barcodes/example_timeseries_mini_0_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell frequency, CFAR Z-score, amplitude, and Spatial Lock-In summary table.
 - `./outputs/tutorial_01_fm_barcodes_diagnostic.png`: 3-panel summary figure from `run_tutorial_01.py`.

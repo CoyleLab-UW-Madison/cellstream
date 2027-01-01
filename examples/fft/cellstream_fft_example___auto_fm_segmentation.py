@@ -49,7 +49,7 @@ def main(save_path: str | None = None, show: bool = True) -> None:
     df, auto_masks = cellstream.fft.process_image_cellstreams(
         img,
         masks=None,
-        carrier_index=1,
+        carrier_channel=1,
         cutoff_frequency_bin=6,
         channel_names=["minE", "minD"],
         peak_method="normalized_amplitude",
@@ -60,9 +60,9 @@ def main(save_path: str | None = None, show: bool = True) -> None:
     )
 
     cells = df[df["cell_id"] > 0]
-    freq_col = "minD_argmaxes_mean___thresh_queried_normalized_amplitude_at_0.02"
-    lvl_d = "minD_levels_mean___thresh_queried_normalized_amplitude_at_0.02"
-    lvl_e = "minE_levels_mean___thresh_queried_normalized_amplitude_at_0.02"
+    freq_col = "minD_argmax_bin___thresh_queried_normalized_amplitude_at_0.02"
+    lvl_d = "minD_mean_adu___thresh_queried_normalized_amplitude_at_0.02"
+    lvl_e = "minE_mean_adu___thresh_queried_normalized_amplitude_at_0.02"
 
     # Build RGB FM barcode visualization (hue = dominant frequency, brightness = spectral SNR)
     f_map = np.asarray(feat["freq_mhz"], dtype=np.float32)

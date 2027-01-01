@@ -71,6 +71,6 @@ You can assemble this workflow manually inside `napari-cellstream` and export a 
 
 ## Expected Outputs
 
-- `./outputs/dual_phase_unmix/front_seat_pka_2ch.zarr` and `back_seat_pka_3ch.zarr`: Compact Zarr stores (`~4.9 MB` and `~7.3 MB`, timeseries omitted) containing `fft/*`, `dual_phase/seat_1`, `dual_phase/seat_2`, `dual_phase/vif`, `masks`, `cell_traces`, and embedded `tables/fft_cells`.
-- `./outputs/dual_phase_unmix/*_fft_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell tables with `seat_1_amp`, `seat_2_amp`, `seat_1_dff_pct`, `seat_2_dff_pct`, `seat_2_theta_deg`, and `vif`.
+- `./outputs/dual_phase_unmix/front_seat_pka_2ch.zarr` and `back_seat_pka_3ch.zarr`: Compact Zarr stores (`~4.9 MB` and `~7.3 MB`, timeseries omitted) containing `fft/*`, `dual_phase/seat_1`, `dual_phase/seat_2`, `dual_phase/vif`, `masks`, `cell_traces`, and embedded `tables/cells`.
+- `./outputs/dual_phase_unmix/*_cells.parquet` (or `.csv` fallback if `pyarrow` is absent): Single-cell tables with `seat_1_amp`, `seat_2_amp`, `seat_1_dff_pct`, `seat_2_dff_pct`, `seat_2_angle_deg`, and `vif`.
 - `./outputs/tutorial_03_dual_phase_diagnostic.png`: 2-panel comparison of raw Lock-In `(X, Y)` tilted rays vs orthogonalized `(seat_1, seat_2)` coordinates from `run_tutorial_03.py`.

@@ -318,8 +318,8 @@ def save_diagnostic_figure(
         zorder=5,
     )
 
-    f_ph_med = float(np.rad2deg(f_osc["PKA_GFP_475_lock_in_phase_mean"].median()))
-    b_ph_med = float(np.rad2deg(b_osc["PKA_GFP_475_lock_in_phase_mean"].median()))
+    f_ph_med = float(np.rad2deg(f_osc["PKA_GFP_475_lock_in_phase_rad"].median()))
+    b_ph_med = float(np.rad2deg(b_osc["PKA_GFP_475_lock_in_phase_rad"].median()))
     b_x_med = float(b_osc["lock_in_x_dff_pct"].median())
     ax_a.text(
         0.97,

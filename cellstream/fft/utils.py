@@ -764,7 +764,8 @@ def query_fft_features(
             logger.warning(f"{requested} not in features and no amplitude map available to locate frequency peak.")
             return {}
         peak_method = fallback
-        logger.warning(f"{requested} not in features; defaulting to {peak_method}...")
+        if not vocoder:
+            logger.warning(f"{requested} not in features; defaulting to {peak_method}...")
 
     src_attrs = fft_features.get("_attrs") if isinstance(fft_features.get("_attrs"), dict) else {}
     resolved_meta = extract_metadata(

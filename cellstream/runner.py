@@ -576,7 +576,14 @@ def run_job(
         table = Table(show_header=True, header_style="bold magenta", box=None)
         table.add_column("Parameter")
         table.add_column("Value")
+        hide_aliases: Set[str] = set()
+        if "carrier_channel" in fn_kwargs:
+            hide_aliases.update({"carrier_index", "d_channel", "filter_channel"})
+        if "lock_in" in fn_kwargs:
+            hide_aliases.update({"return_lock_in", "carrier_lock_outputs"})
         for k, v in fn_kwargs.items():
+            if k in hide_aliases:
+                continue
             table.add_row(str(k), str(v))
         console.print(table)
         if chain_output_path:

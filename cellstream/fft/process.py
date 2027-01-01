@@ -487,13 +487,58 @@ def process_image_cellstreams(
     )
 
     logger.info("making dataframe...")
+    # Determine active mask IDs and vectorized O(H*W) geometry (`area_px`, `centroid_y`, `centroid_x`)
+    # so non-contiguous / area-filtered masks never emit phantom zero-pixel rows.
+    primary_mask_geom = masks_dict.get("all", next(iter(masks_dict.values())))
+    m_geom_np = (
+        primary_mask_geom.detach().cpu().numpy()
+        if isinstance(primary_mask_geom, torch.Tensor)
+        else np.asarray(primary_mask_geom)
+    )
+    while m_geom_np.ndim > 2:
+        m_geom_np = m_geom_np.max(axis=0)
+    m_geom_np = m_geom_np.astype(np.int64, copy=False)
+
+    active_id_sets = [np.unique(m_geom_np)]
+    for mk_k, mk_v in masks_dict.items():
+        if mk_v is primary_mask_geom:
+            continue
+        arr_k = mk_v.detach().cpu().numpy() if isinstance(mk_v, torch.Tensor) else np.asarray(mk_v)
+        active_id_sets.append(np.unique(arr_k.astype(np.int64, copy=False)))
+    all_present_ids = np.unique(np.concatenate(active_id_sets)) if active_id_sets else np.array([], dtype=np.int64)
+    active_fg_ids = all_present_ids[all_present_ids > 0]
+    valid_ids_arg = (
+        np.unique(np.concatenate([np.array([0], dtype=np.int64), active_fg_ids]))
+        if include_background
+        else active_fg_ids
+    )
+
     df_raw = create_dataframe(
         results,
         channel_names,
         image_filename,
         masks_filename,
         include_background=include_background,
+        valid_ids=valid_ids_arg,
     )
+    max_cid_geom = max(
+        int(m_geom_np.max()) if m_geom_np.size > 0 else 0,
+        int(df_raw["cell_id"].max()) if len(df_raw) > 0 else 0,
+    )
+    flat_m_g = m_geom_np.ravel()
+    yy_g = np.repeat(np.arange(m_geom_np.shape[0], dtype=np.float64), m_geom_np.shape[1])
+    xx_g = np.tile(np.arange(m_geom_np.shape[1], dtype=np.float64), m_geom_np.shape[0])
+    cnt_g = np.bincount(flat_m_g, minlength=max_cid_geom + 1)
+    sy_g = np.bincount(flat_m_g, weights=yy_g, minlength=max_cid_geom + 1)
+    sx_g = np.bincount(flat_m_g, weights=xx_g, minlength=max_cid_geom + 1)
+    cids_g = df_raw["cell_id"].astype(int).to_numpy()
+    areas_g = cnt_g[cids_g].astype(int)
+    cys_g = np.where(areas_g > 0, sy_g[cids_g] / np.maximum(areas_g, 1), np.nan)
+    cxs_g = np.where(areas_g > 0, sx_g[cids_g] / np.maximum(areas_g, 1), np.nan)
+    df_raw.insert(1, "area_px", areas_g)
+    df_raw.insert(2, "centroid_y", cys_g)
+    df_raw.insert(3, "centroid_x", cxs_g)
+
     df = canonicalize_cell_table(
         df_raw,
         channel_names=channel_names,
@@ -1112,23 +1157,27 @@ def extract_fft_cell_table_from_store(
     n_ch_eff = int(n_ch) if n_ch is not None else (len(ch_names_cfg) if ch_names_cfg else 0)
     san_ch_names = sanitize_channel_names(ch_names_cfg, n_ch_eff) if n_ch_eff > 0 else None
 
-    df_cells_raw = create_dataframe(
-        sc_res,
-        san_ch_names,
-        image_filename=stem_z,
-        masks_filename="masks",
-        include_background=False,
-    )
-    df_cells_raw = df_cells_raw.reset_index(drop=True)
-    # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`)
+    # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`) & active-label filtering
+    # so non-contiguous / area-filtered masks never emit phantom `area_px == 0` rows.
     m_np = masks_2d.detach().cpu().numpy().astype(np.int64, copy=False)
-    max_cid = max(int(m_np.max()), int(df_cells_raw["cell_id"].max()) if len(df_cells_raw) else 0)
+    max_cid = int(m_np.max()) if m_np.size > 0 else 0
     flat_m = m_np.ravel()
     yy_flat = np.repeat(np.arange(m_np.shape[0], dtype=np.float64), m_np.shape[1])
     xx_flat = np.tile(np.arange(m_np.shape[1], dtype=np.float64), m_np.shape[0])
     cnt_all = np.bincount(flat_m, minlength=max_cid + 1)
     sy_all = np.bincount(flat_m, weights=yy_flat, minlength=max_cid + 1)
     sx_all = np.bincount(flat_m, weights=xx_flat, minlength=max_cid + 1)
+    active_fg_ids = np.flatnonzero(cnt_all[1:]) + 1
+
+    df_cells_raw = create_dataframe(
+        sc_res,
+        san_ch_names,
+        image_filename=stem_z,
+        masks_filename="masks",
+        include_background=False,
+        valid_ids=active_fg_ids,
+    )
+    df_cells_raw = df_cells_raw.reset_index(drop=True)
     cids_arr = df_cells_raw["cell_id"].astype(int).to_numpy()
     areas = cnt_all[cids_arr].astype(int)
     cys = np.where(areas > 0, sy_all[cids_arr] / np.maximum(areas, 1), np.nan)

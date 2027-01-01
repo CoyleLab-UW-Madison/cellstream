@@ -58,6 +58,9 @@ def process_stft_image_cellstreams(
     sampling: Mapping[str, Any] | None = None,
     image_filename: str | None = None,
     masks_filename: str | None = None,
+    *,
+    device: str | Any | None = None,
+    include_background: bool = False,
     **torch_stft_kwargs: Any,
 ) -> pd.DataFrame | tuple[Any, ...]:
     """
@@ -119,6 +122,8 @@ def process_stft_image_cellstreams(
                 sampling=sampling,
                 image_filename=image_filename or str(ep_name),
                 masks_filename=masks_filename,
+                device=device,
+                include_background=include_background,
                 **ep_kw,
             )
             if isinstance(res, tuple):
@@ -211,6 +216,10 @@ def process_stft_image_cellstreams(
 
     sampling = sampling_from_metadata(resolved_meta, T, dt_s=dt_s_arg, sampling=sampling)
 
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(int(C_in))}
+
     # Convert physical frequency band limits (mHz) into discrete STFT bin indices for window length n_fft
     if (min_freq_mhz is not None or max_freq_mhz is not None) and sampling is not None:
         from ..metadata import freq_mhz_to_fft_bins
@@ -232,7 +241,7 @@ def process_stft_image_cellstreams(
         from ..utils import get_compute_device
 
         seg_car = int(carrier_channel) if carrier_channel is not None else 0
-        seg_dev = str(get_compute_device(use_gpu=use_gpu))
+        seg_dev = str(device) if device is not None else str(get_compute_device(use_gpu=use_gpu))
         masks, _ = resolve_or_auto_segment_masks(
             image,
             masks=None,
@@ -289,12 +298,37 @@ def process_stft_image_cellstreams(
         channel_outputs=exec_co,
         sampling=sampling,
         metadata=resolved_meta,
+        device=device,
         **torch_stft_kwargs,
     )
     if acquisition_metadata is not None and isinstance(stft_features.get("_attrs"), dict):
         stft_features["_attrs"]["acquisition"] = acquisition_metadata
 
     carrier_amp_tensor = _resolve_carrier_amp_tensor(stft_features, carrier_channel, resolved_ch_names)
+
+    # Align 3D tracked masks `(T, Y, X)` to STFT window center frames (`k * hop_length`) when `hop_length > 1`
+    stft_attrs = stft_features.get("_attrs") or {}
+    t_out_stft = int(stft_attrs.get("output_T") or 0)
+    hop_eff = max(1, int(stft_attrs.get("hop_length") or torch_stft_kwargs.get("hop_length", 1)))
+    masks_for_extract = masks
+    if t_out_stft > 0 and hasattr(masks, "ndim") and int(masks.ndim) == 3 and int(masks.shape[0]) != t_out_stft:
+        center_idx = np.clip(np.arange(t_out_stft, dtype=np.int64) * hop_eff, 0, int(masks.shape[0]) - 1)
+        masks_for_extract = masks[center_idx]
+
+    # Determine active mask IDs across all frames (2D or 3D tracked masks) so background (0) and
+    # absent gap IDs in non-contiguous masks are excluded by default.
+    m_all_np = (
+        masks_for_extract.detach().cpu().numpy()
+        if hasattr(masks_for_extract, "detach")
+        else np.asarray(masks_for_extract)
+    )
+    present_ids = np.unique(m_all_np.astype(np.int64, copy=False))
+    active_fg_ids = present_ids[present_ids > 0]
+    active_ids_stft = (
+        np.unique(np.concatenate([np.array([0], dtype=np.int64), active_fg_ids]))
+        if include_background
+        else active_fg_ids
+    )
 
     # Aggregate pixelwise STFT feature movies into tidy single-cell trajectories
     dfs = []
@@ -310,7 +344,7 @@ def process_stft_image_cellstreams(
         skip_set = temp_added.get(ch_idx_lookup, set())
         extracted_ch = _extract_cwt_feature_trajectories_for_channel(
             features_dict,
-            masks,
+            masks_for_extract,
             carrier_amp=carrier_amp_tensor,
             skip_keys=skip_set,
             phase_mode=phase_mode_val,
@@ -323,9 +357,14 @@ def process_stft_image_cellstreams(
             stds_np = stds.detach().cpu().numpy()
 
             num_cells, num_banks, T_len = means_np.shape
+            sel_cids = active_ids_stft[active_ids_stft < num_cells]
+            if sel_cids.size == 0:
+                continue
+            means_sel = means_np[sel_cids]
+            stds_sel = stds_np[sel_cids]
 
             cell_ids, bank_indices, frames = np.meshgrid(
-                np.arange(num_cells),
+                sel_cids,
                 np.arange(num_banks),
                 np.arange(T_len),
                 indexing="ij",
@@ -342,8 +381,8 @@ def process_stft_image_cellstreams(
                 "channel": ch_key,
                 "feature": feat_key,
                 "filter_bank": bank_indices.ravel(),
-                "mean": means_np.ravel(),
-                "std": stds_np.ravel(),
+                "mean": means_sel.ravel(),
+                "std": stds_sel.ravel(),
             })
             df_part = pd.DataFrame(df_cols)
             if image_filename is not None:

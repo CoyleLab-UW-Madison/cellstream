@@ -67,6 +67,7 @@ def query_cwt_block(
     detrend_window: Optional[int] = None,
     detrend_window_s: Optional[Union[float, str]] = None,
     savgol_polyorder: int = 2,
+    device: Optional[Union[str, torch.device]] = None,
     **cwt_kwargs: Any,
 ) -> Dict[int, Dict[str, torch.Tensor]]:
     """
@@ -111,11 +112,11 @@ def query_cwt_block(
     """
     cwt_kwargs.pop("show_progress", None)
 
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
-
     # Prepare shapes
     BATCH_SIZE, C, T = data.shape
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(C)}
     if fg_mask is not None:
         fg_t = fg_mask if isinstance(fg_mask, torch.Tensor) else torch.as_tensor(np.asarray(fg_mask))
         fg_bool = (fg_t.reshape(-1) > 0).cpu()
@@ -130,7 +131,7 @@ def query_cwt_block(
                 for ch_k, outs_k in channel_outputs.items():
                     if 0 <= int(ch_k) < C:
                         for fk in outs_k:
-                            dt_out = torch.long if (fk == "freq" and sampling is None) else torch.float32
+                            dt_out = torch.long if (fk in ("freq", "freq_mhz") and sampling is None) else torch.float32
                             masked_results[int(ch_k)][fk] = torch.zeros(
                                 (BATCH_SIZE, num_filter_banks, T), dtype=dt_out
                             )
@@ -154,6 +155,7 @@ def query_cwt_block(
                 detrend_window=detrend_window,
                 detrend_window_s=detrend_window_s,
                 savgol_polyorder=savgol_polyorder,
+                device=device,
                 **cwt_kwargs,
             )
             for ch_k, ch_d in sub_res.items():
@@ -163,7 +165,11 @@ def query_cwt_block(
                     masked_results.setdefault(ch_k, {})[fk] = buf
             return masked_results
 
-    target_device = _select_cwt_device(bool(use_gpu), data.device)
+    target_device = (
+        torch.device(device)
+        if device is not None
+        else _select_cwt_device(bool(use_gpu), data.device)
+    )
     detrend_mode = str(detrend).strip().lower() if detrend is not None else "none"
     if detrend_mode not in ("none", "", "false", "mean", "linear", "savgol"):
         raise ValueError(
@@ -464,6 +470,16 @@ def query_cwt_block(
                     results[channel]["freq"] = ch_carrier_freq_converted[:, :num_filter_banks, :].cpu()
                 else:
                     results[channel]["freq"] = ch_carrier_freq[:, :num_filter_banks, :].cpu() + scale_offset
+            if "freq_mhz" in returns:
+                if sampling is not None:
+                    f_mhz_t = (
+                        ch_carrier_freq_converted
+                        if str(freq_unit).lower() == "mhz"
+                        else (ch_carrier_freq_converted * 1000.0)
+                    )
+                    results[channel]["freq_mhz"] = f_mhz_t[:, :num_filter_banks, :].cpu()
+                else:
+                    results[channel]["freq_mhz"] = ch_carrier_freq[:, :num_filter_banks, :].cpu() + scale_offset
 
         del twx_sub, psum, fmean, fstd
 
@@ -609,6 +625,7 @@ def generate_cwt_image_cellstreams(
     freq_unit: str = "hz",
     split_at: Optional[Union[str, int, Sequence[int]]] = None,
     segments: Optional[Sequence[Tuple[int, int]]] = None,
+    device: Optional[Union[str, torch.device]] = None,
     **cwt_kwargs: Any,
 ) -> Dict[Union[int, str], Any]:
     """
@@ -678,9 +695,7 @@ def generate_cwt_image_cellstreams(
     precomputed_norm_stats = cwt_kwargs.pop("_precomputed_norm_stats", None)
     disable_tqdm = rich_progress is not None
     t_stride = max(1, int(temporal_stride))
-
-    if channel_outputs is None:
-        channel_outputs = {0: ["amp", "freq", "phase"]}
+    use_gpu_eff = (torch.device(device).type in ("cuda", "mps")) if device is not None else bool(use_gpu)
 
     if downsample_by is not None and 0.999 <= float(downsample_by) <= 1.001:
         downsample_by = None
@@ -743,6 +758,10 @@ def generate_cwt_image_cellstreams(
         resolved_meta.sizes["C"] = int(src.shape[1])
         resolved_meta.sizes["Y"] = int(src.shape[2])
         resolved_meta.sizes["X"] = int(src.shape[3])
+
+    if channel_outputs is None:
+        freq_tok = "freq_mhz" if sampling is not None else "freq"
+        channel_outputs = {c: ["amp", freq_tok, "phase"] for c in range(int(src.shape[1]))}
 
     # Seam-safe piecewise CWT across `split_at` / `segments`: evaluate each clean pre/post
     # interval independently so wavelet tails never bleed across drug-addition or stimulus seams.
@@ -838,7 +857,7 @@ def generate_cwt_image_cellstreams(
                 num_filter_banks=num_filter_banks,
                 normalize_amplitudes=normalize_amplitudes,
                 blocks=blocks,
-                use_gpu=use_gpu,
+                use_gpu=use_gpu_eff,
                 bank_method=bank_method,
                 downsample_by=None,
                 normalize_histogram=normalize_histogram,
@@ -859,6 +878,7 @@ def generate_cwt_image_cellstreams(
                 split_at=None,
                 segments=None,
                 metadata=seg_meta,
+                device=device,
                 **seg_kw,
             )
             for ck, ch_d in stitched.items():
@@ -1107,7 +1127,7 @@ def generate_cwt_image_cellstreams(
             normalize_amplitudes=normalize_amplitudes,
             carrier_channel=carrier_channel,
             channel_outputs=exec_channel_outputs,
-            use_gpu=use_gpu,
+            use_gpu=use_gpu_eff,
             bank_method=bank_method,
             sampling=sampling,
             freqs_lookup=freqs_lookup,
@@ -1116,6 +1136,7 @@ def generate_cwt_image_cellstreams(
             detrend_window=savgol_win_frames if block_detrend_arg == "savgol" else detrend_window,
             detrend_window_s=detrend_window_s,
             savgol_polyorder=savgol_polyorder,
+            device=device,
             **block_cwt_kw,
         )
         # Fill in preallocated tensors

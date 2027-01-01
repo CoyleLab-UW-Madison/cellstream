@@ -53,9 +53,9 @@ A 1-page map of how `cellstream` and `napari-cellstream` are organized, the phys
 | :--- | :--- |
 | **2D Time-Series** | `(T, C, Y, X)` (`float32` for DSP; `CellStreamTensor` preserves `AcquisitionMetadata` across slicing/downsampling) |
 | **3D Volumetric Time-Series** | `(T, Z, C, Y, X)` — preserve with `z_policy = "keep"` or reduce via `"max"` / `"spectral_3d"` |
-| **Time & Frequency** | `dt_s` in seconds, `fs_hz = 1 / dt_s`, oscillation frequencies in **`mHz`** (`freq_mhz`) |
-| **Phase & Circular Stats** | Radians (`*_phase_rad`, `*_lock_in_phase_rad`) averaged on the unit circle `atan2(mean(sin), mean(cos))` |
-| **Segmentation Masks** | Integer labels with `0` = background and `>= 1` = foreground cells. `extract_single_cell_data` returns `0..max_label` tensors; DataFrames (`create_dataframe`, `process_image_cellstreams`, `/tables/cells`) exclude background (`include_background=False`) by default |
+| **Time & Frequency** | `dt_s` in seconds, `fs_hz = 1 / dt_s`, oscillation frequencies in **`mHz`** (`freq_mhz` in FFT/Vocoder tables and default CWT/STFT outputs; explicit `"freq"` in CWT/STFT honors `freq_unit`, default `"hz"`) |
+| **Phase & Circular Stats** | Canonical `*_phase_rad` and `*_lock_in_phase_rad` wrapped consistently to signed **`[-π, π]`** radians, averaged on the unit circle `atan2(mean(sin), mean(cos))` |
+| **Segmentation Masks** | Integer labels with `0` = background and `>= 1` = foreground cells. `extract_single_cell_data` returns dense `0..max_label` tensors; DataFrames (`process_image_cellstreams`, `process_cwt/stft_image_cellstreams`, `/tables/cells`) exclude background (`include_background=False`) AND absent gap IDs in non-contiguous masks by default, and attach vectorized `area_px`/`centroid_y`/`centroid_x` |
 | **Spatial Lock-In Pooling** | Always rotate pixels into the carrier frame `(X = A cos dPhi, Y = A sin dPhi)` and pool in Cartesian `(X, Y)` before taking magnitude/angle; keep unmasked pixel smoothing unweighted (`weights=None`) and pool unsmoothed `(X, Y)` inside cell masks |
 | **Canonical Table Contract** | One unified `/tables/cells` (`<stem>_cells.parquet`) with `movie_stem`, `source_file`, `cell_id`, geometry, `carrier_{channel,freq_mhz,z_score,amp}`, per-channel `{ch}_{mean_adu,freq_mhz,z_score,amp,phase_rad}`, optional `{ch}_lock_in*`, and in-place Dual-Phase `seat_1_amp`, `seat_2_amp`, `vif`, `seat_1_angle_deg`, `seat_2_angle_deg` |
 

@@ -412,10 +412,10 @@ def record_tutorial_01() -> Path:
 
         ce = sw.open_selected_in_cell_explorer()
         position_and_balance_explorer(main_win, ce, x=28, y=48, w=860, h=620)
-        set_combo_by_text(ce.hist_col_combo, "channel_1_fft_frequencies_mhz_mean")
-        set_combo_by_text(ce.x_combo, "channel_1_fft_frequencies_mhz_mean")
-        set_combo_by_text(ce.y_combo, "channel_1_fft_queried_z_score_mean")
-        set_combo_by_text(ce.color_combo, "channel_0_fft_lock_in_mean")
+        set_combo_by_text(ce.hist_col_combo, "ch1_freq_mhz")
+        set_combo_by_text(ce.x_combo, "ch1_freq_mhz")
+        set_combo_by_text(ce.y_combo, "ch1_z_score")
+        set_combo_by_text(ce.color_combo, "ch0_lock_in")
         set_combo_by_text(ce.cmap_combo, "magma")
         app.processEvents()
 

@@ -28,7 +28,7 @@ data = cellstream.fft.process_folder_cellstreams(
     device=device,
     # Peak search above bin 6 suppresses slow baseline drift / photobleaching
     cutoff_frequency_bin=6,
-    carrier_index=1,
+    carrier_channel=1,
     threshold_cutoffs={"normalized_amplitude": 0.02},
     max_bin=None,
     peak_method="normalized_amplitude",
@@ -41,11 +41,11 @@ data = cellstream.fft.process_folder_cellstreams(
     crop_output_dir=str(results_dir),
 )
 
-# Exclude background label 0 and plot cells passing the oscillatory amplitude gate
+# Plot foreground cells passing the oscillatory amplitude gate (canonical v0.3.0 columns)
 cells = data[data["cell_id"] > 0]
-amp_d = "minD_queried_normalized_amplitude_mean___thresh_queried_normalized_amplitude_at_0.02"
-amp_e = "minE_queried_normalized_amplitude_mean___thresh_queried_normalized_amplitude_at_0.02"
-freq_bin = "minD_argmaxes_mean___thresh_queried_normalized_amplitude_at_0.02"
+amp_d = "minD_norm_amp___thresh_queried_normalized_amplitude_at_0.02"
+amp_e = "minE_norm_amp___thresh_queried_normalized_amplitude_at_0.02"
+freq_bin = "minD_argmax_bin___thresh_queried_normalized_amplitude_at_0.02"
 
 fig, axes = plt.subplots(1, 2, figsize=(11, 4.8))
 sc0 = axes[0].scatter(cells[amp_d], cells[amp_e], c=cells[freq_bin], cmap="turbo", vmin=6, vmax=26)
@@ -54,8 +54,8 @@ axes[0].set_ylabel("MinE Normalized Spectral Amplitude")
 axes[0].set_title("Oscillation Amplitude Coupling")
 fig.colorbar(sc0, ax=axes[0], label="Dominant FFT Bin")
 
-lvl_d = "minD_levels_mean___thresh_queried_normalized_amplitude_at_0.02"
-lvl_e = "minE_levels_mean___thresh_queried_normalized_amplitude_at_0.02"
+lvl_d = "minD_mean_adu___thresh_queried_normalized_amplitude_at_0.02"
+lvl_e = "minE_mean_adu___thresh_queried_normalized_amplitude_at_0.02"
 sc1 = axes[1].scatter(cells[lvl_d], cells[lvl_e], c=cells[freq_bin], cmap="turbo", vmin=6, vmax=26)
 axes[1].set_xlabel("Mean MinD Fluorescence")
 axes[1].set_ylabel("Mean MinE Fluorescence")
