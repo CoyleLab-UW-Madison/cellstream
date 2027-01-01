@@ -315,12 +315,12 @@ type = "vocoder"
 
     cells_df = load_dataframe_safely(out_dir / "vocoder_cells.parquet")
     assert len(cells_df) == 3
-    freqs_sorted = sorted(cells_df["freq_mhz_mean"].tolist())
+    freqs_sorted = sorted(cells_df["carrier_freq_mhz"].tolist())
     assert abs(freqs_sorted[0] - 22.3) < 0.9
     assert abs(freqs_sorted[-1] - 34.7) < 0.9
 
     # Exact additive manifold identity: (F - F_eq) == dF_stoich + dF_manifold
-    lhs = cells_df["freq_mhz_mean"] - cells_df["F_eq"]
+    lhs = cells_df["carrier_freq_mhz"] - cells_df["F_eq"]
     rhs = cells_df["dF_stoich"] + cells_df["dF_manifold"]
     assert np.allclose(lhs.to_numpy(), rhs.to_numpy(), atol=1e-6)
     assert "c_all" in cells_df.columns and "perimeter_crofton_px" in cells_df.columns

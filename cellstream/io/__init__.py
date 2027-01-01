@@ -16,6 +16,17 @@ from .discovery import (
     discover_image_and_mask_pairs,
     load_masks_optional,
 )
+from .schema import (
+    CANONICAL_SCHEMA_VERSION,
+    canonicalize_cell_table,
+    circular_mean_deg,
+    circular_mean_rad,
+    find_cell_table_key,
+    read_cell_table,
+    resolve_column_alias,
+    sanitize_channel_names,
+    to_legacy_columns,
+)
 from .streams import (
     LazyMovieStream,
     MemoryPlan,
@@ -60,6 +71,7 @@ from .zarr_io import (
 )
 
 __all__ = [
+    "CANONICAL_SCHEMA_VERSION",
     "InMemoryZarrArray",
     "InMemoryZarrGroup",
     "LazyMovieStream",
@@ -67,9 +79,13 @@ __all__ = [
     "MovieStream",
     "TorchZarrStore",
     "VALID_IMAGE_EXTS",
+    "canonicalize_cell_table",
+    "circular_mean_deg",
+    "circular_mean_rad",
     "create_zarr_array",
     "discover_image_and_mask_pairs",
     "export_imagej_hyperstack",
+    "find_cell_table_key",
     "flush_memory_zarr_to_disk",
     "get_memory_zarr",
     "load_dataframe_safely",
@@ -81,11 +97,15 @@ __all__ = [
     "open_pipeline_zarr",
     "open_stream",
     "plan_memory_strategy",
+    "read_cell_table",
     "read_dataframe_from_zarr_group",
     "register_memory_zarr",
+    "resolve_column_alias",
     "resolve_zarr_compressor",
+    "sanitize_channel_names",
     "save_dataframe_safely",
     "should_persist_sidecars",
+    "to_legacy_columns",
     "unregister_memory_zarr",
     "write_dataframe_to_zarr_group",
     "write_to_zarr",

@@ -581,7 +581,7 @@ table_name = "cohort_hook_summary"
 
     # Zero .zarr stores remain in output, while flat tables were persisted cleanly
     assert list(out_dir.glob("*.zarr")) == []
-    fft_tbls = list(out_dir.glob("synth_tbl_fft_cells.*"))
+    fft_tbls = list(out_dir.glob("synth_tbl_cells.*"))
     hook_tbls = list(out_dir.glob("cohort_hook_summary.*"))
     assert len(fft_tbls) == 1
     assert len(hook_tbls) == 1

@@ -206,8 +206,15 @@ def run_segment_domains_stage(
         n_band_bins = int(voc_attrs.get("n_band_bins") or 80)
 
         has_voc = "freq_mhz" in root and "z_score" in root
+        voc_f_arr = voc_z_arr = None
+        if not has_voc and "vocoder" in root and "freq_mhz" in root["vocoder"] and "z_score" in root["vocoder"]:
+            fa = _read_zarr_np(root["vocoder"]["freq_mhz"])
+            za = _read_zarr_np(root["vocoder"]["z_score"])
+            c_pick = min(car_ch, fa.shape[0] - 1) if fa.ndim >= 3 else 0
+            voc_f_arr = fa[c_pick] if fa.ndim >= 3 else fa
+            voc_z_arr = za[c_pick] if za.ndim >= 3 else za
         fft_f_arr = fft_z_arr = None
-        if not has_voc and "fft" in root:
+        if not has_voc and voc_f_arr is None and "fft" in root:
             for fk in ("processed", "raw_timeseries"):
                 if fk in root["fft"]:
                     fg = root["fft"][fk]
@@ -222,9 +229,9 @@ def run_segment_domains_stage(
                             fft_f_arr, fft_z_arr = fa, za
                             break
         lbl: np.ndarray
-        if meth in ("auto", "isofreq") and (has_voc or fft_f_arr is not None):
-            f_arr = _read_zarr_np(root["freq_mhz"]) if has_voc else fft_f_arr
-            z_arr = _read_zarr_np(root["z_score"]) if has_voc else fft_z_arr
+        if meth in ("auto", "isofreq") and (has_voc or voc_f_arr is not None or fft_f_arr is not None):
+            f_arr = _read_zarr_np(root["freq_mhz"]) if has_voc else (voc_f_arr if voc_f_arr is not None else fft_f_arr)
+            z_arr = _read_zarr_np(root["z_score"]) if has_voc else (voc_z_arr if voc_z_arr is not None else fft_z_arr)
             if f_arr.ndim == 3:
                 lbl = segment_isofreq_objects_3d(
                     f_arr,
@@ -300,23 +307,16 @@ def run_segment_domains_stage(
             tifffile.imwrite(str(tif_p), lbl.astype(np.uint16 if int(lbl.max()) < 65535 else np.int32))
             root.attrs["masks_tif"] = str(tif_p)
 
-        _build_and_save_domain_table(
-            sp,
-            root,
-            ts,
-            lbl,
-            meta,
-            output=output,
-            d_channel=car_ch,
-            e_channel=e_channel,
-        )
-        # If `fft` ran before `segment_domains`, automatically populate `fft_cells` table using the newly created masks.
+        # Emit one unified canonical `/tables/cells` table (avoiding duplicate `cells` + `fft_cells`).
+        # When `fft` maps exist in the store, prefer full-field FFT/lock-in extraction; otherwise build
+        # the canonical domain table directly from persisted Vocoder maps and masks.
+        built_fft_tbl = False
         if "fft" in root:
             try:
                 from ..fft.process import extract_fft_cell_table_from_store
                 from ..utils import get_compute_device
 
-                extract_fft_cell_table_from_store(
+                df_ext = extract_fft_cell_table_from_store(
                     root,
                     sp,
                     output=output,
@@ -326,9 +326,21 @@ def run_segment_domains_stage(
                     device=str(get_compute_device(use_gpu=bool(use_gpu))),
                     save_cell_traces=bool(save_cell_traces),
                 )
+                built_fft_tbl = df_ext is not None
             except Exception as exc:
-                logger.warning(f"Could not extract deferred fft_cells table after segment_domains for {sp}: {exc}")
-        tables.append(str(root.attrs.get("fft_cells_table") or root.attrs.get("cells_table", "")))
+                logger.warning(f"Could not extract deferred canonical cells table after segment_domains for {sp}: {exc}")
+        if not built_fft_tbl:
+            _build_and_save_domain_table(
+                sp,
+                root,
+                ts,
+                lbl,
+                meta,
+                output=output,
+                d_channel=car_ch,
+                e_channel=e_channel,
+            )
+        tables.append(str(root.attrs.get("cells_table") or root.attrs.get("fft_cells_table", "")))
 
     return {"cells_tables": tables}
 
@@ -422,21 +434,22 @@ def run_coherence_stage(
     zarr_path: Union[str, Path],
     output: Optional[Union[str, Path]] = None,
     coherence_radius_um: float = 45.0,
-    freq_col: str = "freq_mhz_mean",
+    freq_col: str = "carrier_freq_mhz",
     stoich_col: str = "log2_ED",
     min_stoich_diff: float = 0.38,
 ) -> Dict[str, Any]:
     """Attach Crofton geometry and neighborhood spectral synchronization metrics to store cell tables."""
+    from ..io import read_cell_table
+
     out_hint = Path(output) if output else None
     updated_paths: List[str] = []
     for sp in iter_zarr_stores(zarr_path):
         root = _open_group_rw(sp)
-        df = None
-        tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
-        if tbl_p is not None:
-            df = load_dataframe_safely(tbl_p)
-        elif "tables" in root and "cells" in root["tables"]:
-            df = read_dataframe_from_zarr_group(root["tables"]["cells"])
+        df = read_cell_table(root, fallback_dir=out_hint or sp.parent, stem=_clean_stem(sp))
+        if df is None:
+            tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
+            if tbl_p is not None:
+                df = load_dataframe_safely(tbl_p)
         if df is None or df.empty or "masks" not in root:
             continue
         meta = _read_acq_meta(root, sp)

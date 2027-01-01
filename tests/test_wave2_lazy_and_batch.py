@@ -306,8 +306,8 @@ lock_in = true
     sum_skip = pd.read_csv(out_dir / "batch_summary.csv")
     assert list(sum_skip["status"]) == ["skipped", "skipped", "skipped"]
 
-    # 3. Deleting one primary artifact (`fov_b_fft_cells.parquet`) forces ONLY `fov_b` to rerun!
-    for f in out_dir.glob("fov_b_fft_cells.*"):
+    # 3. Deleting one primary artifact (`fov_b_cells.parquet`) forces ONLY `fov_b` to rerun!
+    for f in out_dir.glob("fov_b_cells.*"):
         f.unlink()
     run_pipeline(
         proto_toml,
@@ -320,7 +320,7 @@ lock_in = true
     sum_resumed = pd.read_csv(out_dir / "batch_summary.csv")
     status_map = dict(zip(sum_resumed["movie_stem"], sum_resumed["status"]))
     assert status_map == {"fov_a": "skipped", "fov_b": "ok", "fov_c": "skipped"}
-    assert list(out_dir.glob("fov_b_fft_cells.*"))
+    assert list(out_dir.glob("fov_b_cells.*"))
 
     # 4. Changing config via `--set` invalidates config SHA256 -> reruns all 3
     run_pipeline(
@@ -381,7 +381,7 @@ vocoder = true
     assert smap == {"corrupt_movie": "failed", "good_movie": "ok"}
     err_row = summary.loc[summary["movie_stem"] == "corrupt_movie"].iloc[0]
     assert isinstance(err_row["error"], str) and len(err_row["error"]) > 0
-    assert list(out_dir.glob("good_movie_fft_cells.*"))
+    assert list(out_dir.glob("good_movie_cells.*"))
 
 
 def test_metadata_overrides_mixed_cohort_merge_and_sample_sheet(tmp_path: Path) -> None:

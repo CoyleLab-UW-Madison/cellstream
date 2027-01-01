@@ -903,7 +903,7 @@ def compute_spatial_coherence_and_geometry(
     masks: Optional[Union[np.ndarray, torch.Tensor]] = None,
     pixel_um: float = 1.0,
     radius_um: float = 45.0,
-    freq_col: str = "freq_mhz_mean",
+    freq_col: str = "carrier_freq_mhz",
     stoich_col: Optional[str] = "log2_ED",
     min_stoich_diff: float = 0.38,
     shell_edges_um: Sequence[float] = (0.0, 22.0, 38.0, 56.0, 78.0),

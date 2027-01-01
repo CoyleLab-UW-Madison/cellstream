@@ -1279,14 +1279,14 @@ def _discover_batch_work_items(
 def _find_primary_cell_table(out_dir: Path, stem: str) -> Optional[Path]:
     """Locate the primary single-cell table written for `stem` inside `out_dir`."""
     candidates = [
+        f"{stem}_cells.parquet",
+        f"{stem}_cells.csv",
         f"{stem}_fft_cells.parquet",
         f"{stem}_fft_cells.csv",
         f"{stem}_cwt_cells.parquet",
         f"{stem}_cwt_cells.csv",
         f"{stem}_stft_cells.parquet",
         f"{stem}_stft_cells.csv",
-        f"{stem}_cells.parquet",
-        f"{stem}_cells.csv",
     ]
     for cname in candidates:
         p = out_dir / cname

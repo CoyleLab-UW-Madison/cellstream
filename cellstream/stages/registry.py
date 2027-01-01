@@ -374,52 +374,108 @@ def _build_and_save_domain_table(
     output: Optional[Union[str, Path]] = None,
     d_channel: int = 0,
     e_channel: Optional[int] = 1,
+    carrier_channel: Optional[int] = None,
 ) -> pd.DataFrame:
-    out_dir = _resolve_output_dir(store_path, output)
+    """
+    Build and persist the canonical v0.3.0 single-cell domain table (`/tables/cells`
+    and `<stem>_cells.parquet`) from persisted Phase Vocoder maps and integer masks.
+
+    Computes true arithmetic means (`np.nanmean`) for scalar spectral features,
+    unit-circle circular means (`circular_mean_rad`) for phase angles, and coherent
+    Cartesian `(X, Y)` spatial pooling before polar projection when lock-in maps exist.
+    """
+    from ..io import (
+        CANONICAL_SCHEMA_VERSION,
+        circular_mean_rad,
+        sanitize_channel_names,
+    )
+
+    out_dir = _resolve_output_dir(store_path, output, root=root)
     stem = _clean_stem(store_path)
     src_name = Path(meta.source_path).name if meta.source_path else f"{stem}.zarr"
+    pos_idx = getattr(meta, "position_index", None)
 
     if ts.dim() == 5:
         ts_mean = ts.float().mean(dim=0)  # (Z, C, H, W)
-        C = ts_mean.shape[1]
+        C = int(ts_mean.shape[1])
         mean_by_c = [ts_mean[:, c].numpy() for c in range(C)]  # each (Z, H, W)
     else:
         ts_mean = ts.float().mean(dim=0)  # (C, H, W)
-        C = ts_mean.shape[0]
+        C = int(ts_mean.shape[0])
         mean_by_c = [ts_mean[c].numpy() for c in range(C)]  # each (H, W)
 
+    ch_names = sanitize_channel_names(meta.channel_names, C)
+
     lbl = masks[0] if (ts.dim() == 4 and masks.ndim == 3) or (ts.dim() == 5 and masks.ndim == 4) else masks
-    d_ch = min(max(0, int(d_channel)), C - 1)
+    eff_car = int(carrier_channel if carrier_channel is not None else d_channel)
+    d_ch = min(max(0, eff_car), C - 1)
     has_e = e_channel is not None and 0 <= int(e_channel) < C and int(e_channel) != d_ch
     e_ch = int(e_channel) if has_e else None
 
+    f_all = z_all = a_all = ph_all = dphi_all = None
+    lx_all = ly_all = sig_all = None
     has_voc = "vocoder" in root and "freq_mhz" in root["vocoder"]
     if has_voc:
         voc_g = root["vocoder"]
-        f_d = _read_zarr_np(voc_g["freq_mhz"])[d_ch]
-        z_d = _read_zarr_np(voc_g["z_score"])[d_ch]
-        a_d = _read_zarr_np(voc_g["amp_phys"])[d_ch]
-        dphi_e = _read_zarr_np(voc_g["dphi_deg"])[e_ch] if (e_ch is not None and "dphi_deg" in voc_g) else None
+        f_all = _read_zarr_np(voc_g["freq_mhz"])
+        z_all = _read_zarr_np(voc_g["z_score"])
+        a_all = _read_zarr_np(voc_g["amp_phys"]) if "amp_phys" in voc_g else np.zeros_like(f_all)
+        if "phase" in voc_g:
+            ph_all = _read_zarr_np(voc_g["phase"])
+        if "dphi_deg" in voc_g:
+            dphi_all = _read_zarr_np(voc_g["dphi_deg"])
+        if "lock_in_x" in voc_g and "lock_in_y" in voc_g:
+            lx_all = _read_zarr_np(voc_g["lock_in_x"])
+            ly_all = _read_zarr_np(voc_g["lock_in_y"])
+            if "lock_in_null_sigma" in voc_g:
+                sig_all = _read_zarr_np(voc_g["lock_in_null_sigma"])
+        f_d = f_all[d_ch]
+        z_d = z_all[d_ch]
+        a_d = a_all[d_ch]
     elif "freq_mhz" in root and "z_score" in root:
         has_voc = True
         f_d = _read_zarr_np(root["freq_mhz"])
         z_d = _read_zarr_np(root["z_score"])
         a_d = _read_zarr_np(root["amp_phys"]) if "amp_phys" in root else np.zeros_like(f_d)
-        dphi_e = None
+        if "phase" in root:
+            ph_d = _read_zarr_np(root["phase"])
+        else:
+            ph_d = None
     else:
-        f_d = z_d = a_d = dphi_e = None
+        f_d = z_d = a_d = None
+        ph_d = None
+
+    def _project_3d_to_2d(arr: Optional[np.ndarray], best_z: np.ndarray, yy_g: np.ndarray, xx_g: np.ndarray) -> Optional[np.ndarray]:
+        if arr is None:
+            return None
+        if arr.ndim == 4:
+            return np.stack([arr[c][best_z, yy_g, xx_g] for c in range(arr.shape[0])], axis=0)
+        if arr.ndim == 3:
+            return arr[best_z, yy_g, xx_g]
+        return arr
 
     # Align spectral arrays if 2D spectral projection vs 3D mask or vice versa
     if has_voc and f_d is not None and lbl.ndim == 2 and f_d.ndim == 3:
         best_z = np.argmax(np.nan_to_num(z_d, nan=0.0), axis=0)
         yy_g, xx_g = np.indices(f_d.shape[1:])
-        f_d = f_d[best_z, yy_g, xx_g]
-        z_d = z_d[best_z, yy_g, xx_g]
-        a_d = a_d[best_z, yy_g, xx_g]
-        if dphi_e is not None:
-            dphi_e = dphi_e[best_z, yy_g, xx_g]
+        f_d = _project_3d_to_2d(f_d, best_z, yy_g, xx_g)
+        z_d = _project_3d_to_2d(z_d, best_z, yy_g, xx_g)
+        a_d = _project_3d_to_2d(a_d, best_z, yy_g, xx_g)
+        f_all = _project_3d_to_2d(f_all, best_z, yy_g, xx_g)
+        z_all = _project_3d_to_2d(z_all, best_z, yy_g, xx_g)
+        a_all = _project_3d_to_2d(a_all, best_z, yy_g, xx_g)
+        ph_all = _project_3d_to_2d(ph_all, best_z, yy_g, xx_g)
+        dphi_all = _project_3d_to_2d(dphi_all, best_z, yy_g, xx_g)
+        lx_all = _project_3d_to_2d(lx_all, best_z, yy_g, xx_g)
+        ly_all = _project_3d_to_2d(ly_all, best_z, yy_g, xx_g)
+        sig_all = _project_3d_to_2d(sig_all, best_z, yy_g, xx_g)
+        if f_all is None:
+            ph_d = _project_3d_to_2d(ph_d, best_z, yy_g, xx_g)
     elif has_voc and f_d is not None and lbl.ndim == 3 and f_d.ndim == 2:
         lbl = lbl.max(axis=0)
+        mean_by_c = [arr.max(axis=0) if arr.ndim == 3 else arr for arr in mean_by_c]
+
+    if lbl.ndim == 2:
         mean_by_c = [arr.max(axis=0) if arr.ndim == 3 else arr for arr in mean_by_c]
 
     rows: List[Dict[str, Any]] = []
@@ -430,10 +486,12 @@ def _build_and_save_domain_table(
             continue
         coords = np.where(m)
         row: Dict[str, Any] = {
-            "filename": src_name,
-            "store_stem": stem,
-            "cell_id": int(cid),
+            "movie_stem": stem,
+            "source_file": src_name,
         }
+        if pos_idx is not None:
+            row["position"] = int(pos_idx)
+        row["cell_id"] = int(cid)
         if lbl.ndim == 3:
             row["n_voxels"] = n_vox
             row["centroid_z"] = float(coords[0].mean())
@@ -444,26 +502,94 @@ def _build_and_save_domain_table(
             row["centroid_y"] = float(coords[0].mean())
             row["centroid_x"] = float(coords[1].mean())
 
-        for c in range(C):
-            c_arr = mean_by_c[c]
-            row[f"ch{c}_mean"] = float(np.nanmean(c_arr[m]))
-        row["D_mean"] = float(np.nanmean(mean_by_c[d_ch][m]))
-        row["E_mean"] = float(np.nanmean(mean_by_c[e_ch][m])) if e_ch is not None else float(row["D_mean"])
-
+        row["carrier_channel"] = int(d_ch)
         if has_voc and f_d is not None:
             f_vals = f_d[m]
             z_vals = z_d[m]
             a_vals = a_d[m]
-            row["freq_mhz_mean"] = float(np.nanmedian(f_vals)) if np.any(np.isfinite(f_vals)) else np.nan
-            row["z_score_mean"] = float(np.nanmedian(z_vals)) if np.any(np.isfinite(z_vals)) else np.nan
-            row["amp_phys_mean"] = float(np.nanmedian(a_vals)) if np.any(np.isfinite(a_vals)) else np.nan
-            if dphi_e is not None:
-                dp_vals = dphi_e[m]
-                row["dphi_deg_mean"] = float(np.nanmedian(dp_vals)) if np.any(np.isfinite(dp_vals)) else np.nan
+            row["carrier_freq_mhz"] = float(np.nanmean(f_vals)) if np.any(np.isfinite(f_vals)) else float("nan")
+            row["carrier_z_score"] = float(np.nanmean(z_vals)) if np.any(np.isfinite(z_vals)) else float("nan")
+            row["carrier_amp"] = float(np.nanmean(a_vals)) if np.any(np.isfinite(a_vals)) else float("nan")
+
+        # Per-channel baseline expression + spectral + circular phase + coherent Cartesian lock-in
+        w_car = None
+        if a_d is not None:
+            wc_raw = np.clip(np.nan_to_num(a_d[m], nan=0.0), 0.0, None).astype(np.float64)
+            if float(wc_raw.sum()) > 1e-12:
+                w_car = wc_raw
+
+        for c in range(C):
+            ch_nm = ch_names[c]
+            c_arr = mean_by_c[c]
+            row[f"{ch_nm}_mean_adu"] = float(np.nanmean(c_arr[m]))
+            if f_all is not None and c < f_all.shape[0]:
+                fc = f_all[c][m]
+                zc = z_all[c][m]
+                ac = a_all[c][m]
+                row[f"{ch_nm}_freq_mhz"] = float(np.nanmean(fc)) if np.any(np.isfinite(fc)) else float("nan")
+                row[f"{ch_nm}_z_score"] = float(np.nanmean(zc)) if np.any(np.isfinite(zc)) else float("nan")
+                row[f"{ch_nm}_amp"] = float(np.nanmean(ac)) if np.any(np.isfinite(ac)) else float("nan")
+                if dphi_all is not None and c < dphi_all.shape[0]:
+                    row[f"{ch_nm}_phase_rad"] = circular_mean_rad(np.deg2rad(dphi_all[c][m]))
+                elif ph_all is not None and c < ph_all.shape[0]:
+                    row[f"{ch_nm}_phase_rad"] = circular_mean_rad(ph_all[c][m])
+            elif c == d_ch and has_voc and f_d is not None:
+                row[f"{ch_nm}_freq_mhz"] = row["carrier_freq_mhz"]
+                row[f"{ch_nm}_z_score"] = row["carrier_z_score"]
+                row[f"{ch_nm}_amp"] = row["carrier_amp"]
+                if ph_d is not None:
+                    row[f"{ch_nm}_phase_rad"] = circular_mean_rad(ph_d[m])
+
+            if lx_all is not None and ly_all is not None and c < lx_all.shape[0]:
+                xv = np.asarray(lx_all[c][m], dtype=np.float64)
+                yv = np.asarray(ly_all[c][m], dtype=np.float64)
+                fin = np.isfinite(xv) & np.isfinite(yv)
+                if np.any(fin):
+                    if w_car is not None and float(w_car[fin].sum()) > 1e-12:
+                        w_use = w_car[fin]
+                        w_s = float(w_use.sum())
+                        xm = float(np.sum(w_use * xv[fin]) / w_s)
+                        ym = float(np.sum(w_use * yv[fin]) / w_s)
+                    else:
+                        xm = float(np.mean(xv[fin]))
+                        ym = float(np.mean(yv[fin]))
+                    li_mag = float(np.hypot(xm, ym))
+                    li_ph = float(np.arctan2(ym, xm))
+                    row[f"{ch_nm}_lock_in"] = li_mag
+                    row[f"{ch_nm}_lock_in_x"] = xm
+                    row[f"{ch_nm}_lock_in_y"] = ym
+                    row[f"{ch_nm}_lock_in_phase_rad"] = li_ph
+                    if sig_all is not None and c < sig_all.shape[0]:
+                        sv = np.asarray(sig_all[c][m], dtype=np.float64)[fin]
+                        if w_car is not None and float(w_car[fin].sum()) > 1e-12:
+                            w_use = w_car[fin]
+                            sig_cell = float(np.sqrt(np.sum((w_use * sv) ** 2)) / max(float(w_use.sum()), 1e-12))
+                        else:
+                            sig_cell = float(np.sqrt(np.sum(sv ** 2)) / max(len(sv), 1))
+                        row[f"{ch_nm}_lock_in_z"] = (
+                            float(li_mag / (np.sqrt(2.0) * max(sig_cell, 1e-8))) if sig_cell > 1e-11 else 0.0
+                        )
+                    car_amp_ref = row.get("carrier_amp")
+                    if car_amp_ref is not None and np.isfinite(car_amp_ref) and car_amp_ref > 1e-6:
+                        row[f"{ch_nm}_lock_in_coupling_pct"] = float(100.0 * li_mag / car_amp_ref)
+
+        # Opt-in stoichiometry columns when dual-channel (d_channel + e_channel) are configured
+        d_mean_val = float(row[f"{ch_names[d_ch]}_mean_adu"])
+        if e_ch is not None:
+            e_mean_val = float(row[f"{ch_names[e_ch]}_mean_adu"])
+            row["D_mean"] = d_mean_val
+            row["E_mean"] = e_mean_val
+            if d_mean_val > 1e-6 and e_mean_val > 1e-6:
+                row["log2_ED"] = float(np.log2(e_mean_val / d_mean_val))
+            else:
+                row["log2_ED"] = float("nan")
 
         rows.append(row)
 
     df = pd.DataFrame(rows)
+    df.attrs["schema_version"] = CANONICAL_SCHEMA_VERSION
+    df.attrs["carrier_channel"] = int(d_ch)
+    df.attrs["channel_names"] = list(ch_names)
     if should_persist_sidecars(root):
         saved = save_dataframe_safely(df, out_dir / f"{stem}_cells.parquet")
         root.attrs["cells_table"] = str(saved)

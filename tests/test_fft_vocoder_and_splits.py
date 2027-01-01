@@ -69,9 +69,9 @@ def test_cellstream_tensor_slicing_preserves_metadata_across_fft_and_cwt():
     assert pre.channel_delays_s == [0.0, 0.4]
 
     df_pre = cs.fft.process_image_cellstreams(pre, masks=masks, channel_names="auto", vocoder=True, min_freq_mhz=10.0, max_freq_mhz=80.0)
-    assert "MinD_frequencies_mhz_mean" in df_pre.columns
+    assert "MinD_freq_mhz" in df_pre.columns
     c1 = df_pre[df_pre["cell_id"] == 1].iloc[0]
-    assert abs(c1["MinD_frequencies_mhz_mean"] - 26.7) < 0.35
+    assert abs(c1["MinD_freq_mhz"] - 26.7) < 0.35
 
 
 def test_fft_vocoder_subbin_precision_and_delay_compensation():
@@ -92,11 +92,11 @@ def test_fft_vocoder_subbin_precision_and_delay_compensation():
     )
     c1 = df_voc[df_voc["cell_id"] == 1].iloc[0]
     c2 = df_voc[df_voc["cell_id"] == 2].iloc[0]
-    assert abs(c1["MinD_frequencies_mhz_mean"] - 26.7) < 0.15
-    assert abs(c2["MinD_frequencies_mhz_mean"] - 41.3) < 0.15
+    assert abs(c1["MinD_freq_mhz"] - 26.7) < 0.15
+    assert abs(c2["MinD_freq_mhz"] - 41.3) < 0.15
     # Delay-compensated phase difference should recover ~0.45 rad (not 0.45 + 2*pi*f*0.5)
-    assert abs(c1["Cargo_queried_phase_difference_mean"] - 0.45) < 0.12
-    assert c1["MinD_queried_z_score_mean"] > 8.0
+    assert abs(c1["Cargo_phase_rad"] - 0.45) < 0.12
+    assert c1["MinD_z_score"] > 8.0
 
     # 2) Precomputed generate_fft_features (with detrend + hann) -> query_fft_features(..., vocoder=True)
     fft_f = cs.fft.generate_fft_features(
@@ -137,8 +137,8 @@ def test_fft_and_cwt_epoch_dict_input_with_static_and_tracked_masks():
         vocoder=True,
     )
     assert list(df_fft["epoch"].unique()) == ["pre", "post"]
-    pre_amp = df_fft[(df_fft["epoch"] == "pre") & (df_fft["cell_id"] == 1)]["Cargo_queried_amplitude_mean"].iloc[0]
-    post_amp = df_fft[(df_fft["epoch"] == "post") & (df_fft["cell_id"] == 1)]["Cargo_queried_amplitude_mean"].iloc[0]
+    pre_amp = df_fft[(df_fft["epoch"] == "pre") & (df_fft["cell_id"] == 1)]["Cargo_amp"].iloc[0]
+    post_amp = df_fft[(df_fft["epoch"] == "post") & (df_fft["cell_id"] == 1)]["Cargo_amp"].iloc[0]
     assert post_amp > 5.0 * pre_amp
 
     df_cwt = cs.cwt.process_cwt_image_cellstreams(

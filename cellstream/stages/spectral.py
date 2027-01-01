@@ -604,24 +604,25 @@ def run_manifold_stage(
     output: Optional[Union[str, Path]] = None,
     x_col: str = "D_mean",
     y_col: str = "E_mean",
-    target_col: str = "freq_mhz_mean",
+    target_col: str = "carrier_freq_mhz",
     reference_pattern: Optional[str] = None,
     manifold_bins: int = 20,
     smooth_sigma: float = 1.0,
 ) -> Dict[str, Any]:
     """Fit an empirical 2D stoichiometry-to-frequency reference manifold across store(s) and demodulate."""
+    from ..io import read_cell_table, resolve_column_alias
+
     stores = iter_zarr_stores(zarr_path)
     out_hint = Path(output) if output else None
     per_store_dfs: List[Tuple[Path, Any, pd.DataFrame]] = []
 
     for sp in stores:
         root = _open_group_rw(sp)
-        df = None
-        tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
-        if tbl_p is not None:
-            df = load_dataframe_safely(tbl_p)
-        elif "tables" in root and "cells" in root["tables"]:
-            df = read_dataframe_from_zarr_group(root["tables"]["cells"])
+        df = read_cell_table(root, fallback_dir=out_hint or sp.parent, stem=_clean_stem(sp))
+        if df is None:
+            tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
+            if tbl_p is not None:
+                df = load_dataframe_safely(tbl_p)
         if df is not None and not df.empty:
             per_store_dfs.append((sp, root, df))
 
@@ -629,8 +630,9 @@ def run_manifold_stage(
         return {"manifold_table": None}
 
     combined = pd.concat([df for _, _, df in per_store_dfs], ignore_index=True)
-    if reference_pattern and "filename" in combined.columns:
-        ref_mask = combined["filename"].astype(str).str.contains(str(reference_pattern), regex=True, na=False)
+    src_col = resolve_column_alias(combined, "source_file")
+    if reference_pattern and src_col is not None:
+        ref_mask = combined[src_col].astype(str).str.contains(str(reference_pattern), regex=True, na=False)
         ref_df = combined[ref_mask] if bool(ref_mask.any()) else combined
     else:
         ref_df = combined
@@ -822,7 +824,7 @@ def run_dual_phase_unmix_stage(
     Apply closed-form 2x2 oblique phase-division unmixing (`cellstream.unmix_dual_phase`)
     to pixel lock-in maps and single-cell tables inside Zarr store(s).
     """
-    from ..io import read_dataframe_from_zarr_group, write_dataframe_to_zarr_group
+    from ..io import read_dataframe_from_zarr_group, resolve_column_alias, write_dataframe_to_zarr_group
     from ..spectral import unmix_dual_phase
 
     src_pref = str(source or "auto").strip().lower()
@@ -836,25 +838,12 @@ def run_dual_phase_unmix_stage(
             return a[0]
         return a
 
-    def _find_ch_prefix(df: pd.DataFrame, ch_idx: int, ch_names: Sequence[str], suffix: str) -> Optional[str]:
-        cands = []
+    def _find_ch_col(df: pd.DataFrame, ch_idx: int, ch_names: Sequence[str], canonical_metric: str) -> Optional[str]:
         if 0 <= ch_idx < len(ch_names):
-            cands.append(f"{ch_names[ch_idx]}_{suffix}")
-        cands.extend(
-            [
-                f"ch{ch_idx}_{suffix}",
-                f"channel_{ch_idx}_{suffix}",
-                f"Channel {ch_idx}_{suffix}",
-            ]
-        )
-        for c in cands:
-            if c in df.columns:
-                return c
-        # Fallback: scan ordered columns ending with _{suffix}
-        matches = [c for c in df.columns if c.endswith(f"_{suffix}")]
-        if 0 <= ch_idx < len(matches):
-            return matches[ch_idx]
-        return None
+            hit = resolve_column_alias(df, canonical_metric, channel=str(ch_names[ch_idx]))
+            if hit is not None:
+                return hit
+        return resolve_column_alias(df, canonical_metric, channel=int(ch_idx))
 
     for sp in iter_zarr_stores(zarr_path):
         root = _open_group_rw(sp)
@@ -942,8 +931,12 @@ def run_dual_phase_unmix_stage(
             )
 
         # 2. Enrich single-cell table(s) inside `/tables/*` + companion Parquet with exact cell-level 2x2 unmixing.
-        # If `fft` ran before `masks` existed and `fft_cells` was not extracted yet, build it on the fly.
-        if "fft" in root and "masks" in root and ("tables" not in root or "fft_cells" not in root["tables"]):
+        # If `fft` ran before `masks` existed and `/tables/cells` was not extracted yet, build it on the fly.
+        has_any_cell_tbl = (
+            "tables" in root
+            and any(tk in root["tables"] for tk in ("cells", "fft_cells"))
+        )
+        if "fft" in root and "masks" in root and not has_any_cell_tbl:
             try:
                 from ..fft.process import extract_fft_cell_table_from_store
                 from ..utils import get_compute_device
@@ -957,17 +950,17 @@ def run_dual_phase_unmix_stage(
                     save_cell_traces=bool(save_cell_traces),
                 )
             except Exception as exc:
-                logger.warning(f"Could not build fft_cells table before dual_phase_unmix for {sp}: {exc}")
+                logger.warning(f"Could not build canonical cells table before dual_phase_unmix for {sp}: {exc}")
 
         table_candidates = []
         if "tables" in root:
-            for tk in ("fft_cells", "cwt_cells", "cells"):
+            for tk in ("cells", "fft_cells", "cwt_cells"):
                 if tk in root["tables"]:
                     df_t = read_dataframe_from_zarr_group(root["tables"][tk])
                     if df_t is not None and len(df_t) > 0:
                         table_candidates.append((tk, df_t))
         if not table_candidates:
-            for attr_k, tk in (("fft_cells_table", "fft_cells"), ("cwt_cells_table", "cwt_cells"), ("cells_table", "cells")):
+            for attr_k, tk in (("cells_table", "cells"), ("fft_cells_table", "fft_cells"), ("cwt_cells_table", "cwt_cells")):
                 p_attr = root.attrs.get(attr_k)
                 if p_attr and Path(str(p_attr)).exists():
                     df_t = load_dataframe_safely(str(p_attr))
@@ -976,8 +969,8 @@ def run_dual_phase_unmix_stage(
 
         for tk, df_t in table_candidates:
             rc = int(readout_channel)
-            lx_col = _find_ch_prefix(df_t, rc, ch_names, "lock_in_x_mean") or _find_ch_prefix(df_t, rc, ch_names, "lock_in_x")
-            ly_col = _find_ch_prefix(df_t, rc, ch_names, "lock_in_y_mean") or _find_ch_prefix(df_t, rc, ch_names, "lock_in_y")
+            lx_col = _find_ch_col(df_t, rc, ch_names, "lock_in_x")
+            ly_col = _find_ch_col(df_t, rc, ch_names, "lock_in_y")
             if lx_col is None or ly_col is None:
                 continue
 
@@ -987,9 +980,9 @@ def run_dual_phase_unmix_stage(
             t2_vec: Union[float, np.ndarray] = float(seat_2_angle_deg)
             if use_live_s2:
                 s2c = int(seat_2_channel)
-                ph_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_phase_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_phase")
-                lx2_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_x_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_x")
-                ly2_col = _find_ch_prefix(df_t, s2c, ch_names, "lock_in_y_mean") or _find_ch_prefix(df_t, s2c, ch_names, "lock_in_y")
+                ph_col = _find_ch_col(df_t, s2c, ch_names, "lock_in_phase_rad")
+                lx2_col = _find_ch_col(df_t, s2c, ch_names, "lock_in_x")
+                ly2_col = _find_ch_col(df_t, s2c, ch_names, "lock_in_y")
                 if ph_col is not None:
                     t2_vec = np.rad2deg(df_t[ph_col].to_numpy(dtype=np.float32)) + float(seat_2_offset_deg)
                 elif lx2_col is not None and ly2_col is not None:
@@ -1010,15 +1003,17 @@ def run_dual_phase_unmix_stage(
             df_out = df_t.copy()
             df_out["seat_1_amp"] = np.asarray(um_c["seat_1"], dtype=np.float32)
             df_out["seat_2_amp"] = np.asarray(um_c["seat_2"], dtype=np.float32)
-            lvl_col = _find_ch_prefix(df_out, rc, ch_names, "levels_mean") or _find_ch_prefix(df_out, rc, ch_names, "mean_adu")
+            lvl_col = _find_ch_col(df_out, rc, ch_names, "mean_adu")
             if lvl_col is not None:
                 denom_lvl = np.maximum(np.abs(df_out[lvl_col].to_numpy(dtype=np.float32)), 1e-6)
                 df_out["seat_1_dff_pct"] = (100.0 * df_out["seat_1_amp"].to_numpy(dtype=np.float32) / denom_lvl).astype(np.float32)
                 df_out["seat_2_dff_pct"] = (100.0 * df_out["seat_2_amp"].to_numpy(dtype=np.float32) / denom_lvl).astype(np.float32)
+            t1_arr = np.full(len(df_out), float(seat_1_angle_deg), dtype=np.float32)
             t2_arr = np.broadcast_to(np.asarray(um_c["theta_2_deg"], dtype=np.float32), (len(df_out),))
             vif_arr = np.broadcast_to(np.asarray(um_c["vif"], dtype=np.float32), (len(df_out),))
-            df_out["seat_2_theta_deg"] = t2_arr.astype(np.float32, copy=False)
             df_out["vif"] = vif_arr.astype(np.float32, copy=False)
+            df_out["seat_1_angle_deg"] = t1_arr
+            df_out["seat_2_angle_deg"] = t2_arr.astype(np.float32, copy=False)
 
             write_dataframe_to_zarr_group(root, tk, df_out)
             if should_persist_sidecars(root):

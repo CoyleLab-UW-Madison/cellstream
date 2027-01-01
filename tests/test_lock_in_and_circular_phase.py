@@ -309,14 +309,14 @@ def test_fft_carrier_weighted_lock_in_scale_invariance_and_phase_modes(vocoder):
     c_unif = df_unif[df_unif["cell_id"] == 1].iloc[0]
 
     # 1. 1000x carrier scaling cancels identically
-    assert c_1x["Reporter_lock_in_mean"] == pytest.approx(c_1000x["Reporter_lock_in_mean"], rel=1e-3, abs=1e-4)
+    assert c_1x["Reporter_lock_in"] == pytest.approx(c_1000x["Reporter_lock_in"], rel=1e-3, abs=1e-4)
     # 2. Carrier weighting beats uniform weighting on cortical ring with quiet nuclear core
-    assert c_1x["Reporter_lock_in_mean"] > c_unif["Reporter_lock_in_mean"] * 1.15
+    assert c_1x["Reporter_lock_in"] > c_unif["Reporter_lock_in"] * 1.15
     # 3. Coherent phase recovery & strong off-carrier CFAR lock-in Z-score
-    assert abs(c_1x["Reporter_lock_in_phase_mean"] - 0.55) < 0.08
-    assert c_1x["Reporter_lock_in_z_mean"] > 8.0
+    assert abs(c_1x["Reporter_lock_in_phase_rad"] - 0.55) < 0.08
+    assert c_1x["Reporter_lock_in_z"] > 8.0
     # Carrier-matched coupling ratio should recover ~80% (0.8 / 1.0)
-    assert c_1x["Reporter_lock_in_coupling_pct_mean"] == pytest.approx(80.0, rel=0.12)
+    assert c_1x["Reporter_lock_in_coupling_pct"] == pytest.approx(80.0, rel=0.12)
 
     # 4. In-phase vs anti-phase sign selectivity & phase_offset_sec compensation
     mov_lag, _ = _make_cortical_ring_movie(t_len=96, dt_sec=dt_sec, freq_hz=freq_hz, phase_lag_rad=lag_turret, noise_sd=0.05)
@@ -326,14 +326,14 @@ def test_fft_carrier_weighted_lock_in_scale_invariance_and_phase_modes(vocoder):
     df_comp = process_image_cellstreams(CellStreamTensor(mov_lag, metadata=meta), mask, phase_mode="in_phase", phase_offset_sec=dt_turret, **common_kw)
     c_u = df_uncomp[df_uncomp["cell_id"] == 1].iloc[0]
     c_c = df_comp[df_comp["cell_id"] == 1].iloc[0]
-    assert c_c["Reporter_lock_in_mean"] > c_u["Reporter_lock_in_mean"]
-    assert abs(c_c["Reporter_lock_in_phase_mean"]) < 0.05
+    assert c_c["Reporter_lock_in"] > c_u["Reporter_lock_in"]
+    assert abs(c_c["Reporter_lock_in_phase_rad"]) < 0.05
 
     df_in_180 = process_image_cellstreams(CellStreamTensor(mov_anti, metadata=meta), mask, phase_mode="in_phase", **common_kw)
     df_anti_180 = process_image_cellstreams(CellStreamTensor(mov_anti, metadata=meta), mask, phase_mode="anti_phase", **common_kw)
-    v_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in_mean"].iloc[0])
-    v_anti = float(df_anti_180[df_anti_180["cell_id"] == 1]["Reporter_lock_in_mean"].iloc[0])
-    z_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in_z_mean"].iloc[0])
+    v_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in"].iloc[0])
+    v_anti = float(df_anti_180[df_anti_180["cell_id"] == 1]["Reporter_lock_in"].iloc[0])
+    z_in = float(df_in_180[df_in_180["cell_id"] == 1]["Reporter_lock_in_z"].iloc[0])
     assert v_in < -0.50 and z_in < -8.0
     assert v_anti == pytest.approx(-v_in, rel=1e-5)
 
@@ -342,7 +342,7 @@ def test_fft_carrier_weighted_lock_in_scale_invariance_and_phase_modes(vocoder):
     mov_null = mov_1x.clone()
     mov_null[:, 1] = torch.from_numpy(rng.normal(0.0, 0.30, size=tuple(mov_1x[:, 1].shape)).astype(np.float32))
     df_null = process_image_cellstreams(CellStreamTensor(mov_null, metadata=meta), mask, phase_mode="in_phase", **common_kw)
-    assert abs(float(df_null[df_null["cell_id"] == 1]["Reporter_lock_in_z_mean"].iloc[0])) < 3.0
+    assert abs(float(df_null[df_null["cell_id"] == 1]["Reporter_lock_in_z"].iloc[0])) < 3.0
 
 
 def test_fft_lock_in_zarr_and_toml_pipeline(tmp_path):
@@ -406,20 +406,21 @@ cutoff_frequency_bin = 2
     for k in ("lock_in", "lock_in_x", "lock_in_y", "lock_in_phase", "lock_in_z", "lock_in_null_sigma"):
         assert k in ff, f"Missing native full-field FFT lock-in array '{k}' in Zarr"
 
-    tbl_path = out_dir / "sample01_fft_cells.parquet"
-    assert tbl_path.exists() or (out_dir / "sample01_fft_cells.csv").exists()
-    df = load_dataframe_safely(tbl_path if tbl_path.exists() else (out_dir / "sample01_fft_cells.csv"))
+    tbl_path = out_dir / "sample01_cells.parquet"
+    assert tbl_path.exists() or (out_dir / "sample01_cells.csv").exists()
+    df = load_dataframe_safely(tbl_path if tbl_path.exists() else (out_dir / "sample01_cells.csv"))
     assert len(df) == 1
     row = df.iloc[0]
     assert int(row["cell_id"]) == 1
     assert row["area_px"] > 100
-    assert row["Reporter_lock_in_mean"] > 0.45
-    assert row["Reporter_lock_in_z_mean"] > 8.0
-    assert row["Reporter_lock_in_coupling_pct_mean"] == pytest.approx(80.0 * math.cos(0.15), rel=0.15)
+    assert row["Reporter_lock_in"] > 0.45
+    assert row["Reporter_lock_in_z"] > 8.0
+    assert row["Reporter_lock_in_coupling_pct"] == pytest.approx(80.0 * math.cos(0.15), rel=0.15)
     # By default full-field TOML FFT jobs omit the 4D `(n_bins, C, Y, X)` spectrum cubes (`save_full_spectra=False`)
     for cube_k in ("full_amplitude", "normalized_amplitude", "phase", "z_score"):
         assert cube_k not in ff
-    assert "tables" in root and "fft_cells" in root["tables"]
+    assert "tables" in root and "cells" in root["tables"]
+    assert "fft_cells" not in root["tables"]
 
 
 def test_fft_save_full_spectra_and_vocoder_compact_zarr_options(tmp_path):
@@ -596,7 +597,7 @@ def test_spatial_lock_in_smoothing_fft_cwt_stft_and_unsmoothed_mask_pooling():
         sampling={"fs": 1.0 / dt_s, "N": T}, vocoder=True, lock_in=True,
         lock_in_smooth_px=2.5, device="cpu", min_freq_mhz=20.0, max_freq_mhz=100.0,
     )
-    for col in ("channel_1_lock_in_mean", "channel_1_lock_in_z_mean", "channel_1_lock_in_x_mean"):
+    for col in ("ch1_lock_in", "ch1_lock_in_z", "ch1_lock_in_x"):
         assert np.allclose(df_raw[col].to_numpy(dtype=np.float64), df_sm[col].to_numpy(dtype=np.float64), atol=1e-4)
 
     # 3. CWT and STFT spatial lock-in smoothing suppress incoherent pixel noise while keeping lock_in_x unsmoothed

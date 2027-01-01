@@ -75,7 +75,7 @@ def _make_synthetic_oscillating_movie(T: int = 48, H: int = 24, W: int = 24, dt_
 
 def _custom_stage_summary(zarr_path=None):
     root = get_memory_zarr(zarr_path)
-    df = read_dataframe_from_zarr_group(root["tables"]["fft_cells"])
+    df = read_dataframe_from_zarr_group(root["tables"]["cells"])
     return pd.DataFrame({"cell_id": df["cell_id"].to_numpy(), "custom_metric": np.arange(len(df), dtype=np.float32) + 1.0})
 
 
@@ -167,8 +167,9 @@ def test_persist_sidecars_false_writes_zero_disk_files(tmp_path):
             output=tmp_path,
         )
         assert len(out["executed"]) == 5
-        assert "fft_cells" in mem_root["tables"]
-        df_fft = read_dataframe_from_zarr_group(mem_root["tables"]["fft_cells"])
+        assert "cells" in mem_root["tables"]
+        assert "fft_cells" not in mem_root["tables"]
+        df_fft = read_dataframe_from_zarr_group(mem_root["tables"]["cells"])
         assert df_fft is not None and len(df_fft) == 2
         assert "seat_1_amp" in df_fft.columns and "seat_2_amp" in df_fft.columns
         assert "custom_out" in mem_root["tables"]

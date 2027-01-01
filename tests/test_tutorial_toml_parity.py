@@ -190,7 +190,7 @@ seat_2_angle_deg = -34.0
         encoding="utf-8",
     )
     run_pipeline(toml_dp)
-    tbl_dp = next(out_dp.glob("synth_dual_phase_fft_cells.*"))
+    tbl_dp = next(out_dp.glob("synth_dual_phase_cells.*"))
     df_dp = load_dataframe_safely(tbl_dp)
     assert len(df_dp) == 2
     r1 = df_dp.loc[df_dp["cell_id"] == 1].iloc[0]

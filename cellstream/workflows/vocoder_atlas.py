@@ -24,7 +24,15 @@ from ..compartments import (
     segment_isofreq_objects,
     segment_oscillatory_foreground,
 )
-from ..io import discover_image_and_mask_pairs, load_image, load_masks_optional, save_dataframe_safely
+from ..io import (
+    CANONICAL_SCHEMA_VERSION,
+    circular_mean_rad,
+    discover_image_and_mask_pairs,
+    load_image,
+    load_masks_optional,
+    sanitize_channel_names,
+    save_dataframe_safely,
+)
 from ..manifolds import apply_manifold_demodulation, fit_reference_manifold
 from ..metadata import AcquisitionMetadata
 from ..registration import register_wave_safe
@@ -142,6 +150,7 @@ def run_vocoder_atlas_workflow(
         mean_int = img_for_seg.float().mean(dim=0).numpy()  # (C, H, W)
         d_int = mean_int[d_ch]
         e_int = mean_int[e_ch] if has_e else a_d
+        ch_names = sanitize_channel_names(meta.channel_names, C)
 
         is_ref = bool(re.search(str(reference_pattern), img_fp.name)) if reference_pattern else True
         fov_rows: List[Dict[str, Any]] = []
@@ -158,26 +167,41 @@ def run_vocoder_atlas_workflow(
             d_val = float(np.mean(d_int[m]))
             e_val = float(np.mean(e_int[m])) if has_e else np.nan
             l2_ed = float(math.log2(max(e_val, 1e-6) / max(d_val, 1e-6))) if has_e and d_val > 1e-6 and e_val > 1e-6 else np.nan
-            fov_rows.append(
+            c_freq = float(np.nanmean(f_d[osc_m])) if np.any(osc_m) else np.nan
+            c_amp = float(np.nanmean(a_d[osc_m])) if np.any(osc_m) else np.nan
+            c_z = float(np.nanmean(z_d[m]))
+            row: Dict[str, Any] = {
+                "movie_stem": img_fp.stem,
+                "source_file": img_fp.name,
+                "cell_id": cid,
+                "cell_uid": f"{img_fp.stem}__cell_{cid}",
+                "is_reference": is_ref,
+                "area_px": n_px,
+                "n_osc_pixels": int((m & (z_d >= float(z_thresh))).sum()),
+                "centroid_y": float(ys.mean()),
+                "centroid_x": float(xs.mean()),
+                "carrier_channel": int(d_ch),
+                "carrier_freq_mhz": c_freq,
+                "carrier_z_score": c_z,
+                "carrier_amp": c_amp,
+            }
+            for c_i in range(C):
+                ch_nm = ch_names[c_i]
+                row[f"{ch_nm}_mean_adu"] = float(np.nanmean(mean_int[c_i][m]))
+                row[f"{ch_nm}_freq_mhz"] = float(np.nanmean(voc["freq_mhz"][c_i].numpy()[osc_m])) if np.any(osc_m) else np.nan
+                row[f"{ch_nm}_z_score"] = float(np.nanmean(voc["z_score"][c_i].numpy()[m]))
+                row[f"{ch_nm}_amp"] = float(np.nanmean(voc["amp_phys"][c_i].numpy()[osc_m])) if np.any(osc_m) else np.nan
+                if "dphi_deg" in voc:
+                    row[f"{ch_nm}_phase_rad"] = circular_mean_rad(np.deg2rad(voc["dphi_deg"][c_i].numpy()[osc_m])) if np.any(osc_m) else np.nan
+            row.update(
                 {
-                    "filename": img_fp.name,
-                    "cell_id": cid,
-                    "cell_uid": f"{img_fp.stem}__cell_{cid}",
-                    "is_reference": is_ref,
-                    "area_px": n_px,
-                    "n_osc_pixels": int((m & (z_d >= float(z_thresh))).sum()),
-                    "centroid_y": float(ys.mean()),
-                    "centroid_x": float(xs.mean()),
                     "D_mean": d_val,
                     "E_mean": e_val,
                     "log2_ED": l2_ed,
-                    "freq_mhz_mean": float(np.nanmedian(f_d[osc_m])) if np.any(osc_m) else np.nan,
-                    "amp_phys_mean": float(np.nanmedian(a_d[osc_m])) if np.any(osc_m) else np.nan,
-                    "z_score_mean": float(np.nanmedian(z_d[m])),
-                    "dphi_deg_mean": float(np.nanmedian(dphi_e[osc_m])) if np.any(osc_m) else np.nan,
                     "harmonic_lock_frac": float(np.mean(voc["harmonic_lock"][e_ch].numpy()[m])) if has_e else 1.0,
                 }
             )
+            fov_rows.append(row)
 
         fov_df = pd.DataFrame(fov_rows)
         if not fov_df.empty:
@@ -188,7 +212,7 @@ def run_vocoder_atlas_workflow(
                 masks=lbl,
                 pixel_um=px_um,
                 radius_um=coherence_radius_um,
-                freq_col="freq_mhz_mean",
+                freq_col="carrier_freq_mhz",
                 stoich_col="log2_ED" if has_e else None,
             )
             fov_dfs.append(fov_df)
@@ -221,24 +245,25 @@ def run_vocoder_atlas_workflow(
 
     cells_df = pd.concat(fov_dfs, ignore_index=True)
 
-    # Fit 2D reference manifold (D_mean, E_mean) -> freq_mhz_mean (or D_mean, amp_phys_mean for 1ch)
+    # Fit 2D reference manifold (D_mean, E_mean) -> carrier_freq_mhz (or D_mean, carrier_amp for 1ch)
     use_de = "E_mean" in cells_df.columns and cells_df["E_mean"].notna().sum() >= 4
     ref_sub = cells_df[cells_df["is_reference"]]
     if len(ref_sub) < 4:
         ref_sub = cells_df
 
-    y_man_col = "E_mean" if use_de else "amp_phys_mean"
+    y_man_col = "E_mean" if use_de else "carrier_amp"
     manifold: Dict[str, Any] = {}
-    if ref_sub["freq_mhz_mean"].notna().sum() >= 1:
+    if ref_sub["carrier_freq_mhz"].notna().sum() >= 1:
         manifold = fit_reference_manifold(
             ref_sub,
             x_col="D_mean",
             y_col=y_man_col,
-            target_col="freq_mhz_mean",
+            target_col="carrier_freq_mhz",
             bins=manifold_bins,
             min_count=1,
         )
         cells_df = apply_manifold_demodulation(cells_df, manifold, out_prefix="dF")
+    cells_df.attrs["schema_version"] = CANONICAL_SCHEMA_VERSION
 
     out_path = save_dataframe_safely(cells_df, dataframe_output_path or (out_dir / "vocoder_cells.parquet"))
     man_path = out_dir / "vocoder_manifold.npz"

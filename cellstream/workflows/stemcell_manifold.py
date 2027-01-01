@@ -31,7 +31,7 @@ def compute_spatial_coherence_and_geometry(
     masks: Optional[Union[np.ndarray, torch.Tensor]] = None,
     pixel_um: float = 1.0,
     radius_um: float = 45.0,
-    freq_col: str = "freq_mhz_mean",
+    freq_col: str = "carrier_freq_mhz",
     stoich_col: Optional[str] = "log2_ED",
     min_stoich_diff: float = 0.38,
     shell_edges_um: Sequence[float] = (0.0, 22.0, 38.0, 56.0, 78.0),
@@ -42,19 +42,23 @@ def compute_spatial_coherence_and_geometry(
     synchronization metrics (`c_all`, `c_aclonal` restricted to
     `|Delta stoich| > min_stoich_diff`, and radial half-decay `r_half_um`).
     """
+    from ..io import resolve_column_alias
+
     out = compute_mask_geometry(cell_df, masks=masks) if masks is not None else cell_df.copy()
     if out.empty:
         return out
 
-    if "centroid_y" not in out.columns or "centroid_x" not in out.columns or freq_col not in out.columns:
+    eff_freq_col = resolve_column_alias(out, freq_col)
+    if "centroid_y" not in out.columns or "centroid_x" not in out.columns or eff_freq_col is None:
         return out
 
     xy = np.column_stack([out["centroid_x"].to_numpy(float), out["centroid_y"].to_numpy(float)]) * float(pixel_um)
-    freqs = out[freq_col].to_numpy(float)
+    freqs = out[eff_freq_col].to_numpy(float)
     n = len(out)
 
-    has_stoich = stoich_col is not None and stoich_col in out.columns
-    stoich = out[stoich_col].to_numpy(float) if has_stoich else np.zeros(n, dtype=float)
+    eff_stoich_col = resolve_column_alias(out, stoich_col) if stoich_col is not None else None
+    has_stoich = eff_stoich_col is not None and eff_stoich_col in out.columns
+    stoich = out[eff_stoich_col].to_numpy(float) if has_stoich else np.zeros(n, dtype=float)
 
     c_all = np.full(n, np.nan, dtype=np.float32)
     c_aclonal = np.full(n, np.nan, dtype=np.float32)

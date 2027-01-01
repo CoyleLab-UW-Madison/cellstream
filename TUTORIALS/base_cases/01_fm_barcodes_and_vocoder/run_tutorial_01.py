@@ -147,9 +147,9 @@ def save_diagnostic_figure(
 
     # Panel C: Per-cell carrier frequency vs spectral SNR colored by MinE phase lag.
     ax_c = axes[2]
-    freq_col = f"channel_{CARRIER_CHANNEL}_frequencies_mhz_mean"
-    z_col = f"channel_{CARRIER_CHANNEL}_queried_z_score_mean"
-    phase_col = f"channel_{RESPONDER_CHANNEL}_lock_in_phase_mean"
+    freq_col = cs.resolve_column_alias(cell_df, "carrier_freq_mhz", raise_on_missing=True)
+    z_col = cs.resolve_column_alias(cell_df, "carrier_z_score", raise_on_missing=True)
+    phase_col = cs.resolve_column_alias(cell_df, "lock_in_phase_rad", channel=RESPONDER_CHANNEL, raise_on_missing=True)
 
     phase_deg = np.rad2deg(cell_df[phase_col].to_numpy(dtype=np.float64))
     sc = ax_c.scatter(
@@ -237,12 +237,13 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
     )
 
     # Step 3: Segment individual oscillating cells directly from iso-frequency FM domains
-    # on the MinD carrier channel without any external segmentation model.
+    # reusing the Step 2 Phase Vocoder maps (avoiding redundant vocoder computation).
     fm_masks, fm_info = cs.segment_fm_barcodes(
         image,
         carrier_channel=CARRIER_CHANNEL,
         min_freq_mhz=MIN_FREQ_MHZ,
         max_freq_mhz=MAX_FREQ_MHZ,
+        vocoder_features=vocoder_maps,
         metadata=meta,
         return_features=True,
     )
@@ -259,7 +260,7 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
     )
 
     # Step 4: Aggregate single-cell Phase Vocoder and Spatial Lock-In measurements inside
-    # every auto-segmented domain, matching the `fft` + `segment_domains` TOML stages.
+    # every auto-segmented domain, reusing Step 2 `vocoder_maps` directly.
     raw_df = cs.fft.process_image_cellstreams(
         image,
         masks=fm_masks_np,
@@ -267,6 +268,7 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
         min_freq_mhz=MIN_FREQ_MHZ,
         max_freq_mhz=MAX_FREQ_MHZ,
         vocoder=True,
+        vocoder_features=vocoder_maps,
         lock_in=True,
         image_filename=movie_path.name,
         masks_filename=masks_out_path.name,
@@ -289,11 +291,12 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
         output_path=output_dir / "tutorial_01_fm_barcodes_diagnostic.png",
     )
 
-    freq_med = float(cell_df[f"channel_{CARRIER_CHANNEL}_frequencies_mhz_mean"].median())
-    z_med = float(cell_df[f"channel_{CARRIER_CHANNEL}_queried_z_score_mean"].median())
-    mine_lag_deg = float(
-        np.rad2deg(cell_df[f"channel_{RESPONDER_CHANNEL}_lock_in_phase_mean"].median())
-    )
+    freq_col_s = cs.resolve_column_alias(cell_df, "carrier_freq_mhz", raise_on_missing=True)
+    z_col_s = cs.resolve_column_alias(cell_df, "carrier_z_score", raise_on_missing=True)
+    phase_col_s = cs.resolve_column_alias(cell_df, "lock_in_phase_rad", channel=RESPONDER_CHANNEL, raise_on_missing=True)
+    freq_med = float(cell_df[freq_col_s].median())
+    z_med = float(cell_df[z_col_s].median())
+    mine_lag_deg = float(np.rad2deg(cell_df[phase_col_s].median()))
     print(
         f"[Step 5] Saved diagnostic plot -> {fig_path.name}\n"
         f"         Summary: n={len(cell_df)} FM domains, median freq={freq_med:.2f} mHz, "

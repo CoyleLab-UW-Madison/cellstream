@@ -27,7 +27,7 @@ def fit_reference_manifold(
     df: pd.DataFrame,
     x_col: str = "D_mean",
     y_col: str = "E_mean",
-    target_col: str = "freq_mhz_mean",
+    target_col: str = "carrier_freq_mhz",
     bins: int = 20,
     min_count: int = 1,
     smooth_sigma: float = 1.0,
@@ -35,14 +35,22 @@ def fit_reference_manifold(
     """
     Fit an empirical 2D `(x_col, y_col) -> target_col` reference surface with
     normalized Gaussian gap-filling and global equilibrium `F_eq`.
+    Resolves canonical v0.3.0 and legacy v0.2.x column aliases automatically.
     """
-    sub = df[[x_col, y_col, target_col]].dropna()
+    from .io import resolve_column_alias
+
+    x_eff = resolve_column_alias(df, x_col, raise_on_missing=True)
+    y_eff = resolve_column_alias(df, y_col, raise_on_missing=True)
+    t_eff = resolve_column_alias(df, target_col, raise_on_missing=True)
+    assert x_eff is not None and y_eff is not None and t_eff is not None
+
+    sub = df[[x_eff, y_eff, t_eff]].dropna()
     if sub.empty:
         raise ValueError("Cannot fit reference manifold from empty or all-NaN dataframe.")
 
-    xv = sub[x_col].to_numpy(np.float64)
-    yv = sub[y_col].to_numpy(np.float64)
-    zv = sub[target_col].to_numpy(np.float64)
+    xv = sub[x_eff].to_numpy(np.float64)
+    yv = sub[y_eff].to_numpy(np.float64)
+    zv = sub[t_eff].to_numpy(np.float64)
     f_eq = float(np.nanmedian(zv))
 
     if len(sub) < 4 or float(np.ptp(xv)) <= 1e-12 or float(np.ptp(yv)) <= 1e-12:
@@ -50,9 +58,9 @@ def fit_reference_manifold(
         x_min, x_max = float(np.min(xv)) - 1.0, float(np.max(xv)) + 1.0
         y_min, y_max = float(np.min(yv)) - 1.0, float(np.max(yv)) + 1.0
         return {
-            "x_col": x_col,
-            "y_col": y_col,
-            "target_col": target_col,
+            "x_col": x_eff,
+            "y_col": y_eff,
+            "target_col": t_eff,
             "x_bounds": (x_min, x_max),
             "y_bounds": (y_min, y_max),
             "bins": int(bins),
@@ -90,9 +98,9 @@ def fit_reference_manifold(
     grid = np.where(den > 1e-6, num / np.maximum(den, 1e-6), f_eq)
 
     return {
-        "x_col": x_col,
-        "y_col": y_col,
-        "target_col": target_col,
+        "x_col": x_eff,
+        "y_col": y_eff,
+        "target_col": t_eff,
         "x_bounds": (x_min, x_max),
         "y_bounds": (y_min, y_max),
         "bins": nb,
@@ -118,9 +126,12 @@ def apply_manifold_demodulation(
     if out.empty:
         return out
 
-    x_col = manifold["x_col"]
-    y_col = manifold["y_col"]
-    t_col = manifold["target_col"]
+    from .io import resolve_column_alias
+
+    x_col = resolve_column_alias(out, manifold["x_col"], raise_on_missing=True)
+    y_col = resolve_column_alias(out, manifold["y_col"], raise_on_missing=True)
+    t_col = resolve_column_alias(out, manifold["target_col"], raise_on_missing=True)
+    assert x_col is not None and y_col is not None and t_col is not None
     x_min, x_max = manifold["x_bounds"]
     y_min, y_max = manifold["y_bounds"]
     nb = int(manifold["bins"])

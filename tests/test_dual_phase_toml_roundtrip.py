@@ -113,7 +113,8 @@ seat_2_offset_deg = 0.0
     assert root.attrs.get("raw_timeseries_pruned") is True
     assert "masks" in root
     assert "dual_phase" in root and "seat_1" in root["dual_phase"] and "seat_2" in root["dual_phase"]
-    assert "tables" in root and "fft_cells" in root["tables"]
+    assert "tables" in root and "cells" in root["tables"]
+    assert "fft_cells" not in root["tables"]
     assert isinstance(root.attrs.get("cellstream_pipeline_log"), list)
     assert [s["type"] for s in root.attrs["cellstream_pipeline_log"]] == [
         "ingest",
@@ -122,7 +123,7 @@ seat_2_offset_deg = 0.0
         "dual_phase_unmix",
     ]
 
-    df = read_dataframe_from_zarr_group(root["tables"]["fft_cells"])
+    df = read_dataframe_from_zarr_group(root["tables"]["cells"])
     assert df is not None and len(df) == 2
     r1 = df.loc[df["cell_id"] == 1].iloc[0]
     r2 = df.loc[df["cell_id"] == 2].iloc[0]
@@ -130,12 +131,13 @@ seat_2_offset_deg = 0.0
     assert abs(float(r1["seat_2_amp"]) - 3.2) < 0.4
     assert abs(float(r2["seat_1_amp"]) - 0.0) < 0.4
     assert abs(float(r2["seat_2_amp"]) - 5.0) < 0.4
-    assert abs(float(r1["seat_2_theta_deg"]) - (-36.0)) < 2.0
+    assert abs(float(r1["seat_1_angle_deg"]) - 0.0) < 1e-3
+    assert abs(float(r1["seat_2_angle_deg"]) - (-36.0)) < 2.0
     assert float(r1["seat_1_dff_pct"]) > 3.5
     assert float(r2["seat_2_dff_pct"]) > 4.0
 
     # Companion table on disk matches embedded Zarr table
-    tbl_p = Path(root.attrs["fft_cells_table"])
+    tbl_p = Path(root.attrs["cells_table"])
     assert tbl_p.exists()
     df_disk = load_dataframe_safely(tbl_p)
     assert len(df_disk) == 2 and "seat_1_amp" in df_disk.columns
@@ -275,7 +277,7 @@ spatial_weight = "carrier"
     for stem in ("fov_alpha", "fov_beta"):
         assert (out_tables / f"{stem}_fm_masks.tif").exists()
         assert (out_tables / f"{stem}_shifts_2d.parquet").exists() or (out_tables / f"{stem}_shifts_2d.csv").exists()
-        df_t = load_dataframe_safely(out_tables / f"{stem}_fft_cells.parquet")
+        df_t = load_dataframe_safely(out_tables / f"{stem}_cells.parquet")
         assert len(df_t) >= 1
 
     # 2. `output_mode = "compact"`: compact .zarr (NO raw_timeseries / processed!) + 2D maps + masks + source_path + tables
@@ -291,7 +293,8 @@ spatial_weight = "carrier"
         assert "fft" in root and "processed" in root["fft"]
         assert "frequencies_mhz" in root["fft"]["processed"]
         assert "mean_levels" in root["fft"]["processed"]
-        assert "tables" in root and "fft_cells" in root["tables"]
+        assert "tables" in root and "cells" in root["tables"]
+        assert "fft_cells" not in root["tables"]
         assert root.attrs.get("output_mode") == "compact"
         assert root.attrs.get("raw_timeseries_pruned") is True
         assert str(root.attrs.get("source_path") or "").endswith(f"{stem}.tif")
@@ -301,9 +304,9 @@ spatial_weight = "carrier"
     root_full = zarr.open(str(out_full / "fov_alpha.zarr"), mode="r")
     assert "raw_timeseries" in root_full and "processed" in root_full
 
-    df_tables = load_dataframe_safely(out_tables / "fov_alpha_fft_cells.parquet")
-    df_compact = load_dataframe_safely(out_compact / "fov_alpha_fft_cells.parquet")
-    df_full = load_dataframe_safely(out_full / "fov_alpha_fft_cells.parquet")
+    df_tables = load_dataframe_safely(out_tables / "fov_alpha_cells.parquet")
+    df_compact = load_dataframe_safely(out_compact / "fov_alpha_cells.parquet")
+    df_full = load_dataframe_safely(out_full / "fov_alpha_cells.parquet")
     assert len(df_tables) == len(df_compact) == len(df_full)
     for col in ("area_px", "centroid_y", "centroid_x"):
         assert np.allclose(df_tables[col].to_numpy(), df_full[col].to_numpy(), atol=1e-5)
@@ -380,16 +383,17 @@ seat_2_angle_deg = -34.0
     assert zp.exists()
     root = zarr.open(str(zp), mode="r")
     assert "raw_timeseries" not in root and "processed" not in root
-    assert "tables" in root and "fft_cells" in root["tables"]
-    df_zarr = read_dataframe_from_zarr_group(root["tables"]["fft_cells"])
-    df_disk = load_dataframe_safely(out_dir / "dual_phase_3ch_fft_cells.parquet")
+    assert "tables" in root and "cells" in root["tables"]
+    assert "fft_cells" not in root["tables"]
+    df_zarr = read_dataframe_from_zarr_group(root["tables"]["cells"])
+    df_disk = load_dataframe_safely(out_dir / "dual_phase_3ch_cells.parquet")
     assert df_zarr is not None and len(df_zarr) >= 1
     assert len(df_disk) == len(df_zarr)
     cols = set(df_zarr.columns)
     assert any("lock_in_x" in c for c in cols), f"Missing lock_in_x columns: {sorted(cols)}"
-    assert any("queried_amplitude" in c for c in cols), f"Missing queried_amplitude columns: {sorted(cols)}"
-    assert any("frequencies_mhz" in c for c in cols), f"Missing frequencies_mhz columns: {sorted(cols)}"
-    assert {"seat_1_amp", "seat_2_amp", "seat_1_dff_pct", "seat_2_dff_pct", "vif"} <= cols
+    assert any(c.endswith("_amp") for c in cols), f"Missing amp columns: {sorted(cols)}"
+    assert any(c.endswith("_freq_mhz") for c in cols), f"Missing freq_mhz columns: {sorted(cols)}"
+    assert {"carrier_freq_mhz", "carrier_z_score", "carrier_amp", "seat_1_amp", "seat_2_amp", "seat_1_angle_deg", "seat_2_angle_deg", "seat_1_dff_pct", "seat_2_dff_pct", "vif"} <= cols
 
     # Verify all 4 single-cell Pixel Inspector trace views are stapled into the compact Zarr!
     assert "cell_traces" in root

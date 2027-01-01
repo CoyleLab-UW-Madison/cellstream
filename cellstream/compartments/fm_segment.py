@@ -791,6 +791,7 @@ def segment_fm_barcodes(
     window_mode: str = "hann",
     register: bool = False,
     fft_features: Optional[Dict[str, Any]] = None,
+    vocoder_features: Optional[Dict[str, Any]] = None,
     metadata: Optional[Any] = None,
     acquisition_metadata: Optional[Any] = None,
     save_masks_path: Optional[Union[str, Any]] = None,
@@ -911,7 +912,26 @@ def segment_fm_barcodes(
     dev_str = str(device) if device is not None else str(get_compute_device(use_gpu=True))
 
     voc_dict: Optional[Dict[str, Any]] = None
-    if fft_features is not None and not keep_3d:
+    if vocoder_features is not None and isinstance(vocoder_features, dict) and "freq_mhz" in vocoder_features and "z_score" in vocoder_features:
+        voc_dict = vocoder_features
+        f_raw_v = voc_dict["freq_mhz"]
+        z_raw_v = voc_dict["z_score"]
+        a_raw_v = voc_dict.get("amp_phys")
+        f_np = f_raw_v.detach().cpu().numpy() if isinstance(f_raw_v, torch.Tensor) else np.asarray(f_raw_v)
+        z_np = z_raw_v.detach().cpu().numpy() if isinstance(z_raw_v, torch.Tensor) else np.asarray(z_raw_v)
+        a_np = (a_raw_v.detach().cpu().numpy() if isinstance(a_raw_v, torch.Tensor) else np.asarray(a_raw_v)) if a_raw_v is not None else np.zeros_like(f_np)
+        exp_spatial_ndim = 3 if keep_3d else 2
+        if f_np.ndim == exp_spatial_ndim + 1:
+            c_pick = min(car_idx, f_np.shape[0] - 1)
+            f_arr = f_np[c_pick]
+            z_arr = z_np[c_pick]
+            amp_arr = a_np[c_pick]
+        else:
+            f_arr, z_arr, amp_arr = f_np, z_np, a_np
+        v_attrs = voc_dict.get("_attrs") or {}
+        df_step = float(v_attrs.get("df_mhz") or df_mhz)
+        n_band_bins = int(v_attrs.get("n_band_bins") or max(8, int(round((f_max - f_min) / max(df_step, 1e-6)))))
+    elif fft_features is not None and not keep_3d:
         lo_b = int(cutoff_frequency_bin) if (cutoff_frequency_bin is not None and int(cutoff_frequency_bin) > 0) else max(2, int(round(f_min / df_mhz)))
         hi_b = int(max_bin) if (max_bin is not None and int(max_bin) > lo_b) else min(T // 2 + 1, int(math.ceil(f_max / df_mhz)) + 1)
         fm_ext = extract_fm_maps_from_fft(
@@ -1066,6 +1086,7 @@ def resolve_or_auto_segment_masks(
     cutoff_frequency_bin: Optional[int] = None,
     max_bin: Optional[int] = None,
     save_masks_path: Optional[Union[str, Any]] = None,
+    vocoder_features: Optional[Dict[str, Any]] = None,
     device: Optional[str] = None,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
     """
@@ -1116,6 +1137,7 @@ def resolve_or_auto_segment_masks(
         max_freq_mhz=max_freq_mhz,
         cutoff_frequency_bin=cutoff_frequency_bin,
         max_bin=max_bin,
+        vocoder_features=vocoder_features,
         acquisition_metadata=acq,
         save_masks_path=save_masks_path,
         device=device,
