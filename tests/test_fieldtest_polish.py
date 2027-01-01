@@ -317,3 +317,38 @@ def test_p0_2_bundled_example_and_case_study_hook_smoke(tmp_path: Path):
     hook_out = tmp_path / "hook_out"
     run_pipeline(hook_toml, output=str(hook_out))
     assert (hook_out / "hook_manifold_summary.png").is_file()
+
+
+def test_p1_new_filter_masks_by_area_never_mutates_caller_inputs():
+    """`filter_masks_by_area` and `process_image_cellstreams(..., min_area=...)` must not mutate Tensor or ndarray masks in place."""
+    img, masks_np = _make_two_channel_wave(T=64)
+    # Give label 2 a small area (36 px), label 7 (36 px), label 15 larger (48 px)
+    orig_np = masks_np.copy()
+    masks_t = torch.from_numpy(orig_np.copy())
+    orig_t = masks_t.clone()
+
+    # 1. Direct calls on both Tensor and NumPy ndarray
+    filt_t = cs.utils.filter_masks_by_area(masks_t, min_area=40)
+    filt_np = cs.utils.filter_masks_by_area(masks_np, min_area=40)
+
+    assert torch.equal(masks_t, orig_t), "filter_masks_by_area mutated caller torch.Tensor in place!"
+    assert np.array_equal(masks_np, orig_np), "filter_masks_by_area mutated caller np.ndarray in place!"
+    assert set(int(x) for x in torch.unique(filt_t).tolist()) == {0, 15}
+    assert set(int(x) for x in np.unique(filt_np).tolist()) == {0, 15}
+
+    # 2. Through `process_image_cellstreams(..., min_area=40)`
+    df_filt = cs.fft.process_image_cellstreams(
+        img,
+        masks=masks_t,
+        carrier_channel=1,
+        channel_names=["MinE", "MinD"],
+        min_freq_mhz=15.0,
+        max_freq_mhz=100.0,
+        sampling={"fs": 1.0, "N": int(img.shape[0])},
+        vocoder=True,
+        min_area=40,
+        device="cpu",
+    )
+    assert set(df_filt["cell_id"].astype(int)) == {15}
+    assert torch.equal(masks_t, orig_t), "process_image_cellstreams(..., min_area=...) mutated caller masks!"
+

@@ -757,11 +757,14 @@ def filter_masks_by_area(
     to_remove = unique[counts < min_area]
     if len(to_remove) > 0:
         logger.info(f"Removing {len(to_remove)} cells with area < {min_area}")
+        masks_t = masks_t.clone()
         mask_to_zero = torch.isin(masks_t, to_remove)
         masks_t[mask_to_zero] = 0
+    elif not is_numpy:
+        masks_t = masks_t.clone()
 
     if is_numpy:
-        return masks_t.cpu().numpy().astype(orig_dtype, copy=False)
+        return masks_t.cpu().numpy().astype(orig_dtype, copy=True)
     if masks_t.dtype != orig_dtype:
         return masks_t.to(dtype=orig_dtype)
     return masks_t
