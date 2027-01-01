@@ -254,3 +254,51 @@ def run_export_hyperstack_stage(
 
     return {"hyperstacks": exported}
 
+
+@register_stage(
+    "qc_report",
+    category="Export & Visualization",
+    modes=("zarr",),
+    reads=["batch_summary.csv", "<stem>.zarr", "<stem>_cells.parquet", "<stem>_shifts_2d.parquet"],
+    writes=["qc_report.html"],
+    key_params=["title", "max_drift_px_warn", "max_drift_um_warn", "min_snr_z_warn", "z_thresh_thumb"],
+    description="Generate a self-contained batch HTML QC report (`qc_report.html`) with FM thumbnails and warning badges.",
+    dataset_zarr=True,
+)
+def run_qc_report_stage(
+    zarr_path: Union[str, Path],
+    output: Optional[Union[str, Path]] = None,
+    output_path: Optional[Union[str, Path]] = None,
+    title: Optional[str] = None,
+    max_drift_px_warn: float = 8.0,
+    max_drift_um_warn: float = 5.0,
+    min_snr_z_warn: float = 3.5,
+    z_thresh_thumb: float = 3.5,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
+    thumb_px: int = 220,
+) -> Dict[str, Any]:
+    """Generate a self-contained `qc_report.html` summarizing all FOVs in the batch output folder."""
+    from ..qc_report import generate_qc_report
+
+    if not should_persist_sidecars(zarr_path):
+        logger.debug("Skipping qc_report disk HTML export because persist_sidecars=False for %s.", zarr_path)
+        return {"qc_report": None}
+
+    zp = Path(zarr_path)
+    target_dir = Path(output) if output else (zp.parent if zp.suffix.lower() == ".zarr" else zp)
+    report_p = generate_qc_report(
+        target_dir,
+        output_path=output_path,
+        title=title,
+        max_drift_px_warn=float(max_drift_px_warn),
+        max_drift_um_warn=float(max_drift_um_warn),
+        min_snr_z_warn=float(min_snr_z_warn),
+        z_thresh_thumb=float(z_thresh_thumb),
+        min_freq_mhz=min_freq_mhz,
+        max_freq_mhz=max_freq_mhz,
+        thumb_px=int(thumb_px),
+    )
+    return {"qc_report": str(report_p)}
+
+

@@ -232,7 +232,7 @@ register_external_stage(
     in_catalog=False,
 )
 
-from .viz import run_export_hyperstack_stage, run_viz3d_stage
+from .viz import run_export_hyperstack_stage, run_qc_report_stage, run_viz3d_stage
 from .custom import _load_python_callable, run_custom_stage
 
 __all__ = [
@@ -259,6 +259,7 @@ __all__ = [
     "run_ingest_stage",
     "run_lag_align_stage",
     "run_manifold_stage",
+    "run_qc_report_stage",
     "run_register_stage",
     "run_segment_domains_stage",
     "run_stft_stage",

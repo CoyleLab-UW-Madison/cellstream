@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         metadata,
         phase,
         pixels,
+        qc_report,
         registration,
         spatial,
         spectral,
@@ -95,6 +96,7 @@ if TYPE_CHECKING:
         inspect_file_metadata,
     )
     from .phase import phase_velocity, winding_number
+    from .qc_report import generate_qc_report
     from .registration import (
         compute_log_consensus_shifts,
         compute_shift_band_rms_px,
@@ -184,6 +186,7 @@ _LAZY_SUBMODULES: set[str] = {
     "stages",
     "phase",
     "pixels",
+    "qc_report",
     "spatial",
     "runner",
     "tensor",
@@ -301,6 +304,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "render_optical_slice_fm": (".viz3d", "render_optical_slice_fm"),
     "render_volumetric_raycast": (".viz3d", "render_volumetric_raycast"),
     "render_volumetric_wave_movie": (".viz3d", "render_volumetric_wave_movie"),
+    "generate_qc_report": (".qc_report", "generate_qc_report"),
     # phase & spatial
     "phase_velocity": (".phase", "phase_velocity"),
     "winding_number": (".phase", "winding_number"),
@@ -365,6 +369,7 @@ __all__ = [
     "stages",
     "phase",
     "pixels",
+    "qc_report",
     "spatial",
     "load_image",
     "load_masks",
@@ -455,6 +460,7 @@ __all__ = [
     "render_optical_slice_fm",
     "render_volumetric_raycast",
     "render_volumetric_wave_movie",
+    "generate_qc_report",
     "winding_number",
     "crop_zarr_from_masks",
     "paint_masks_with_property",

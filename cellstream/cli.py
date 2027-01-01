@@ -280,6 +280,11 @@ def main() -> None:
         action="store_true",
         help="Catch per-movie exceptions, record failures in batch_summary.csv, continue remaining FOVs, and exit non-zero if any failed",
     )
+    run_parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Generate a self-contained batch HTML QC report (`qc_report.html`) in the output directory after execution",
+    )
 
     # Subcommand: cellstream inspect <path>
     inspect_parser = subparsers.add_parser(
@@ -319,6 +324,17 @@ def main() -> None:
         help="Emit the decomposed multi-stage `[[jobs]]` pipeline instead of the compact macro preset",
     )
 
+    # Subcommand: cellstream report <output_dir>
+    report_parser = subparsers.add_parser(
+        "report",
+        help="Generate a self-contained batch HTML QC report (`qc_report.html`) for an existing CellStream output folder",
+    )
+    report_parser.add_argument("output_dir", help="Batch output directory containing .zarr stores, cell tables, and/or batch_summary.csv")
+    report_parser.add_argument("--output", "-o", default=None, help="Optional HTML output file path (default: <output_dir>/qc_report.html)")
+    report_parser.add_argument("--title", default=None, help="Optional custom report title")
+    report_parser.add_argument("--max-drift-px", type=float, default=8.0, help="Registration drift warning threshold in pixels (default: 8.0)")
+    report_parser.add_argument("--min-snr-z", type=float, default=3.5, help="Median carrier CFAR Z-score warning threshold (default: 3.5)")
+
     # Subcommand: cellstream doctor
     subparsers.add_parser(
         "doctor",
@@ -350,6 +366,7 @@ def main() -> None:
                 shard=args.shard,
                 skip_existing=args.skip_existing,
                 continue_on_error=args.continue_on_error,
+                report=args.report,
             )
         except Exception as e:
             import traceback
@@ -357,6 +374,17 @@ def main() -> None:
             traceback.print_exc()
             print(f"Error executing pipeline: {e}", file=sys.stderr)
             sys.exit(1)
+    elif args.command == "report":
+        from .qc_report import generate_qc_report
+
+        rep_p = generate_qc_report(
+            args.output_dir,
+            output_path=args.output,
+            title=args.title,
+            max_drift_px_warn=args.max_drift_px,
+            min_snr_z_warn=args.min_snr_z,
+        )
+        print(f"Wrote QC report to {rep_p}")
     elif args.command == "doctor":
         report = run_doctor()
         if not report.get("ok", False):

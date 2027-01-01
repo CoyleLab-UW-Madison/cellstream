@@ -72,6 +72,7 @@ GLOBAL_RUNNER_KEYS: Set[str] = {
     "merge_tables",
     "sample_sheet",
     "split_positions",
+    "report",
     "preset",
 }
 
@@ -1701,6 +1702,7 @@ def run_pipeline(
     shard: Optional[str] = None,
     skip_existing: bool = False,
     continue_on_error: bool = False,
+    report: bool = False,
     progress_cb: Optional[Callable[[int, int, str, float, str], Any]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> None:
@@ -1762,6 +1764,7 @@ def run_pipeline(
     merge_tables_flag = bool(defaults.get("merge_tables", False))
     sample_sheet_path = defaults.get("sample_sheet")
     split_positions_flag = bool(defaults.get("split_positions", True))
+    report_flag = bool(report or defaults.get("report", False))
     raw_jobs = config.get("jobs", [])
 
     # Filter disabled jobs (`enabled = false`), logging each skipped entry clearly
@@ -2076,7 +2079,10 @@ def run_pipeline(
                         del mem_root
                     gc.collect()
 
-            # Run any trailing dataset-level stages (e.g., `manifold`, `custom`) over the flushed stores
+            # Persist batch_summary.csv before trailing dataset-level stages so `qc_report` / custom hooks can read it
+            summary_csv = _write_batch_summary(out_dir, summary_rows)
+
+            # Run any trailing dataset-level stages (e.g., `manifold`, `qc_report`, `custom`) over the flushed stores
             if trailing_jobs and any(r["status"] in ("ok", "skipped") for r in summary_rows):
                 prev_out = str(zarr_stage_dir)
                 base_idx = 1 + len(per_movie_jobs)
@@ -2086,7 +2092,7 @@ def run_pipeline(
                         f"\n[bold blue]Step [{s_idx}/{total_jobs}]:[/] Processing job type='[yellow]{job_entry.get('type')}[/]'..."
                     )
                     j_step = dict(job_entry)
-                    if need_temp_zarr_for_tables and not j_step.get("output"):
+                    if (need_temp_zarr_for_tables or str(j_step.get("type", "")).lower() == "qc_report") and not j_step.get("output"):
                         j_step["output"] = str(out_dir)
                     jtype, mode, resolved_params = resolve_job_params(j_step, defaults, prev_out)
                     step_out = run_job(jtype, mode, resolved_params, dry_run=False)
@@ -2106,10 +2112,14 @@ def run_pipeline(
                     f"[dim]Cleaned up transient Zarr staging directory (output_mode='tables'; flat tables remain in {out_dir}).[/]"
                 )
 
-        summary_csv = _write_batch_summary(out_dir, summary_rows)
-
         if merge_tables_flag or sample_sheet_path:
             _merge_cohort_tables(out_dir, work_items, summary_rows, sample_sheet=sample_sheet_path)
+
+        if report_flag:
+            from .qc_report import generate_qc_report
+
+            rep_p = generate_qc_report(out_dir)
+            console.print(f"[bold cyan][OK] Wrote batch QC report:[/] {rep_p}")
 
         if failed_items:
             raise BatchPipelineError(
@@ -2197,5 +2207,11 @@ def run_pipeline(
                     raise
                 except Exception as exc:
                     console.print(f"[yellow]Warning: could not finalize Zarr metadata for {sp}: {exc}[/]")
+
+    if report_flag and defaults.get("output"):
+        from .qc_report import generate_qc_report
+
+        rep_p = generate_qc_report(Path(defaults["output"]))
+        console.print(f"[bold cyan][OK] Wrote batch QC report:[/] {rep_p}")
 
     console.print(f"[bold green][OK] All {total_jobs} job(s) finished.[/]")
