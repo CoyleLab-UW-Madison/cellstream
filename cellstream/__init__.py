@@ -72,9 +72,11 @@ if TYPE_CHECKING:
         load_image,
         load_masks,
         load_zarr,
+        memory_zarr_session,
         open_stream,
         plan_memory_strategy,
         save_dataframe_safely,
+        should_persist_sidecars,
         write_to_zarr,
         write_unified_zarr,
     )
@@ -93,7 +95,7 @@ if TYPE_CHECKING:
         register_wave_safe_3d,
         warp_label_masks,
     )
-    from .runner import run_pipeline
+    from .runner import PipelineCancelledError, execute_stages_on_zarr, run_pipeline
     from .spatial import crop_zarr_from_masks, paint_masks_with_property
     from .spectral import (
         detect_perturbation_gap,
@@ -200,6 +202,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "LazyMovieStream": (".io", "LazyMovieStream"),
     "open_stream": (".io", "open_stream"),
     "plan_memory_strategy": (".io", "plan_memory_strategy"),
+    "memory_zarr_session": (".io", "memory_zarr_session"),
+    "should_persist_sidecars": (".io", "should_persist_sidecars"),
     # metadata
     "AcquisitionMetadata": (".metadata", "AcquisitionMetadata"),
     "inspect_file_metadata": (".metadata", "inspect_file_metadata"),
@@ -243,6 +247,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "track_isofreq_domains_4d": (".compartments", "track_isofreq_domains_4d"),
     # runner, stages, workflows, zstack, large_data
     "run_pipeline": (".runner", "run_pipeline"),
+    "execute_stages_on_zarr": (".runner", "execute_stages_on_zarr"),
+    "PipelineCancelledError": (".runner", "PipelineCancelledError"),
     "list_pipeline_stages": (".stages", "list_pipeline_stages"),
     "list_workflow_templates": (".workflows", "list_workflow_templates"),
     "write_workflow_template": (".workflows", "write_workflow_template"),

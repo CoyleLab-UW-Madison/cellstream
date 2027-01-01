@@ -1754,9 +1754,10 @@ def extract_cell_inspector_trace_bank(
 
     K = k_hi - k_lo + 1
     bs = max(1024, int(batch_pixels))
-    t_lin_d = torch.linspace(-1.0, 1.0, T_ph, dtype=torch.float32, device=dev)
+    fft_dtype = torch.float64 if dev.type == "cpu" else torch.float32
+    t_lin_d = torch.linspace(-1.0, 1.0, T_ph, dtype=fft_dtype, device=dev)
     denom_t_d = float(torch.sum(t_lin_d * t_lin_d).item()) or 1e-12
-    win_d = torch.from_numpy(np.hanning(T_ph).astype(np.float32)).to(dev)
+    win_d = torch.from_numpy(np.hanning(T_ph)).to(device=dev, dtype=fft_dtype)
 
     mov_car_cpu = mov_t[ph_s0:ph_s1, car_ch]  # (T_ph, H, W) view without copying memory
     fg_ys_t = torch.from_numpy(fg_ys)
@@ -1767,7 +1768,7 @@ def extract_cell_inspector_trace_bank(
     cell_pow = torch.zeros((K, N), dtype=torch.float64, device=dev)
     for s in range(0, M, bs):
         e = min(s + bs, M)
-        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)  # (T_ph, B)
+        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=fft_dtype)  # (T_ph, B)
         blk = torch.nan_to_num(blk, nan=0.0)
         blk_c = blk - blk.mean(dim=0, keepdim=True)
         slope = (blk_c * t_lin_d[:, None]).sum(dim=0, keepdim=True) / denom_t_d
@@ -1803,7 +1804,7 @@ def extract_cell_inspector_trace_bank(
     for s in range(0, M, bs):
         e = min(s + bs, M)
         B = e - s
-        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=torch.float32)
+        blk = mov_car_cpu[:, fg_ys_t[s:e], fg_xs_t[s:e]].to(dev, dtype=fft_dtype)
         blk = torch.nan_to_num(blk, nan=0.0)
         blk_c = blk - blk.mean(dim=0, keepdim=True)
         slope = (blk_c * t_lin_d[:, None]).sum(dim=0, keepdim=True) / denom_t_d
@@ -2043,6 +2044,8 @@ def extract_cell_inspector_trace_bank(
         "pole_ab": pole_ab,
         "cell_mean": cell_mean,
         "peak_yx": peak_yx,
+        "coherence_r": coherence_r_c.astype(np.float32, copy=False),
+        "carrier_freq_hz": f0_hz_c.astype(np.float32, copy=False),
         "_attrs": {
             "carrier_channel": int(car_ch),
             "dt_s": eff_dt_val,
@@ -2059,5 +2062,4 @@ def extract_cell_inspector_trace_bank(
         tau_map = np.full((H, W), np.nan, dtype=np.float32)
         tau_map[fg_ys, fg_xs] = tau_s_p.astype(np.float32)
         out_bank["arrival_delay_s_map"] = tau_map
-        out_bank["carrier_freq_hz"] = f0_hz_c.astype(np.float32)
     return out_bank

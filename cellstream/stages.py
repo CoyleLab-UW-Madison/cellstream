@@ -42,7 +42,10 @@ from .io import (
     load_image,
     load_masks,
     open_pipeline_zarr,
+    read_dataframe_from_zarr_group,
     save_dataframe_safely,
+    should_persist_sidecars,
+    write_dataframe_to_zarr_group,
     write_unified_zarr,
 )
 from .manifolds import (
@@ -85,6 +88,10 @@ from .workflows._common import (
 from .zstack import estimate_dark_offset, find_tissue_bbox_3d, pool_volume_xy
 
 logger = logging.getLogger(__name__)
+
+
+class PipelineCancelledError(RuntimeError):
+    """Raised when a cooperative `cancel_check()` callback signals pipeline cancellation."""
 
 
 STAGE_CATALOG: List[Dict[str, Any]] = [
@@ -397,9 +404,14 @@ def _write_acq_meta(root: Any, meta: AcquisitionMetadata) -> None:
     root.attrs["acquisition"] = meta.to_dict()
 
 
-def _resolve_output_dir(store_path: Path, output: Optional[Union[str, Path]]) -> Path:
+def _resolve_output_dir(
+    store_path: Path,
+    output: Optional[Union[str, Path]],
+    root: Any = None,
+) -> Path:
     out_dir = Path(output) if output else store_path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if should_persist_sidecars(root if root is not None else store_path):
+        out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir
 
 
@@ -522,9 +534,9 @@ def _build_and_save_domain_table(
         rows.append(row)
 
     df = pd.DataFrame(rows)
-    saved = save_dataframe_safely(df, out_dir / f"{stem}_cells.parquet")
-    root.attrs["cells_table"] = str(saved)
-    from .io import write_dataframe_to_zarr_group
+    if should_persist_sidecars(root):
+        saved = save_dataframe_safely(df, out_dir / f"{stem}_cells.parquet")
+        root.attrs["cells_table"] = str(saved)
     write_dataframe_to_zarr_group(root, "cells", df)
     return df
 
@@ -701,33 +713,45 @@ def run_ingest_stage(
 def run_lag_align_stage(
     zarr_path: Union[str, Path],
     output: Optional[Union[str, Path]] = None,
-    channel_delays_s: Optional[Sequence[float]] = None,
+    channel_delays_s: Optional[Union[str, Sequence[float]]] = None,
     align_to_channel: Optional[int] = None,
     carrier_channel: int = 0,
 ) -> Dict[str, Any]:
     """Compensate sequential multi-channel acquisition lag in Fourier space on Zarr store(s)."""
     processed: List[str] = []
+    applied_any = False
     for sp in iter_zarr_stores(zarr_path):
         root = _open_group_rw(sp)
         ts, _ = _get_active_timeseries(root)
         meta = _read_acq_meta(root, sp)
         C = int(ts.shape[2] if ts.dim() == 5 else ts.shape[1])
-        delays = list(channel_delays_s) if channel_delays_s is not None else list(meta.channel_delays_s or [])
+        is_auto = channel_delays_s is None or (
+            isinstance(channel_delays_s, str) and channel_delays_s.strip().lower() in ("", "auto")
+        )
+        delays = list(meta.channel_delays_s or []) if is_auto else [float(x) for x in channel_delays_s]
         ref_ch = min(max(0, int(align_to_channel if align_to_channel is not None else carrier_channel)), C - 1)
 
-        if delays and any(abs(float(d) - float(delays[ref_ch] if ref_ch < len(delays) else 0.0)) > 1e-6 for d in delays[:C]):
+        did_shift = bool(
+            delays
+            and any(abs(float(d) - float(delays[ref_ch] if ref_ch < len(delays) else 0.0)) > 1e-6 for d in delays[:C])
+        )
+        if did_shift:
+            eff_delays = [float(d) for d in delays[:C]] + [0.0] * max(0, C - len(delays))
             aligned = shift_channel_lag_fourier(
                 ts,
                 dt_s=float(meta.dt_s or 1.0),
-                channel_delays_s=delays[:C],
+                channel_delays_s=eff_delays,
                 align_to_channel=ref_ch,
             )
             _write_zarr_array(root, "processed", aligned)
             meta.channel_delays_s = [0.0] * C
             _write_acq_meta(root, meta)
+            root.attrs["lag_align_compensated_delays_s"] = eff_delays
+            applied_any = True
+        root.attrs["lag_align_applied"] = did_shift
         processed.append(str(sp))
 
-    return {"stores": processed}
+    return {"stores": processed, "applied": applied_any}
 
 
 def run_register_stage(
@@ -787,8 +811,10 @@ def run_register_stage(
             _write_zarr_array(root, "processed", reg_vol)
             _write_zarr_array(root, "registration/shifts_zyx", shifts)
             df_s = build_shifts_3d_dataframe(shifts, dt_s=dt_s, voxel_um=meta.voxel_um, pool_xy=1)
-            saved = save_dataframe_safely(df_s, out_dir / f"{stem}_shifts_3d.parquet")
-            telemetry_paths.append(str(saved))
+            write_dataframe_to_zarr_group(root, "shifts_3d", df_s)
+            if should_persist_sidecars(root):
+                saved = save_dataframe_safely(df_s, out_dir / f"{stem}_shifts_3d.parquet")
+                telemetry_paths.append(str(saved))
         elif ts.dim() == 4:
             C = int(ts.shape[1])
             rch = min(max(0, int(reg_channel)), C - 1)
@@ -831,8 +857,10 @@ def run_register_stage(
                         "dx_px": s_np[:, 1],
                     }
                 )
-                saved = save_dataframe_safely(df_s, out_dir / f"{stem}_shifts_2d.parquet")
-                telemetry_paths.append(str(saved))
+                write_dataframe_to_zarr_group(root, "shifts_2d", df_s)
+                if should_persist_sidecars(root):
+                    saved = save_dataframe_safely(df_s, out_dir / f"{stem}_shifts_2d.parquet")
+                    telemetry_paths.append(str(saved))
             else:
                 reg_img, tmats = register_and_transform_image_timeseries(
                     ts,
@@ -1074,6 +1102,8 @@ def run_segment_domains_stage(
     carrier_channel: int = 0,
     d_channel: Optional[int] = None,
     e_channel: Optional[int] = 1,
+    min_freq_mhz: Optional[float] = None,
+    max_freq_mhz: Optional[float] = None,
     z_thresh: Union[float, str] = "auto",
     freq_cliff_mhz: Union[float, str] = "auto",
     min_area_px: Union[int, str] = "auto",
@@ -1170,6 +1200,8 @@ def run_segment_domains_stage(
                 ts_seg,
                 carrier_channel=car_ch,
                 dt_s=dt_s,
+                min_freq_mhz=min_freq_mhz,
+                max_freq_mhz=max_freq_mhz,
                 z_thresh=z_thresh,
                 freq_cliff_mhz=freq_cliff_mhz,
                 min_area_px=min_area_px,
@@ -1191,10 +1223,10 @@ def run_segment_domains_stage(
         if lbl.ndim == 3:
             _write_zarr_array(root, "masks_3d", lbl)
 
-        if save_masks_tif:
+        if save_masks_tif and should_persist_sidecars(root):
             import tifffile
 
-            out_dir = _resolve_output_dir(sp, output)
+            out_dir = _resolve_output_dir(sp, output, root=root)
             stem = _clean_stem(sp)
             tif_p = out_dir / f"{stem}_fm_masks.tif"
             tifffile.imwrite(str(tif_p), lbl.astype(np.uint16 if int(lbl.max()) < 65535 else np.int32))
@@ -1443,11 +1475,16 @@ def run_windowed_vocoder_stage(
                 if iso:
                     _write_zarr_array(root, "navigator/isochrons_struts", iso["struts"])
                     _write_zarr_array(root, "navigator/isochrons_fulcrum_amp", iso["fulcrum_amp"])
-                nav_saved = save_dataframe_safely(pd.DataFrame(cell_rows), out_dir / f"{stem}_navigator_cells.parquet")
-                out_tables.append(str(nav_saved))
+                nav_df = pd.DataFrame(cell_rows)
+                write_dataframe_to_zarr_group(root, "navigator_cells", nav_df)
+                if should_persist_sidecars(root):
+                    nav_saved = save_dataframe_safely(nav_df, out_dir / f"{stem}_navigator_cells.parquet")
+                    out_tables.append(str(nav_saved))
 
-            w_saved = save_dataframe_safely(win_df, out_dir / f"{stem}_windows.parquet")
-            out_tables.append(str(w_saved))
+            write_dataframe_to_zarr_group(root, "windows", win_df)
+            if should_persist_sidecars(root):
+                w_saved = save_dataframe_safely(win_df, out_dir / f"{stem}_windows.parquet")
+                out_tables.append(str(w_saved))
 
     return {"window_tables": out_tables}
 
@@ -1509,9 +1546,11 @@ def run_track_4d_stage(
         if relabeled:
             _write_zarr_array(root, "tracked_masks_4d", np.stack(relabeled, axis=0))
 
-        out_dir = _resolve_output_dir(sp, output)
-        saved = save_dataframe_safely(tracks_df, out_dir / f"{_clean_stem(sp)}_tracks_4d.parquet")
-        track_tables.append(str(saved))
+        write_dataframe_to_zarr_group(root, "tracks_4d", tracks_df)
+        if should_persist_sidecars(root):
+            out_dir = _resolve_output_dir(sp, output, root=root)
+            saved = save_dataframe_safely(tracks_df, out_dir / f"{_clean_stem(sp)}_tracks_4d.parquet")
+            track_tables.append(str(saved))
 
     return {"track_tables": track_tables}
 
@@ -1620,8 +1659,10 @@ def run_coupled_cwt_stage(
             )
             cdf.insert(0, "cell_id", [int(c) for c in cids])
             cdf.insert(0, "store_stem", stem)
-            saved = save_dataframe_safely(cdf, out_dir / f"{stem}_coupling_cells.parquet")
-            out_tables.append(str(saved))
+            write_dataframe_to_zarr_group(root, "coupling_cells", cdf)
+            if should_persist_sidecars(root):
+                saved = save_dataframe_safely(cdf, out_dir / f"{stem}_coupling_cells.parquet")
+                out_tables.append(str(saved))
             _write_zarr_array(root, "coupled_cwt/carrier_amp", cwt_out["carrier_amp"])
             _write_zarr_array(root, "coupled_cwt/carrier_freq_mhz", cwt_out["carrier_freq_mhz"])
 
@@ -1640,9 +1681,12 @@ def run_coupled_cwt_stage(
                 min_z_floor=min_z_floor,
                 min_r_floor=min_r_floor,
             )
-            s_ev = save_dataframe_safely(ev_df, out_dir / f"{stem}_burst_events.parquet")
-            s_sm = save_dataframe_safely(sum_df, out_dir / f"{stem}_burst_summary.parquet")
-            out_tables.extend([str(s_ev), str(s_sm)])
+            write_dataframe_to_zarr_group(root, "burst_events", ev_df)
+            write_dataframe_to_zarr_group(root, "burst_summary", sum_df)
+            if should_persist_sidecars(root):
+                s_ev = save_dataframe_safely(ev_df, out_dir / f"{stem}_burst_events.parquet")
+                s_sm = save_dataframe_safely(sum_df, out_dir / f"{stem}_burst_summary.parquet")
+                out_tables.extend([str(s_ev), str(s_sm)])
             if not sum_df.empty:
                 _write_zarr_array(root, "coupled_cwt/cell_ids", sum_df["cell_id"].to_numpy(np.int64))
                 _write_zarr_array(root, "coupled_cwt/peak_score", sum_df["peak_score"].to_numpy(np.float32))
@@ -1687,11 +1731,13 @@ def run_manifold_stage(
 
     for sp in stores:
         root = _open_group_rw(sp)
+        df = None
         tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
-        if tbl_p is None:
-            continue
-        df = load_dataframe_safely(tbl_p)
-        if not df.empty:
+        if tbl_p is not None:
+            df = load_dataframe_safely(tbl_p)
+        elif "tables" in root and "cells" in root["tables"]:
+            df = read_dataframe_from_zarr_group(root["tables"]["cells"])
+        if df is not None and not df.empty:
             per_store_dfs.append((sp, root, df))
 
     if not per_store_dfs:
@@ -1714,19 +1760,25 @@ def run_manifold_stage(
     )
 
     updated_dfs: List[pd.DataFrame] = []
+    any_persist = False
     for sp, root, df in per_store_dfs:
         demod = apply_manifold_demodulation(df, manifold)
-        out_dir = _resolve_output_dir(sp, output)
-        saved = save_dataframe_safely(demod, out_dir / f"{_clean_stem(sp)}_cells.parquet")
-        root.attrs["cells_table"] = str(saved)
+        write_dataframe_to_zarr_group(root, "cells", demod)
+        if should_persist_sidecars(root):
+            any_persist = True
+            out_dir = _resolve_output_dir(sp, output, root=root)
+            saved = save_dataframe_safely(demod, out_dir / f"{_clean_stem(sp)}_cells.parquet")
+            root.attrs["cells_table"] = str(saved)
         _write_zarr_array(root, "manifold/grid", np.asarray(manifold["grid"], dtype=np.float32))
         root.attrs["manifold_f_eq"] = float(manifold["f_eq"])
         updated_dfs.append(demod)
 
-    top_out_dir = Path(output) if output else (Path(zarr_path) if Path(zarr_path).is_dir() and not _is_zarr_store_dir(Path(zarr_path)) else Path(zarr_path).parent)
     combined_demod = pd.concat(updated_dfs, ignore_index=True)
-    saved_all = save_dataframe_safely(combined_demod, top_out_dir / "cells_manifold.parquet")
-    return {"manifold_table": str(saved_all), "f_eq": float(manifold["f_eq"])}
+    if any_persist and should_persist_sidecars(zarr_path):
+        top_out_dir = Path(output) if output else (Path(zarr_path) if Path(zarr_path).is_dir() and not _is_zarr_store_dir(Path(zarr_path)) else Path(zarr_path).parent)
+        saved_all = save_dataframe_safely(combined_demod, top_out_dir / "cells_manifold.parquet")
+        return {"manifold_table": str(saved_all), "f_eq": float(manifold["f_eq"])}
+    return {"manifold_table": None, "f_eq": float(manifold["f_eq"])}
 
 
 def run_coherence_stage(
@@ -1742,11 +1794,13 @@ def run_coherence_stage(
     updated_paths: List[str] = []
     for sp in iter_zarr_stores(zarr_path):
         root = _open_group_rw(sp)
+        df = None
         tbl_p = _resolve_table_path(sp, root, "cells_table", f"{_clean_stem(sp)}_cells.parquet", out_hint)
-        if tbl_p is None:
-            continue
-        df = load_dataframe_safely(tbl_p)
-        if df.empty or "masks" not in root:
+        if tbl_p is not None:
+            df = load_dataframe_safely(tbl_p)
+        elif "tables" in root and "cells" in root["tables"]:
+            df = read_dataframe_from_zarr_group(root["tables"]["cells"])
+        if df is None or df.empty or "masks" not in root:
             continue
         meta = _read_acq_meta(root, sp)
         px_um = float((meta.voxel_um or {}).get("x") or 1.0)
@@ -1761,10 +1815,12 @@ def run_coherence_stage(
             stoich_col=stoich_col,
             min_stoich_diff=min_stoich_diff,
         )
-        out_dir = _resolve_output_dir(sp, output)
-        saved = save_dataframe_safely(coh_df, out_dir / f"{_clean_stem(sp)}_cells.parquet")
-        root.attrs["cells_table"] = str(saved)
-        updated_paths.append(str(saved))
+        write_dataframe_to_zarr_group(root, "cells", coh_df)
+        if should_persist_sidecars(root):
+            out_dir = _resolve_output_dir(sp, output, root=root)
+            saved = save_dataframe_safely(coh_df, out_dir / f"{_clean_stem(sp)}_cells.parquet")
+            root.attrs["cells_table"] = str(saved)
+            updated_paths.append(str(saved))
 
     return {"cells_tables": updated_paths}
 
@@ -1886,7 +1942,10 @@ def run_viz3d_stage(
             scs = _read_zarr_np(root["coupled_cwt"]["peak_score"])
             resp_vals = {int(c): float(s) for c, s in zip(cids, scs)}
 
-        out_dir = _resolve_output_dir(sp, output)
+        if not should_persist_sidecars(root):
+            logger.debug("Skipping viz3d disk PNG export because persist_sidecars=False for %s.", sp)
+            continue
+        out_dir = _resolve_output_dir(sp, output, root=root)
         stem = _clean_stem(sp)
         ts_5d = None
         for m_name in req_modes:
@@ -2006,7 +2065,10 @@ def run_export_hyperstack_stage(
                 raise KeyError(f"Requested source_key '{source_key}' not found in {sp}")
             arr = _read_zarr_np(root[source_key])
 
-        out_dir = _resolve_output_dir(sp, output)
+        if not should_persist_sidecars(root):
+            logger.debug("Skipping export_hyperstack disk TIFF export because persist_sidecars=False for %s.", sp)
+            continue
+        out_dir = _resolve_output_dir(sp, output, root=root)
         out_tif = out_dir / f"{_clean_stem(sp)}_hyperstack.tif"
         luts = list(channel_luts) if channel_luts is not None else ["Magenta", "Green", "Cyan", "Fire"]
         export_imagej_hyperstack(
@@ -2086,15 +2148,23 @@ def run_custom_stage(
     result = fn(**call_kw)
 
     if isinstance(result, pd.DataFrame):
-        if dataframe_output_path:
-            out_tbl = Path(dataframe_output_path)
+        if zarr_path and not should_persist_sidecars(zarr_path):
+            root_c = _open_group_rw(zarr_path)
+            tkey = str(table_name or "custom_table")
+            for ext_s in (".parquet", ".csv", ".tsv"):
+                if tkey.endswith(ext_s):
+                    tkey = tkey[: -len(ext_s)]
+            write_dataframe_to_zarr_group(root_c, tkey, result)
         else:
-            out_dir = Path(output) if output else (Path(zarr_path).parent if zarr_path else Path.cwd())
-            out_dir.mkdir(parents=True, exist_ok=True)
-            tname = table_name or (f"{_clean_stem(Path(zarr_path))}_custom" if zarr_path and _is_zarr_store_dir(Path(zarr_path)) else "custom_table")
-            fname = tname if tname.endswith((".parquet", ".csv", ".tsv")) else f"{tname}.parquet"
-            out_tbl = out_dir / fname
-        save_dataframe_safely(result, out_tbl)
+            if dataframe_output_path:
+                out_tbl = Path(dataframe_output_path)
+            else:
+                out_dir = Path(output) if output else (Path(zarr_path).parent if zarr_path else Path.cwd())
+                out_dir.mkdir(parents=True, exist_ok=True)
+                tname = table_name or (f"{_clean_stem(Path(zarr_path))}_custom" if zarr_path and _is_zarr_store_dir(Path(zarr_path)) else "custom_table")
+                fname = tname if tname.endswith((".parquet", ".csv", ".tsv")) else f"{tname}.parquet"
+                out_tbl = out_dir / fname
+            save_dataframe_safely(result, out_tbl)
 
     if isinstance(result, (str, Path)):
         return str(result)
@@ -2427,9 +2497,10 @@ def run_dual_phase_unmix_stage(
             df_out["vif"] = vif_arr.astype(np.float32, copy=False)
 
             write_dataframe_to_zarr_group(root, tk, df_out)
-            tbl_p = out_dir / f"{stem}_{tk}.parquet"
-            saved_p = save_dataframe_safely(df_out, tbl_p)
-            root.attrs[f"{tk}_table"] = str(saved_p)
-            out_tables.append(str(saved_p))
+            if should_persist_sidecars(root):
+                tbl_p = out_dir / f"{stem}_{tk}.parquet"
+                saved_p = save_dataframe_safely(df_out, tbl_p)
+                root.attrs[f"{tk}_table"] = str(saved_p)
+                out_tables.append(str(saved_p))
 
     return {"unmixed_tables": out_tables}

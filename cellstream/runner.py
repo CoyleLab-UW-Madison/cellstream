@@ -347,6 +347,8 @@ STAGE_PARAM_SPECS: Dict[str, Set[str]] = {
         "segment_method",
         "carrier_channel",
         "e_channel",
+        "min_freq_mhz",
+        "max_freq_mhz",
         "z_thresh",
         "freq_cliff_mhz",
         "min_area_px",
@@ -1374,7 +1376,7 @@ def run_job(
         fn_kwargs.pop("mask_pattern", None)
         fn_kwargs.pop("include_glob", None)
         fn_kwargs.pop("exclude_glob", None)
-    if job_type == "fft" and "use_gpu" in fn_kwargs:
+    if job_type in ("fft", "vocoder", "windowed_vocoder", "track_4d", "coupled_cwt") and "use_gpu" in fn_kwargs:
         use_gpu_flag = bool(fn_kwargs.pop("use_gpu"))
         if "device" not in fn_kwargs:
             from .utils import get_compute_device
@@ -1601,8 +1603,123 @@ def _split_streamable_ingest_prefix(jobs: List[Dict[str, Any]]) -> Tuple[List[Di
     return per_movie, list(jobs[split_idx:])
 
 
+from .stages import PipelineCancelledError
+
+
 class BatchPipelineError(RuntimeError):
     """Raised at the end of a `--continue-on-error` batch run when one or more movies failed."""
+
+
+def check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
+    """Raise `PipelineCancelledError` if a cooperative cancellation callback returns True."""
+    if cancel_check is not None and bool(cancel_check()):
+        raise PipelineCancelledError("Pipeline execution cancelled.")
+
+
+def execute_stages_on_zarr(
+    zarr_path: Union[str, Path],
+    stages: Sequence[Dict[str, Any]],
+    defaults: Optional[Dict[str, Any]] = None,
+    *,
+    progress_cb: Optional[Callable[[int, int, str, float, str], Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    output: Optional[Union[str, Path]] = None,
+    on_stage_done: Optional[Callable[[int, int, str, str, Dict[str, Any]], Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute an ordered sequence of Zarr-backed pipeline stage dicts against an existing
+    disk or in-memory Zarr store (`memory_zarr_session`) using the exact same `JOB_DISPATCH`
+    and stage implementations as `cellstream run`.
+
+    Parameters
+    ----------
+    zarr_path : str or Path
+        Path (or virtual `memory_zarr_session` path) to the hydrated Zarr store.
+    stages : sequence of dict
+        Ordered stage dicts, each with `'type'`, optional `'name'`, optional `'enabled'`,
+        and either flat parameter keys or a nested `'params'` dict.
+    defaults : dict, optional
+        Shared default parameters inherited by each stage unless overridden.
+    progress_cb : callable, optional
+        Framework-agnostic callback `(stage_idx, total_stages, stage_name, fraction, message)`.
+    cancel_check : callable, optional
+        Cooperative cancellation predicate returning `True` to abort with `PipelineCancelledError`.
+    output : str or Path, optional
+        Optional output directory passed to stages when sidecar persistence is enabled.
+
+    Returns
+    -------
+    dict
+        `{"executed": list[dict], "skipped": list[str]}` describing each stage run.
+    """
+    base_defaults = dict(defaults or {})
+    if output is not None:
+        base_defaults.setdefault("output", str(output))
+
+    active_stages: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    for idx, raw_st in enumerate(stages, start=1):
+        if not isinstance(raw_st, dict):
+            continue
+        if not bool(raw_st.get("enabled", True)):
+            st_name = str(raw_st.get("name") or raw_st.get("type") or f"stage_{idx}")
+            skipped.append(f"Skipped disabled stage '{st_name}' (enabled=false).")
+            continue
+        active_stages.append(raw_st)
+
+    total = len(active_stages)
+    executed: List[Dict[str, Any]] = []
+    prev_out = str(zarr_path)
+
+    for idx, raw_st in enumerate(active_stages):
+        check_cancelled(cancel_check)
+        stype = str(raw_st.get("type") or "").strip().lower()
+        sname = str(raw_st.get("name") or stype or f"stage_{idx + 1}")
+        if stype in ("ingest", "manifest"):
+            skipped.append(f"Skipped '{sname}' (type='{stype}'; store already hydrated).")
+            continue
+        if stype not in JOB_DISPATCH or JOB_DISPATCH[stype].get("zarr") is None:
+            skipped.append(f"Skipped unsupported Zarr stage '{sname}' (type='{stype}').")
+            continue
+
+        # Normalize either flat job dict or `{"type": ..., "name": ..., "params": {...}}`
+        if isinstance(raw_st.get("params"), dict):
+            job_entry = dict(raw_st["params"])
+            job_entry["type"] = stype
+            job_entry["name"] = sname
+        else:
+            job_entry = dict(raw_st)
+            job_entry["type"] = stype
+            job_entry["name"] = sname
+        job_entry.setdefault("input", prev_out)
+        if output is not None and "output" not in job_entry:
+            job_entry["output"] = str(output)
+
+        if progress_cb is not None:
+            progress_cb(idx, max(1, total), sname, float(idx) / max(1, total), f"Stage {idx + 1}/{total}: {sname} ({stype})")
+
+        jtype, mode, resolved_params = resolve_job_params(job_entry, base_defaults, prev_out)
+        check_cancelled(cancel_check)
+        step_out = run_job(jtype, mode, resolved_params, dry_run=False)
+        check_cancelled(cancel_check)
+
+        if step_out is not None and str(step_out):
+            prev_out = str(step_out)
+        clean_p = {k: v for k, v in resolved_params.items() if k not in ("input", "output", "images", "masks")}
+        executed.append(
+            {
+                "type": jtype,
+                "name": sname,
+                "mode": mode,
+                "params": clean_p,
+            }
+        )
+        if on_stage_done is not None:
+            on_stage_done(idx, total, jtype, sname, clean_p)
+        if progress_cb is not None:
+            progress_cb(idx + 1, max(1, total), sname, float(idx + 1) / max(1, total), f"Finished {idx + 1}/{total}: {sname}")
+
+    return {"executed": executed, "skipped": skipped}
 
 
 @dataclass
@@ -2297,6 +2414,8 @@ def _run_dry_run_preflight(
                         else (f"[bold yellow]{p_cnt}[/]" if p_cnt > 1 else "1")
                     )
                     mem_str = f"{plan.output_float32_bytes / (1024**2):.1f} MB ({plan.recommended_mode})"
+                except PipelineCancelledError:
+                    raise
                 except Exception as exc:
                     axes_shape = f"[red]inspect error: {exc}[/]"
                     dt_str = "?"
@@ -2342,6 +2461,8 @@ def run_pipeline(
     shard: Optional[str] = None,
     skip_existing: bool = False,
     continue_on_error: bool = False,
+    progress_cb: Optional[Callable[[int, int, str, float, str], Any]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> None:
     """
     Parse and execute a multi-step job pipeline from a TOML configuration file.
@@ -2521,6 +2642,7 @@ def run_pipeline(
             zarr_stage_dir = Path(temp_zarr_ctx.name) if temp_zarr_ctx is not None else out_dir
 
             for mov_i, item in enumerate(work_items, start=1):
+                check_cancelled(cancel_check)
                 state_path = state_dir / f"{item.stem}.done.json"
                 pos_lbl = f" [pos {item.position}]" if item.position is not None else ""
                 console.print(f"\n[bold magenta]━━ Item [{mov_i}/{len(work_items)}]: {item.image_path.name}{pos_lbl} ({item.stem}) ━━[/]")
@@ -2583,7 +2705,16 @@ def run_pipeline(
                     # Steps 2..K: Run all per-movie chained stages against `virtual_store`
                     prev_out = str(virtual_store)
                     for s_off, job_entry in enumerate(per_movie_jobs, start=2):
-                        j_lbl = job_entry.get("type")
+                        check_cancelled(cancel_check)
+                        j_lbl = str(job_entry.get("type") or "")
+                        if progress_cb is not None:
+                            progress_cb(
+                                s_off - 1,
+                                total_jobs,
+                                j_lbl,
+                                float(s_off - 1) / max(1, total_jobs),
+                                f"{item.stem}: stage {s_off}/{total_jobs} ({j_lbl})",
+                            )
                         console.print(
                             f"[bold blue]Step [{s_off}/{total_jobs}]:[/] Processing job type='[yellow]{j_lbl}[/]'..."
                         )
@@ -2592,6 +2723,7 @@ def run_pipeline(
                             j_step["output"] = str(out_dir)
                         jtype, mode, resolved_params = resolve_job_params(j_step, defaults, prev_out)
                         run_job(jtype, mode, resolved_params, dry_run=False)
+                        check_cancelled(cancel_check)
                         ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
                         # Free raw_timeseries immediately once `processed` replaces it to cut peak RAM in half
                         if (
@@ -2671,6 +2803,8 @@ def run_pipeline(
                             "error": "",
                         }
                     )
+                except PipelineCancelledError:
+                    raise
                 except Exception as exc:
                     elapsed = time.perf_counter() - t0_item
                     ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
@@ -2799,6 +2933,8 @@ def run_pipeline(
                             console.print(
                                 f"[dim]Removed transient Zarr store {sp.name} (output_mode='tables').[/]"
                             )
+                        except PipelineCancelledError:
+                            raise
                         except Exception as exc:
                             console.print(f"[yellow]Warning: could not remove transient Zarr store {sp}: {exc}[/]")
                     continue
@@ -2817,6 +2953,8 @@ def run_pipeline(
                             console.print(
                                 f"[dim]Pruned {', '.join(pruned)} from {sp.name} (output_mode='compact').[/]"
                             )
+                except PipelineCancelledError:
+                    raise
                 except Exception as exc:
                     console.print(f"[yellow]Warning: could not finalize Zarr metadata for {sp}: {exc}[/]")
 

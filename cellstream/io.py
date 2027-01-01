@@ -9,11 +9,13 @@ names, and sequential exposure delays (`s`).
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1654,8 +1656,9 @@ class InMemoryZarrArray:
 class InMemoryZarrGroup:
     """Zero-copy dict-backed drop-in for a Zarr Group (v2 & v3 API compatible)."""
 
-    def __init__(self, name: str = "") -> None:
+    def __init__(self, name: str = "", persist_sidecars: bool = True) -> None:
         self.name = str(name)
+        self.persist_sidecars: bool = bool(persist_sidecars)
         self._children: Dict[str, Union["InMemoryZarrGroup", InMemoryZarrArray]] = {}
         self.attrs: Dict[str, Any] = {}
 
@@ -1739,7 +1742,10 @@ class InMemoryZarrGroup:
         for p in parts:
             existing = cur._children.get(p)
             if overwrite or not isinstance(existing, InMemoryZarrGroup):
-                grp = InMemoryZarrGroup(name=f"{cur.name}/{p}" if cur.name else p)
+                grp = InMemoryZarrGroup(
+                    name=f"{cur.name}/{p}" if cur.name else p,
+                    persist_sidecars=self.persist_sidecars,
+                )
                 cur._children[p] = grp
                 cur = grp
             else:
@@ -1754,7 +1760,10 @@ class InMemoryZarrGroup:
         leaf = parts[-1]
         if leaf in parent._children and not overwrite:
             raise ValueError(f"Group already exists: {name}")
-        grp = InMemoryZarrGroup(name=f"{parent.name}/{leaf}" if parent.name else leaf)
+        grp = InMemoryZarrGroup(
+            name=f"{parent.name}/{leaf}" if parent.name else leaf,
+            persist_sidecars=self.persist_sidecars,
+        )
         parent._children[leaf] = grp
         return grp
 
@@ -1799,23 +1808,79 @@ class InMemoryZarrGroup:
 
 
 _ACTIVE_MEMORY_STORES: Dict[str, InMemoryZarrGroup] = {}
+_MEMORY_STORES_LOCK = threading.RLock()
 
 
-def register_memory_zarr(store_path: Union[str, os.PathLike], group: Optional[InMemoryZarrGroup] = None) -> InMemoryZarrGroup:
-    """Register a virtual in-memory Zarr store path for zero-disk-I/O pipeline streaming."""
-    grp = group if group is not None else InMemoryZarrGroup()
-    _ACTIVE_MEMORY_STORES[_norm_store_key(store_path)] = grp
+def should_persist_sidecars(store_or_path: Any) -> bool:
+    """
+    Return False when `store_or_path` refers to an `InMemoryZarrGroup` configured with
+    `persist_sidecars=False` (e.g., interactive Napari replay), otherwise True.
+    """
+    if store_or_path is None:
+        return True
+    if hasattr(store_or_path, "persist_sidecars"):
+        return bool(getattr(store_or_path, "persist_sidecars"))
+    if isinstance(store_or_path, (str, os.PathLike)):
+        mem = get_memory_zarr(store_or_path)
+        if mem is not None:
+            return bool(mem.persist_sidecars)
+    return True
+
+
+def register_memory_zarr(
+    store_path: Union[str, os.PathLike],
+    group: Optional[InMemoryZarrGroup] = None,
+    *,
+    persist_sidecars: bool = True,
+) -> InMemoryZarrGroup:
+    """Register a virtual in-memory Zarr store path for zero-disk-I/O pipeline streaming (thread-safe)."""
+    if group is not None:
+        grp = group
+    else:
+        grp = InMemoryZarrGroup(persist_sidecars=persist_sidecars)
+    key = _norm_store_key(store_path)
+    with _MEMORY_STORES_LOCK:
+        _ACTIVE_MEMORY_STORES[key] = grp
     return grp
 
 
 def unregister_memory_zarr(store_path: Union[str, os.PathLike]) -> Optional[InMemoryZarrGroup]:
-    return _ACTIVE_MEMORY_STORES.pop(_norm_store_key(store_path), None)
+    key = _norm_store_key(store_path)
+    with _MEMORY_STORES_LOCK:
+        return _ACTIVE_MEMORY_STORES.pop(key, None)
 
 
 def get_memory_zarr(store_path: Union[str, os.PathLike]) -> Optional[InMemoryZarrGroup]:
-    if not _ACTIVE_MEMORY_STORES:
-        return None
-    return _ACTIVE_MEMORY_STORES.get(_norm_store_key(store_path))
+    key = _norm_store_key(store_path)
+    with _MEMORY_STORES_LOCK:
+        if not _ACTIVE_MEMORY_STORES:
+            return None
+        return _ACTIVE_MEMORY_STORES.get(key)
+
+
+@contextlib.contextmanager
+def memory_zarr_session(
+    virtual_path: Union[str, os.PathLike],
+    *,
+    group: Optional[InMemoryZarrGroup] = None,
+    persist_sidecars: bool = False,
+) -> Iterator[InMemoryZarrGroup]:
+    """
+    Thread-safe context manager registering an in-memory Zarr store at `virtual_path`
+    and guaranteeing cleanup (unregister + clear) on completion, cancellation, or error.
+
+    Defaults to `persist_sidecars=False` so interactive sessions (such as `napari-cellstream`
+    workflow replay) populate `/tables/*` and Zarr arrays strictly in memory with zero disk writes.
+    """
+    grp = group if group is not None else InMemoryZarrGroup(persist_sidecars=persist_sidecars)
+    if group is not None:
+        grp.persist_sidecars = bool(persist_sidecars)
+    register_memory_zarr(virtual_path, grp, persist_sidecars=persist_sidecars)
+    try:
+        yield grp
+    finally:
+        unregister_memory_zarr(virtual_path)
+        grp.clear()
 
 
 def open_pipeline_zarr(store_path: Union[str, os.PathLike], mode: str = "a") -> Any:

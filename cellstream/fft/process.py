@@ -1052,11 +1052,13 @@ def extract_fft_cell_table_from_store(
     df_cells.insert(2, "centroid_y", cys)
     df_cells.insert(3, "centroid_x", cxs)
 
-    out_tbl_dir = output or os.path.dirname(os.path.abspath(str(zarr_path)))
-    tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
-    saved_tbl = save_dataframe_safely(df_cells, tbl_path)
-    store.attrs["fft_cells_table"] = str(saved_tbl)
-    from ..io import write_dataframe_to_zarr_group
+    from ..io import should_persist_sidecars, write_dataframe_to_zarr_group
+
+    if should_persist_sidecars(store):
+        out_tbl_dir = output or os.path.dirname(os.path.abspath(str(zarr_path)))
+        tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_fft_cells.parquet")
+        saved_tbl = save_dataframe_safely(df_cells, tbl_path)
+        store.attrs["fft_cells_table"] = str(saved_tbl)
 
     write_dataframe_to_zarr_group(store, "fft_cells", df_cells)
 
@@ -1165,8 +1167,9 @@ def process_zarr_store(
             
         logger.info(f"Processing full-field for {zarr_path}")
         image_tensor = torch.from_numpy(np.asarray(full_field_arr[:]).astype("float32"))
-        
-        if image_tensor.dim() == 3:
+        if image_tensor.dim() == 5:
+            image_tensor = normalize_dims(image_tensor, 1, z_policy=kwargs.get("z_policy", "max"))
+        elif image_tensor.dim() == 3:
             image_tensor = image_tensor.unsqueeze(1)
             
         from ..utils import get_compute_device
@@ -1281,6 +1284,8 @@ def process_zarr_store(
                 features_group.attrs.update(fft_features["_attrs"])
             features_group.attrs["save_full_spectra"] = bool(save_spectra_eff)
             features_group.attrs["carrier_index"] = int(carrier_index)
+            features_group.attrs["vocoder"] = bool(kwargs_no_device.get("vocoder", False))
+            features_group.attrs["lock_in_smooth_px"] = float(kwargs_no_device.get("lock_in_smooth_px", 0.0) or 0.0)
             if kwargs_no_device.get("phase_mode") is not None:
                 features_group.attrs["phase_mode"] = str(kwargs_no_device["phase_mode"])
             if kwargs_no_device.get("phase_offset_deg") is not None:
@@ -1536,11 +1541,15 @@ def process_zarr_store(
         t1 = time.time()
 
     if all_dfs:
+        from ..io import should_persist_sidecars, write_dataframe_to_zarr_group
+
         df = pd.DataFrame(all_dfs)
-        df_path = zarr_path.replace('.zarr', '_fft_features.parquet')
-        saved_p = save_dataframe_safely(df, df_path)
-        if progress:
-            progress.console.print(f"[green]Saved summary to {saved_p}[/green]")
+        write_dataframe_to_zarr_group(store, "fft_features", df)
+        if should_persist_sidecars(store):
+            df_path = zarr_path.replace('.zarr', '_fft_features.parquet')
+            saved_p = save_dataframe_safely(df, df_path)
+            if progress:
+                progress.console.print(f"[green]Saved summary to {saved_p}[/green]")
 
     if RICH_AVAILABLE:
         table = Table(title="FFT Processing Summary", show_header=True, header_style="bold magenta")

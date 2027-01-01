@@ -1222,8 +1222,9 @@ def process_zarr_store(
             
         logger.info(f"Processing full-field for {zarr_path}")
         image_tensor = torch.from_numpy(np.asarray(full_field_arr[:]).astype("float32"))
-        
-        if image_tensor.dim() == 3:
+        if image_tensor.dim() == 5:
+            image_tensor = normalize_dims(image_tensor, 1, z_policy=kwargs.get("z_policy", "max"))
+        elif image_tensor.dim() == 3:
             image_tensor = image_tensor.unsqueeze(1)
             
         want_li_cwt = bool(
@@ -1439,11 +1440,13 @@ def process_zarr_store(
                         stem_z = os.path.basename(str(zarr_path).rstrip("/\\"))
                         if stem_z.lower().endswith(".zarr"):
                             stem_z = stem_z[:-5]
-                        out_tbl_dir = kwargs.get("output") or os.path.dirname(os.path.abspath(str(zarr_path)))
-                        tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_cwt_cells.parquet")
-                        saved_tbl = save_dataframe_safely(df_cwt, tbl_path)
-                        store.attrs["cwt_cells_table"] = str(saved_tbl)
-                        from ..io import write_dataframe_to_zarr_group
+                        from ..io import should_persist_sidecars, write_dataframe_to_zarr_group
+
+                        if should_persist_sidecars(store):
+                            out_tbl_dir = kwargs.get("output") or os.path.dirname(os.path.abspath(str(zarr_path)))
+                            tbl_path = os.path.join(str(out_tbl_dir), f"{stem_z}_cwt_cells.parquet")
+                            saved_tbl = save_dataframe_safely(df_cwt, tbl_path)
+                            store.attrs["cwt_cells_table"] = str(saved_tbl)
                         write_dataframe_to_zarr_group(store, "cwt_cells", df_cwt)
             except Exception as e:
                 logger.warning(f"Failed to export full-field CWT cell table for {zarr_path}: {e}")
@@ -1619,10 +1622,14 @@ def process_zarr_store(
         console.print(table)
         
         if all_df_rows:
+            from ..io import should_persist_sidecars, write_dataframe_to_zarr_group
+
             df = pd.DataFrame(all_df_rows)
-            out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
-            saved_p = save_dataframe_safely(df, out_pq)
-            logger.info(f"Saved aggregated dataframe to {saved_p}")
+            write_dataframe_to_zarr_group(store, "cwt_features", df)
+            if should_persist_sidecars(store):
+                out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
+                saved_p = save_dataframe_safely(df, out_pq)
+                logger.info(f"Saved aggregated dataframe to {saved_p}")
     else:
         all_df_rows = []
         image_name = os.path.basename(zarr_path).replace("_crops.zarr", "")
@@ -1637,9 +1644,13 @@ def process_zarr_store(
                 logger.error(f"Error processing {cell_id}: {e}")
                 
         if all_df_rows:
+            from ..io import should_persist_sidecars, write_dataframe_to_zarr_group
+
             df = pd.DataFrame(all_df_rows)
-            out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
-            saved_p = save_dataframe_safely(df, out_pq)
-            logger.info(f"Saved aggregated dataframe to {saved_p}")
+            write_dataframe_to_zarr_group(store, "cwt_features", df)
+            if should_persist_sidecars(store):
+                out_pq = zarr_path.replace('.zarr', '_cwt_features.parquet')
+                saved_p = save_dataframe_safely(df, out_pq)
+                logger.info(f"Saved aggregated dataframe to {saved_p}")
             
     return True
