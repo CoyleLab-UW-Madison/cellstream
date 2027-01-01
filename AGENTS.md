@@ -43,7 +43,7 @@ python -m cellstream.cli run pipeline.toml --dry-run
 python -m cellstream.cli run pipeline.toml
 ```
 
-Available presets: `glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d` (aliases: `spheroid_3d`, `lightsheet_3d`). See [composable_hybrid_pipeline.toml](examples/workflows/composable_hybrid_pipeline.toml) for a multi-brick example mixing built-in stages with custom Python hooks.
+Canonical base presets: `fm_barcodes_vocoder`, `biosensor_lock_in`, `dual_phase_unmix`, `dual_phase_unmix_live_3ch`, `dynamic_cwt_lock_in`, `long_movie_stft_fm`, `volumetric_3d_waves`. Extended/legacy presets (`fm_segment`, `glp1r_coupling`, `opto_dmd_triage`, `stemcell_vocoder`, `nls_wave_navigator`, `zstack_3d_waves`, `volumetric_3d`, plus aliases `spheroid_3d`, `lightsheet_3d`) remain supported. See [composable_hybrid_pipeline.toml](examples/legacy/workflows/composable_hybrid_pipeline.toml) for a multi-brick example mixing built-in stages with custom Python hooks.
 
 ### Shared Workspace Contract (`<output>/<stem>.zarr`)
 - **Common arrays/groups**: `raw_timeseries`, `processed`, `masks`, `masks_3d`, `nuclear_masks`, `cyto_masks`, `dmd_in_roi`, `dmd_out_roi`, `dmd_dark_control`, `freq_mhz`, `z_score`, `amp_phys`, `phase`, `structural`, `vocoder/*`, `coupled_cwt/*`, `wave_enhanced_4ch`, `window_masks_3d`, `window_freqs_3d`, `tracked_masks_4d`, `cells/*`, and root `attrs["acquisition"]`.
@@ -71,9 +71,18 @@ custom_threshold = 2.0
   Run CLI commands via `cellstream ...` (or `python -m cellstream.cli ...`) and run the test suite via `python -m pytest tests/`.
 - **MCP Server**:
   `python -m cellstream.cli mcp` starts a zero-dependency stdio JSON-RPC 2.0 server (`cellstream/mcp_server.py`) exposing `inspect_dataset`, `list_workflows`, `list_pipeline_stages`, `generate_workflow_toml`, `validate_pipeline_toml`, `run_pipeline_toml`, and `render_3d_volume`.
-- **Interactive Video Tutorials (`TUTORIALS/`)**:
-  Self-contained GUI videos, `--gui` launchers, headless Python scripts, and declarative `.toml` pipelines live under `TUTORIALS/`:
-  - `tutorial_01_fft_and_cwt_barcodes/` (FFT frequency barcodes + CWT `freq`/`amp` overlay)
-  - `tutorial_02_stimulus_coupled_cwt/` (stimulus-coupled CWT, wavelet `beta` tuning & Zarr export)
-  - `tutorial_03_volumetric_3d_spheroid/` (Flamingo 5D SPIM loading, 3D `(dZ, dY, dX)` registration, FM barcodes & 90° cutaway raycast)
-  - `tutorial_04_long_timeseries_fm_tracking/` (22 h lazy streaming, Wave Navigator Scout, ROI STFT/FM ridge tracker & responsive CWT flashes)
+- **Interactive Tutorials & Biological Case Studies (`TUTORIALS/`)**:
+  Self-contained GUI videos, `--gui` launchers, headless Python scripts, executed notebooks, and declarative `.toml` pipelines are organized into two tiers under `TUTORIALS/`:
+  - **Base-Case Workflows (`TUTORIALS/base_cases/`):**
+    - `TUTORIALS/base_cases/01_fm_barcodes_and_vocoder/` (mask-free FM barcodes, Phase Vocoder & Spatial Lock-In)
+    - `TUTORIALS/base_cases/02_biosensor_lock_in_with_masks/` (biosensor lock-in on attached/Cellpose masks with lag alignment)
+    - `TUTORIALS/base_cases/03_dual_phase_unmixing/` (2×2 front-seat vs. back-seat dual-phase unmixing)
+    - `TUTORIALS/base_cases/04_dynamic_stimulus_cwt_lock_in/` (seam-safe stimulus-coupled CWT & Spatial Lock-In)
+    - `TUTORIALS/base_cases/05_long_movie_stft_and_fm_tracking/` (22 h lazy streaming, windowed Vocoder scout, STFT & FM tracking)
+    - `TUTORIALS/base_cases/06_volumetric_3d_spheroid/` (5D Flamingo SPIM loading, 3D registration, lag-align, 3D Vocoder & FM domains)
+  - **Extended Biological Case Studies (`TUTORIALS/case_studies/`):**
+    - `TUTORIALS/case_studies/01_stoichiometry_manifold_and_coherence/` (2D `(D, E)` stoichiometry manifold & aclonal coherence)
+    - `TUTORIALS/case_studies/02_stimulus_responder_statistics/` (responder calling & spatial lock-in vs. 1D soma control)
+    - `TUTORIALS/case_studies/03_opto_dmd_triage/` (optogenetic DMD ROI zone partitioning & PRE/ON/POST triage)
+    - `TUTORIALS/case_studies/04_nuclear_cytoplasmic_isochrons/` (nuclear vs. cytoplasmic compartments & limit-cycle isochrons)
+    - `TUTORIALS/case_studies/05_volumetric_3d_raycast_showcase/` (offscreen 3D Beer-Lambert raycasting, cutaways & showcase cards)

@@ -17,7 +17,7 @@ WORKDIR /app
 RUN pip install --upgrade pip
 
 # Clone and install the pure-PyTorch cellstream package and its wheel dependencies
-ARG CELLSTREAM_BRANCH=cellstream2-torch-cwt
+ARG CELLSTREAM_BRANCH=cellstream3
 RUN git clone --branch ${CELLSTREAM_BRANCH} https://github.com/CoyleLab-UW-Madison/cellstream.git && \
     cd cellstream && \
     pip install -e .

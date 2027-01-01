@@ -144,6 +144,8 @@ class TestDryRun:
     """Test pipeline dry-run mode."""
 
     def test_dry_run_execution(self, tmp_path, capsys):
+        (tmp_path / "mock" / "images").mkdir(parents=True)
+        (tmp_path / "mock" / "masks").mkdir(parents=True)
         config_file = tmp_path / "dry_run_test.toml"
         config_file.write_text(
             """

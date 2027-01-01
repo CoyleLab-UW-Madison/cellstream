@@ -17,10 +17,17 @@ from typing import Any, Dict, List, Optional
 from . import __version__ as CELLSTREAM_VERSION
 from .io import plan_memory_strategy
 from .metadata import build_folder_manifest, inspect_file_metadata
-from .runner import load_job_config, resolve_job_params, run_pipeline
+from .runner import (
+    _maybe_prepend_implicit_ingest,
+    load_job_config,
+    resolve_job_params,
+    resolve_output_mode,
+    run_pipeline,
+)
 from .stages import list_pipeline_stages
 from .viz3d import render_optical_slice_fm, render_volumetric_raycast, save_volumetric_showcase_card
 from .workflows.templates import (
+    BASE_WORKFLOW_PRESETS,
     WORKFLOW_PRESETS,
     get_workflow_template,
     list_workflow_templates,
@@ -59,7 +66,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "preset": {"type": "string", "description": "Preset name (fm_segment, glp1r_coupling, opto_dmd_triage, stemcell_vocoder, nls_wave_navigator, zstack_3d_waves, volumetric_3d)."},
+                "preset": {
+                    "type": "string",
+                    "description": (
+                        "Canonical preset name ("
+                        + ", ".join(p["id"] for p in BASE_WORKFLOW_PRESETS)
+                        + "). Legacy/extended presets (fm_segment, glp1r_coupling, opto_dmd_triage, "
+                        "stemcell_vocoder, nls_wave_navigator, zstack_3d_waves, volumetric_3d) are also accepted as aliases."
+                    ),
+                },
                 "images": {"type": "string", "description": "Images file or directory path."},
                 "output": {"type": "string", "description": "Output directory path."},
                 "masks": {"type": "string", "description": "Optional masks file or directory path."},
@@ -184,16 +199,50 @@ def _call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         return {"toml": toml_str, "written_path": written_to, "composable": composable}
 
     if name == "validate_pipeline_toml":
-        cfg = load_job_config(args["config_path"])
-        defaults = cfg.get("defaults", {})
+        cfg = load_job_config(args["config_path"], validate=True)
+        defaults = dict(cfg.get("defaults", {}))
+        eff_output_mode = resolve_output_mode(defaults)
+        defaults.pop("keep_raw_timeseries", None)
+        defaults.pop("output_mode", None)
+
+        enabled_jobs: List[Dict[str, Any]] = []
+        skipped_jobs: List[Dict[str, Any]] = []
+        for idx, job in enumerate(cfg["jobs"], start=1):
+            if bool(job.get("enabled", True)):
+                enabled_jobs.append(job)
+            else:
+                skipped_jobs.append(
+                    {
+                        "index": idx,
+                        "job_type": str(job.get("type", "")).lower(),
+                        "name": str(job.get("name") or job.get("type", "")),
+                    }
+                )
+
+        jobs = _maybe_prepend_implicit_ingest(enabled_jobs, defaults, eff_output_mode)
         resolved = []
-        prev = None
-        for job in cfg["jobs"]:
-            jt, mode, params = resolve_job_params(job, defaults, prev)
+        prev: Optional[str] = None
+        for job in jobs:
+            clean_job = {k: v for k, v in job.items() if k != "_implicit"}
+            jt, mode, params = resolve_job_params(clean_job, defaults, prev)
             resolved.append({"job_type": jt, "mode": mode, "params": params})
-            if params.get("output"):
-                prev = params["output"]
-        return {"valid": True, "jobs": resolved}
+            if mode == "zarr":
+                prev = str(params.get("input", prev or ""))
+            elif mode == "folder" and (params.get("crop_zarrs", False) or jt in ("preprocess", "ingest")):
+                if params.get("crop_output_path"):
+                    prev = str(params["crop_output_path"])
+                elif params.get("output"):
+                    prev = str(params["output"])
+                elif params.get("images"):
+                    img_p = Path(params["images"])
+                    base_p = img_p if img_p.is_dir() else img_p.parent
+                    prev = str(base_p / "ingest_zarr") if jt == "ingest" else str(img_p.parent)
+        return {
+            "valid": True,
+            "output_mode": eff_output_mode,
+            "jobs": resolved,
+            "skipped_jobs": skipped_jobs,
+        }
 
     if name == "run_pipeline_toml":
         buf = io.StringIO()

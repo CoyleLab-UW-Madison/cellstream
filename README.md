@@ -62,34 +62,34 @@ tracks, tracks_df   = cs.track_fm_barcodes(win_masks, win_info, expand_to_frames
 ## Installation
 
 ### Interactive Exploration
-For interactive browsing and pixel-level diagnostics, pair `cellstream` with the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin. Conda environment definitions are provided for single-command setup (pass `-n cellstream2-env` to install side-by-side with an existing `0.1.x` environment):
+For interactive browsing and pixel-level diagnostics, pair `cellstream` with the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream3)** plugin. Conda environment definitions are provided for single-command setup (pass `-n cellstream3-env` to install side-by-side with an existing `0.1.x`/`0.2.x` environment):
 
 - **GPU / CUDA systems:**
   ```bash
-  conda env create -f environment_cuda.yml -n cellstream2-env
-  conda activate cellstream2-env
+  conda env create -f environment_cuda.yml -n cellstream3-env
+  conda activate cellstream3-env
   ```
 
 - **CPU-only / macOS systems:**
   ```bash
-  conda env create -f environment_cpu.yml -n cellstream2-cpu
-  conda activate cellstream2-cpu
+  conda env create -f environment_cpu.yml -n cellstream3-cpu
+  conda activate cellstream3-cpu
   ```
 
 ### Headless Batch Processing
-For compute servers and containerized jobs, use the included `Dockerfile` (`CELLSTREAM_BRANCH=cellstream2`) to run `cellstream` headlessly with CUDA acceleration.
+For compute servers and containerized jobs, use the included `Dockerfile` (`CELLSTREAM_BRANCH=cellstream3`) to run `cellstream` headlessly with CUDA acceleration.
 
 ### Pip Installation
 `cellstream` runs entirely on standard prebuilt Python and PyTorch wheels (no custom C++/CUDA compilation required). Install [PyTorch](https://pytorch.org/) for your platform (CUDA, Apple Silicon MPS, or CPU) if you need a specific GPU wheel, then install `cellstream` directly with `pip`:
 
 ```bash
-pip install git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2
+pip install git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream3
 ```
 
-For interactive visualization, install the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream2)** plugin:
+For interactive visualization, install the **[napari-cellstream](https://github.com/CoyleLab-UW-Madison/napari-cellstream/tree/cellstream3)** plugin:
 
 ```bash
-pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2
+pip install git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream3
 ```
 
 ---

@@ -225,6 +225,7 @@ class AcquisitionMetadata:
     objective_mag: Optional[float] = None
     objective_na: Optional[float] = None
     camera_name: str = ""
+    position_index: Optional[int] = None
     stage_telemetry: Dict[str, Any] = field(default_factory=dict)
     stim_pulses: List[Dict[str, Any]] = field(default_factory=list)
     epochs: List[Dict[str, Any]] = field(default_factory=list)
@@ -259,6 +260,7 @@ class AcquisitionMetadata:
             objective_mag=float(d["objective_mag"]) if d.get("objective_mag") is not None else None,
             objective_na=float(d["objective_na"]) if d.get("objective_na") is not None else None,
             camera_name=str(d.get("camera_name", "")),
+            position_index=int(d["position_index"]) if d.get("position_index") is not None else None,
             stage_telemetry=dict(d.get("stage_telemetry", {})),
             stim_pulses=list(d.get("stim_pulses", [])),
             epochs=list(d.get("epochs", [])),
@@ -709,11 +711,27 @@ def _inspect_nd2(path: Path, file_size_bytes: int) -> AcquisitionMetadata:
 
         if T > 1 and T <= 2048:
             try:
+                loop_indices = getattr(f, "loop_indices", None)
+                t_frame_indices: List[int] = []
+                if loop_indices:
+                    t_map: Dict[int, int] = {}
+                    for f_i, entry in enumerate(loop_indices):
+                        if (
+                            int(entry.get("P", 0)) == 0
+                            and int(entry.get("Z", 0)) == 0
+                            and int(entry.get("C", 0)) == 0
+                        ):
+                            t_k = int(entry.get("T", 0))
+                            if t_k not in t_map:
+                                t_map[t_k] = f_i
+                    t_frame_indices = [t_map[t_idx] for t_idx in range(T) if t_idx in t_map]
+                else:
+                    t_frame_indices = list(range(T))
                 t_vals = []
-                for t_idx in range(T):
-                    fm = f.frame_metadata(t_idx)
+                for f_idx in t_frame_indices:
+                    fm = f.frame_metadata(f_idx)
                     t_vals.append(float(fm.channels[0].time.relativeTimeMs) / 1000.0)
-                if len(t_vals) == T:
+                if len(t_vals) >= 2:
                     t0 = t_vals[0]
                     timestamps_s = [float(v - t0) for v in t_vals]
                     diffs = np.diff(np.asarray(timestamps_s, dtype=np.float64))

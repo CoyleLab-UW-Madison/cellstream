@@ -1,32 +1,13 @@
-﻿name: cellstream-cpu-env
+name: cellstream-cpu-env
 channels:
-  - pytorch
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.10
-  # PyTorch CPU / Apple Silicon (MPS) build & core scientific computing
-  - pytorch
-  - torchvision
-  - numpy
-  - pandas
-  - pyarrow
-  - scipy
-  - scikit-image
-  - matplotlib
-  - psutil
-  - tqdm
-
-  # Image analysis and GUI dependencies
-  - napari
-  - pyqt
-  - rich
-  - tifffile
-  - zarr
-
-  # Pip for packages not available or reliably maintained in conda channels
+  # Keep Conda strictly to the clean Python runtime + pip (works on Linux, macOS Apple Silicon MPS,
+  # and Windows CPU without conda intel-openmp / llvm-openmp / mkl DLL conflicts).
+  - python>=3.10,<3.13
   - pip
   - pip:
-      - nd2
-      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2-torch-cwt
-      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2-torch-cwt
+      - torch>=2.2
+      - napari[all]>=0.4.18
+      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream3
+      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream3

@@ -168,6 +168,16 @@ def _axes_to_tzcyx_np(arr: np.ndarray, axes: str) -> np.ndarray:
     ax = str(axes).upper().replace("H", "Y").replace("W", "X")
     if len(ax) != arr.ndim:
         ax = "TZCYX"[-arr.ndim :]
+    if "P" in ax:
+        p_idx = ax.index("P")
+        p_size = int(arr.shape[p_idx])
+        if p_size > 1:
+            raise ValueError(
+                f"Un-sliced multipoint axis 'P' (size={p_size}) reached _axes_to_tzcyx_np "
+                f"(axes='{axes}', shape={tuple(arr.shape)}). Select a single position via `position=0..{p_size - 1}` first."
+            )
+        arr = np.squeeze(arr, axis=p_idx)
+        ax = ax[:p_idx] + ax[p_idx + 1 :]
     present = {ch: i for i, ch in enumerate(ax)}
     order = [present[k] for k in ("T", "Z", "C", "Y", "X") if k in present]
     out = np.transpose(arr, order) if order != list(range(arr.ndim)) else arr
@@ -186,10 +196,13 @@ class MovieStream:
     SPIM folders, and `.zarr` time-series microscopy recordings.
     """
 
-    def __init__(self, path: Union[str, Path]) -> None:
+    def __init__(self, path: Union[str, Path], position: Optional[int] = None) -> None:
         self.path = Path(path)
+        self.position: Optional[int] = int(position) if position is not None else None
         self.metadata = inspect_file_metadata(self.path)
         self._handle: Any = None
+        self._nd2_frame_map: Optional[Dict[Tuple[int, ...], int]] = None
+        self._nd2_has_c_loop: bool = False
         self._tif_file: Any = None
         self._tif_memmap: Any = None
         self._tif_pages_per_t: Optional[int] = None
@@ -198,10 +211,128 @@ class MovieStream:
         self._cached_full: Optional[np.ndarray] = None
         self._open_backend()
 
+    def _build_nd2_frame_map(self, eff_pos: int) -> None:
+        """Build a zero-dask named-axis frame index map from `ND2File.loop_indices`."""
+        loop_indices = getattr(self._handle, "loop_indices", None)
+        if not loop_indices:
+            self._nd2_frame_map = None
+            self._nd2_has_c_loop = False
+            return
+
+        has_c_loop = any(isinstance(entry, dict) and ("C" in entry) for entry in loop_indices)
+        frame_map: Dict[Tuple[int, ...], int] = {}
+        for f_idx, entry in enumerate(loop_indices):
+            if not isinstance(entry, dict):
+                continue
+            if int(entry.get("P", 0)) != eff_pos:
+                continue
+            t_k = int(entry.get("T", 0))
+            z_k = int(entry.get("Z", 0))
+            if has_c_loop:
+                c_k = int(entry.get("C", 0))
+                frame_map[(t_k, z_k, c_k)] = f_idx
+            else:
+                frame_map[(t_k, z_k)] = f_idx
+
+        self._nd2_frame_map = frame_map
+        self._nd2_has_c_loop = has_c_loop
+
+        # Check contiguous complete timepoints to handle incomplete/aborted acquisitions cleanly
+        T_meta = max(1, int(self.metadata.sizes.get("T", 1)))
+        Z_meta = max(1, int(self.metadata.sizes.get("Z", 1)))
+        C_meta = max(1, int(self.metadata.sizes.get("C", 1)))
+
+        def _t_is_complete(t_i: int) -> bool:
+            if has_c_loop:
+                return all((t_i, z_i, c_i) in frame_map for z_i in range(Z_meta) for c_i in range(C_meta))
+            return all((t_i, z_i) in frame_map for z_i in range(Z_meta))
+
+        t_complete = 0
+        for t_i in range(T_meta):
+            if _t_is_complete(t_i):
+                t_complete += 1
+            else:
+                break
+
+        # Only truncate when trailing frames after t_complete are missing (aborted acquisition).
+        # If later timepoints exist (mid-sequence drop), leave T intact so _read_single_raw_t raises cleanly.
+        any_later_complete = any(_t_is_complete(t_i) for t_i in range(t_complete + 1, T_meta))
+        if t_complete < T_meta and not any_later_complete:
+            if t_complete == 0:
+                self.close()
+                raise RuntimeError(
+                    f"ND2 file '{self.path.name}' (position={eff_pos}) contains 0 complete timepoints "
+                    f"(expected T={T_meta}, Z={Z_meta}, C={C_meta})."
+                )
+            warn_msg = (
+                f"Incomplete/aborted ND2 acquisition detected in '{self.path.name}' (position={eff_pos}): "
+                f"only {t_complete}/{T_meta} trailing-complete timepoints present; truncating T to {t_complete}."
+            )
+            logger.warning(warn_msg)
+            self.metadata.warnings.append(warn_msg)
+            self.metadata.sizes["T"] = t_complete
+            if len(self.metadata.timestamps_s) > t_complete:
+                self.metadata.timestamps_s = list(self.metadata.timestamps_s[:t_complete])
+                if self.metadata.timestamps_s:
+                    self.metadata.duration_s = float(self.metadata.timestamps_s[-1] - self.metadata.timestamps_s[0])
+
+        # Record stage XY(Z) coordinates for the selected position if present in frame_metadata
+        if frame_map and hasattr(self._handle, "frame_metadata"):
+            first_key = (0, 0, 0) if has_c_loop else (0, 0)
+            first_idx = frame_map.get(first_key, min(frame_map.values()))
+            try:
+                fm = self._handle.frame_metadata(int(first_idx))
+                chs = getattr(fm, "channels", None) if fm is not None else None
+                if chs:
+                    pos_obj = getattr(chs[0], "position", None)
+                    stg = getattr(pos_obj, "stagePositionUm", None) if pos_obj is not None else None
+                    if stg is not None:
+                        x_um = getattr(stg, "x", None)
+                        y_um = getattr(stg, "y", None)
+                        z_um = getattr(stg, "z", None)
+                        if x_um is not None:
+                            self.metadata.stage_telemetry["x_um"] = float(x_um)
+                        if y_um is not None:
+                            self.metadata.stage_telemetry["y_um"] = float(y_um)
+                        if z_um is not None:
+                            self.metadata.stage_telemetry["z_um"] = float(z_um)
+                    pos_name = getattr(pos_obj, "name", None) if pos_obj is not None else None
+                    if pos_name:
+                        self.metadata.stage_telemetry["position_name"] = str(pos_name)
+            except Exception:
+                pass
+
     def _open_backend(self) -> None:
         fmt = self.metadata.format
         if fmt == "nd2":
+            n_pos = max(1, int(self.metadata.sizes.get("P", 1)))
+            if n_pos > 1:
+                if self.position is None:
+                    raise ValueError(
+                        f"Multipoint ND2 file '{self.path.name}' contains P={n_pos} stage positions. "
+                        f"Pass `position=0..{n_pos - 1}` to open_stream()/load_image()/MovieStream() "
+                        f"(or run batch mode with `split_positions = true`)."
+                    )
+                if self.position < 0 or self.position >= n_pos:
+                    raise ValueError(
+                        f"Position {self.position} out of range for '{self.path.name}' "
+                        f"(P={n_pos}; valid indices: 0..{n_pos - 1})."
+                    )
+                eff_pos = self.position
+                self.metadata.position_index = eff_pos
+                self.metadata.stage_telemetry["position_index"] = eff_pos
+            else:
+                if self.position is not None and self.position != 0:
+                    raise ValueError(
+                        f"Position {self.position} out of range for single-position ND2 file '{self.path.name}' (P={n_pos})."
+                    )
+                eff_pos = 0
+                if self.position is not None:
+                    self.metadata.position_index = 0
+                    self.metadata.stage_telemetry["position_index"] = 0
+
             self._handle = nd2.ND2File(str(self.path))
+            self._build_nd2_frame_map(eff_pos)
         elif fmt == "tiff":
             try:
                 mm = tifffile.memmap(str(self.path), mode="r")
@@ -282,7 +413,60 @@ class MovieStream:
         fmt = self.metadata.format
 
         if fmt == "nd2":
-            # nd2.read_frame expects a flat frame index across non-T, non-CYX dimensions
+            # Preferred zero-dask named-axis frame map built from ND2File.loop_indices
+            if self._nd2_frame_map is not None and hasattr(self._handle, "read_frame"):
+                eff_pos = 0 if self.position is None else self.position
+                if self._nd2_has_c_loop:
+                    z_planes: List[np.ndarray] = []
+                    for z_i in range(Z):
+                        c_planes: List[np.ndarray] = []
+                        for c_i in range(C):
+                            frame_idx = self._nd2_frame_map.get((int(t_idx), z_i, c_i))
+                            if frame_idx is None:
+                                raise RuntimeError(
+                                    f"Missing ND2 frame for position={eff_pos}, t={int(t_idx)}, z={z_i}, c={c_i} "
+                                    f"in '{self.path.name}'."
+                                )
+                            fr = np.asarray(self._handle.read_frame(int(frame_idx)))
+                            while fr.ndim > 2:
+                                fr = fr[0]
+                            c_planes.append(fr)
+                        z_planes.append(np.stack(c_planes, axis=0))
+                    return np.stack(z_planes, axis=0)
+                else:
+                    z_planes = []
+                    for z_i in range(Z):
+                        frame_idx = self._nd2_frame_map.get((int(t_idx), z_i))
+                        if frame_idx is None:
+                            raise RuntimeError(
+                                f"Missing ND2 frame for position={eff_pos}, t={int(t_idx)}, z={z_i} "
+                                f"in '{self.path.name}'."
+                            )
+                        fr = np.asarray(self._handle.read_frame(int(frame_idx)))
+                        if fr.ndim == 2:
+                            fr_cyx = fr[np.newaxis, :, :]
+                        elif fr.ndim == 3:
+                            if fr.shape[0] == C:
+                                fr_cyx = fr
+                            elif fr.shape[-1] == C and fr.shape[0] == Y and fr.shape[1] == X:
+                                fr_cyx = np.moveaxis(fr, -1, 0)
+                            else:
+                                fr_cyx = fr
+                        elif fr.ndim == 4 and fr.shape[0] == 1:
+                            fr_cyx = fr[0]
+                        else:
+                            fr_cyx = _axes_to_tzcyx_np(fr, "CYX"[-fr.ndim :])[0, 0]
+                        z_planes.append(fr_cyx)
+                    return np.stack(z_planes, axis=0)
+
+            n_pos = max(1, int(self.metadata.sizes.get("P", 1)))
+            if n_pos > 1:
+                raise RuntimeError(
+                    f"Multipoint ND2 file '{self.path.name}' (P={n_pos}) requires `ND2File.loop_indices` "
+                    "for safe per-position frame slicing."
+                )
+
+            # Single-position fallback if a mock/legacy ND2 handle does not expose `loop_indices`
             if Z == 1 and hasattr(self._handle, "read_frame"):
                 fr = self._handle.read_frame(int(t_idx))
                 if fr.ndim == 2:
@@ -292,16 +476,6 @@ class MovieStream:
                     return fr[np.newaxis, :, :, :]
                 if fr.ndim == 4:
                     return fr
-            # Volumetric or fallback: slice along T via xarray/dask or frame_metadata if needed
-            if Z > 1 and hasattr(self._handle, "to_dask"):
-                darr = self._handle.to_dask()
-                ax = self.metadata.raw_axes
-                t_pos = ax.index("T") if "T" in ax else None
-                if t_pos is not None:
-                    slc = [slice(None)] * darr.ndim
-                    slc[t_pos] = slice(int(t_idx), int(t_idx) + 1)
-                    arr = np.asarray(darr[tuple(slc)].compute())
-                    return _axes_to_tzcyx_np(arr, ax)[0]
             if self._cached_full is None:
                 self._cached_full = _axes_to_tzcyx_np(self._handle.asarray(), self.metadata.raw_axes)
             return self._cached_full[int(t_idx)]
@@ -698,6 +872,7 @@ class LazyMovieStream:
         channels: Optional[Sequence[int]] = None,
         cache_max_frames: int = 128,
         pixel_cache_max: int = 64,
+        position: Optional[int] = None,
     ) -> None:
         from collections import OrderedDict
         import threading
@@ -706,7 +881,7 @@ class LazyMovieStream:
             self.stream = path_or_stream
             self._owns_stream = False
         else:
-            self.stream = MovieStream(path_or_stream)
+            self.stream = MovieStream(path_or_stream, position=position)
             self._owns_stream = True
 
         self.path = self.stream.path
@@ -1073,9 +1248,9 @@ class LazyMovieStream:
         return out_buf
 
 
-def open_stream(path: Union[str, Path]) -> MovieStream:
+def open_stream(path: Union[str, Path], position: Optional[int] = None) -> MovieStream:
     """Open a `.nd2`, `.tif`/`.tiff`, or `.zarr` file as a bounded-memory `MovieStream`."""
-    return MovieStream(path)
+    return MovieStream(path, position=position)
 
 
 def _safe_torch_from_numpy(arr_np: np.ndarray) -> torch.Tensor:
@@ -1240,6 +1415,7 @@ def load_image(
     z_policy: str = "max",
     return_metadata: bool = False,
     max_ram_fraction: float = 0.75,
+    position: Optional[int] = None,
     **z_kwargs: Any,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
@@ -1253,8 +1429,9 @@ def load_image(
     (`dt_s` in `s`, `fs_hz` in `Hz`), voxel calibration (`voxel_um` in `µm`), channel names,
     and sequential channel exposure delays (`s`).
     Setting `return_metadata=True` returns `(tensor, metadata_dict)` for backwards compatibility.
+    For multipoint `.nd2` files (`P > 1`), pass `position=0..P-1`.
     """
-    with open_stream(filename) as stream:
+    with open_stream(filename, position=position) as stream:
         return stream.to_tensor(
             downsample_by=downsample_by,
             channels=channels,

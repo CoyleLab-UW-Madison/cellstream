@@ -10,6 +10,19 @@ TUTORIALS/base_cases/05_long_movie_stft_and_fm_tracking/*.ome.tif
 *.egg-info/
 __pycache__/
 *.pyc
+build/
+dist/
+
+# Prevent committing new binary microscopy/video payloads outside tiny test fixtures
+*.tif
+*.tiff
+*.nd2
+*.mp4
 *.zarr
+*.zarr/
+!tests/fixtures/**
+
 .*
 !.gitignore
+!.github/
+!.github/**

@@ -1514,6 +1514,8 @@ def run_coupled_cwt_stage(
     fdr_alpha: float = 0.05,
     min_run_frames: int = 4,
     min_burst_cycles: float = 4.0,
+    min_z_floor: float = 3.5,
+    min_r_floor: float = 0.35,
     save_wave_channels: bool = False,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1615,6 +1617,8 @@ def run_coupled_cwt_stage(
                 max_freq_mhz=max_freq_mhz,
                 min_burst_cycles=min_burst_cycles,
                 fdr_alpha=fdr_alpha,
+                min_z_floor=min_z_floor,
+                min_r_floor=min_r_floor,
             )
             s_ev = save_dataframe_safely(ev_df, out_dir / f"{stem}_burst_events.parquet")
             s_sm = save_dataframe_safely(sum_df, out_dir / f"{stem}_burst_summary.parquet")

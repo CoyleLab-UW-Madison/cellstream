@@ -1,0 +1,61 @@
+# Steady-State FFT Carrier-Weighted Spatial Lock-In Workflow (Folder Batch)
+# Runs wave-safe registration + native steady-state FFT In-Phase Lock-In +
+# mask-free FM-barcode auto-segmentation across all built-in example movies in
+# `examples/images/` (`example_timeseries_mini_0..2.tif`, ch0=MinE, ch1=MinD).
+#
+# Run dry-run: cellstream run examples/fft/steady_state_fft_lock_in.toml --dry-run
+# Run job:     cellstream run examples/fft/steady_state_fft_lock_in.toml
+#
+# Outputs per movie in `examples/fft/results_fft_lock_in/`:
+#   - `<stem>.zarr`              (compact Zarr with FM masks, full-field lock_in / lock_in_x /
+#                                 lock_in_y / lock_in_phase / lock_in_z maps, and /tables/*)
+#   - `<stem>_fm_masks.tif`      (auto-segmented oscillating cell masks)
+#   - `<stem>_fft_cells.parquet` (single-cell Carrier-Weighted In-Phase Lock-In table)
+
+[defaults]
+images = "../images"
+output = "./results_fft_lock_in"
+output_mode = "compact"
+carrier_channel = 1
+min_freq_mhz = 15.0
+max_freq_mhz = 100.0
+use_gpu = true
+
+# 1. Ingest all movies in `examples/images/` in raw physical counts
+[[jobs]]
+type = "ingest"
+z_policy = "max"
+normalize_histogram = false
+
+# 2. Wave-safe subpixel stage-drift registration on the MinD carrier (channel 1)
+[[jobs]]
+type = "register"
+reg_channel = 1
+registration_mode = "WAVE_SAFE"
+upsample_factor = 8
+
+# 3. Native full-field FFT Phase Vocoder + Carrier-Weighted In-Phase Spatial Lock-In
+#    Change `phase_mode = "dual_phase"` for angle-invariant (0-180 deg) lock-in.
+[[jobs]]
+type = "fft"
+process_full_field = true
+save_full_spectra = false
+crop_zarrs = false
+normalize_histogram = false
+detrend_degree = 1
+window = "hann"
+vocoder = true
+lock_in = true
+phase_mode = "in_phase"
+spatial_weight = "carrier"
+channel_names = ["MinE", "MinD"]
+
+# 4. Mask-free FM-barcode auto-segmentation reusing `fft/*/frequencies_mhz`
+[[jobs]]
+type = "segment_domains"
+segment_method = "isofreq"
+z_thresh = "auto"
+freq_cliff_mhz = "auto"
+min_area_px = "auto"
+fill_holes = true
+save_masks_tif = true

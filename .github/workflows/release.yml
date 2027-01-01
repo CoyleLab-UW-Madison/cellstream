@@ -1,0 +1,66 @@
+name: Release Pure-Python Wheel
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build pure-Python sdist & wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Verify lightweight wheel excludes demo media
+        run: |
+          python - <<'PY'
+          import pathlib, sys, zipfile
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          sdists = sorted(pathlib.Path("dist").glob("*.tar.gz"))
+          assert wheels and sdists, f"Missing build artifacts: wheels={wheels}, sdists={sdists}"
+
+          for art in wheels + sdists:
+              mb = art.stat().st_size / (1024 * 1024)
+              print(f"Artifact: {art.name} ({mb:.2f} MB)")
+              if mb > 10.0:
+                  print(f"ERROR: {art.name} exceeds 10 MB ({mb:.2f} MB) — check MANIFEST.in / pyproject.toml!")
+                  sys.exit(1)
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              bad = [n for n in zf.namelist() if n.startswith(("examples/", "TUTORIALS/"))]
+              if bad:
+                  print(f"ERROR: Wheel includes demo media: {bad[:10]}")
+                  sys.exit(1)
+          print("Pure-Python wheel verification passed.")
+          PY
+          twine check dist/*
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cellstream-dist
+          path: dist/*
+
+      - name: Attach distributions to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

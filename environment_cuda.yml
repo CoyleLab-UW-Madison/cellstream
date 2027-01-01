@@ -1,35 +1,15 @@
-﻿name: cellstream-env
+name: cellstream-env
 channels:
-  - pytorch
-  - nvidia
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.10
-  # PyTorch GPU build & core scientific computing
-  - pytorch=*=*cuda*
-  - pytorch-cuda=11.8
-  - cuda-toolkit=11.8
-  - torchvision
-  - numpy
-  - pandas
-  - pyarrow
-  - scipy
-  - scikit-image
-  - psutil
-  - tqdm
-
-  # Image analysis and GUI dependencies
-  - napari
-  - pyqt
-  - rich
-  - tifffile
-  - zarr
-  - matplotlib
-
-  # Pip for packages not available or reliably maintained in conda channels
+  # Keep Conda strictly to the clean Python runtime + pip so PyTorch wheels bundle CUDA
+  # cleanly and never collide on Windows with conda intel-openmp / llvm-openmp / mkl DLLs
+  # (libiomp5md.dll / fbgemm.dll).
+  - python>=3.10,<3.13
   - pip
   - pip:
-      - nd2
-      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream2-torch-cwt
-      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream2-torch-cwt
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch>=2.2
+      - napari[all]>=0.4.18
+      - git+https://github.com/CoyleLab-UW-Madison/cellstream.git@cellstream3
+      - git+https://github.com/CoyleLab-UW-Madison/napari-cellstream.git@cellstream3

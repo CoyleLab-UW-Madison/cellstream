@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, cellstream3, cellstream2-torch-cwt]
+  pull_request:
+    branches: [main, cellstream3, cellstream2-torch-cwt]
+
+jobs:
+  test:
+    name: pytest (Py ${{ matrix.python-version }}, ${{ matrix.zarr-label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            zarr-spec: "zarr>=2.14,<3"
+            zarr-label: "zarr-v2"
+          - python-version: "3.12"
+            zarr-spec: "zarr>=3.0"
+            zarr-label: "zarr-v3"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install CPU PyTorch and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -e ".[test]" "${{ matrix.zarr-spec }}"
+
+      - name: Run cellstream doctor
+        run: cellstream doctor
+
+      - name: Run pytest
+        env:
+          MPLCONFIGDIR: /tmp/matplotlib
+          XDG_CONFIG_HOME: /tmp/xdg
+        run: pytest -q
+
+  file-size-guard:
+    name: Block new binary blobs (>1 MB outside tests/fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check added/modified files >1 MB
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          MAX_BYTES = 1 * 1024 * 1024
+          event = os.environ.get("EVENT_NAME", "")
+          if event == "pull_request" and os.environ.get("BASE_REF"):
+              diff_range = f"origin/{os.environ['BASE_REF']}...HEAD"
+          else:
+              before = os.environ.get("BEFORE_SHA", "")
+              if before and set(before) != {"0"}:
+                  diff_range = f"{before}..{os.environ['CURRENT_SHA']}"
+              else:
+                  diff_range = "HEAD~1..HEAD"
+
+          res = subprocess.run(
+              ["git", "diff", "--name-only", "--diff-filter=AM", diff_range],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if res.returncode != 0:
+              print(f"Skipping diff check (range {diff_range} unavailable): {res.stderr.strip()}")
+              sys.exit(0)
+
+          offenders = []
+          for rel in [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]:
+              if rel.startswith("tests/fixtures/"):
+                  continue
+              p = Path(rel)
+              if p.is_file():
+                  sz = p.stat().st_size
+                  if sz > MAX_BYTES:
+                      offenders.append((rel, sz))
+
+          if offenders:
+              print("ERROR: Found newly added/modified files > 1 MB outside tests/fixtures/**:")
+              for rel, sz in offenders:
+                  print(f"  - {rel}: {sz / (1024 * 1024):.2f} MB")
+              sys.exit(1)
+          print("File-size guard passed.")
+          PY

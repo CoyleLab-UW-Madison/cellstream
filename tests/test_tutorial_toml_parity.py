@@ -42,7 +42,7 @@ def test_canonical_presets_and_examples_are_minimal_and_valid() -> None:
         assert 'output_mode = "compact"' in txt
 
     wf_tomls = sorted(EXAMPLES_WF_DIR.glob("*.toml"))
-    assert len(wf_tomls) == 7
+    assert {p.name for p in wf_tomls} == {f"{p['id']}.toml" for p in BASE_WORKFLOW_PRESETS}
     for tfp in wf_tomls:
         cfg = load_job_config(tfp)
         assert cfg.get("defaults", {}).get("output_mode") == "compact"
@@ -86,8 +86,9 @@ def test_all_base_case_tutorial_tomls_match_canonical_presets_and_dry_run() -> N
         actual_types = [str(j["type"]).lower() for j in cfg["jobs"]]
         assert actual_types == expected_types, f"{folder_name}: {actual_types} != {expected_types}"
 
-        # Dry-run succeeds even without heavy external archives
-        run_pipeline(toml_p, dry_run=True)
+        # Full preflight dry-run when sample data is present; schema/chaining dry-run for external archives
+        img_target = Path(cfg.get("defaults", {}).get("images", ""))
+        run_pipeline(toml_p, dry_run=True, check_inputs=img_target.exists())
 
 
 def test_minimal_tomls_execute_end_to_end_with_implicit_ingest(tmp_path: Path) -> None:
