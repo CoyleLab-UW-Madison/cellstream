@@ -549,18 +549,44 @@ def run_ingest_stage(
     pool_xy: int = 1,
     normalize_histogram_flag: bool = False,
     mean_center: bool = False,
+    position: Optional[int] = None,
+    output_stem: Optional[str] = None,
+    dt_s: Optional[float] = None,
+    voxel_um: Optional[Any] = None,
+    channel_names: Optional[Sequence[str]] = None,
+    mask_pattern: Optional[str] = None,
+    include_glob: Optional[str] = None,
+    exclude_glob: Optional[str] = None,
+    recursive: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Ingest raw microscopy datasets into shared `.zarr` workspaces with metadata and optional masks."""
     if "normalize_histogram" in kwargs:
         normalize_histogram_flag = bool(kwargs.pop("normalize_histogram"))
 
-    pairs = discover_image_and_mask_pairs(images_directory, masks_directory=masks_directory)
+    pairs = discover_image_and_mask_pairs(
+        images_directory,
+        masks_directory=masks_directory,
+        mask_pattern=mask_pattern,
+        include_glob=include_glob,
+        exclude_glob=exclude_glob,
+        recursive=recursive,
+    )
     wc_pairs = (
         dict(
             zip(
                 [p[0] for p in pairs],
-                [p[1] for p in discover_image_and_mask_pairs(images_directory, masks_directory=whole_cell_masks_directory)],
+                [
+                    p[1]
+                    for p in discover_image_and_mask_pairs(
+                        images_directory,
+                        masks_directory=whole_cell_masks_directory,
+                        mask_pattern=mask_pattern,
+                        include_glob=include_glob,
+                        exclude_glob=exclude_glob,
+                        recursive=recursive,
+                    )
+                ],
             )
         )
         if whole_cell_masks_directory
@@ -585,6 +611,10 @@ def run_ingest_stage(
             channels=channels,
             z_policy=load_z,
             return_metadata=True,
+            position=position,
+            dt_s=dt_s,
+            voxel_um=voxel_um,
+            channel_names=channel_names,
         )
         meta = meta_raw if isinstance(meta_raw, AcquisitionMetadata) else AcquisitionMetadata.from_dict(meta_raw)
 
@@ -633,17 +663,7 @@ def run_ingest_stage(
         def _prepare_mask(fp: Optional[Path]) -> Optional[torch.Tensor]:
             if fp is None:
                 return None
-            if fp.suffix.lower() == ".npy":
-                arr = np.load(str(fp))
-                if arr.dtype.byteorder not in ("=", "|"):
-                    arr = arr.astype(arr.dtype.newbyteorder("="))
-                if stride_t > 1 and arr.ndim >= 3:
-                    arr = arr[::stride_t]
-                m_t = torch.from_numpy(np.ascontiguousarray(arr.astype(np.int64, copy=False)))
-                if downsample_by is not None and abs(float(downsample_by) - 1.0) > 1e-6:
-                    m_t = downsample(m_t, float(downsample_by), is_mask=True)
-            else:
-                m_t = load_masks(str(fp), downsample_by=downsample_by, t_stride=stride_t, z_policy=load_z)
+            m_t = load_masks(str(fp), downsample_by=downsample_by, t_stride=stride_t, z_policy=load_z)
             if crop_box is not None:
                 y0, y1, x0, x1 = crop_box
                 m_t = m_t[..., y0:y1, x0:x1]
@@ -654,7 +674,7 @@ def run_ingest_stage(
         m_t = _prepare_mask(mask_fp)
         wc_t = _prepare_mask(wc_pairs.get(img_fp))
 
-        stem = _clean_stem(img_fp)
+        stem = str(output_stem) if (output_stem and len(pairs) == 1) else _clean_stem(img_fp)
         store_path = out_dir / f"{stem}.zarr"
         root = write_unified_zarr(
             output_path=str(store_path),

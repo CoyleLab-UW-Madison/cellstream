@@ -240,6 +240,46 @@ def main() -> None:
         action="store_true",
         help="Downgrade unknown TOML parameter errors to warnings instead of aborting",
     )
+    run_parser.add_argument(
+        "--images",
+        default=None,
+        help="Override [defaults].images path without editing the .toml protocol",
+    )
+    run_parser.add_argument(
+        "--masks",
+        default=None,
+        help="Override [defaults].masks path without editing the .toml protocol",
+    )
+    run_parser.add_argument(
+        "--output",
+        "-o",
+        default=None,
+        help="Override [defaults].output directory without editing the .toml protocol",
+    )
+    run_parser.add_argument(
+        "--set",
+        dest="set_overrides",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Repeatable dotted override (e.g. --set dt_s=2.0 --set fft.min_freq_mhz=12.0)",
+    )
+    run_parser.add_argument(
+        "--shard",
+        default=None,
+        metavar="INDEX/TOTAL",
+        help="Deterministic sorted-item sharding for SLURM/HPC job arrays (0 <= INDEX < TOTAL)",
+    )
+    run_parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip movies whose .cellstream_state/<stem>.done.json matches config SHA256 and outputs exist",
+    )
+    run_parser.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Catch per-movie exceptions, record failures in batch_summary.csv, continue remaining FOVs, and exit non-zero if any failed",
+    )
 
     # Subcommand: cellstream inspect <path>
     inspect_parser = subparsers.add_parser(
@@ -303,6 +343,13 @@ def main() -> None:
                 dry_run=args.dry_run,
                 output_mode=args.output_mode,
                 allow_unknown_keys=args.allow_unknown_keys,
+                images=args.images,
+                masks=args.masks,
+                output=args.output,
+                set_overrides=args.set_overrides,
+                shard=args.shard,
+                skip_existing=args.skip_existing,
+                continue_on_error=args.continue_on_error,
             )
         except Exception as e:
             import traceback

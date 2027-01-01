@@ -1416,6 +1416,9 @@ def load_image(
     return_metadata: bool = False,
     max_ram_fraction: float = 0.75,
     position: Optional[int] = None,
+    dt_s: Optional[float] = None,
+    voxel_um: Optional[Union[float, int, Sequence[Optional[float]], Dict[str, Any]]] = None,
+    channel_names: Optional[Sequence[str]] = None,
     **z_kwargs: Any,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
@@ -1430,9 +1433,19 @@ def load_image(
     and sequential channel exposure delays (`s`).
     Setting `return_metadata=True` returns `(tensor, metadata_dict)` for backwards compatibility.
     For multipoint `.nd2` files (`P > 1`), pass `position=0..P-1`.
+    Optional `dt_s`, `voxel_um`, and `channel_names` override header metadata cleanly.
     """
     with open_stream(filename, position=position) as stream:
-        return stream.to_tensor(
+        if dt_s is not None or voxel_um is not None or channel_names is not None:
+            from .metadata import apply_metadata_overrides
+
+            stream.metadata = apply_metadata_overrides(
+                stream.metadata,
+                dt_s=dt_s,
+                voxel_um=voxel_um,
+                channel_names=channel_names if channels is None else None,
+            )
+        res = stream.to_tensor(
             downsample_by=downsample_by,
             channels=channels,
             t_slice=t_slice,
@@ -1442,6 +1455,83 @@ def load_image(
             max_ram_fraction=max_ram_fraction,
             **z_kwargs,
         )
+    # If channels subset was applied AND channel_names was provided, validate against selected C
+    if channel_names is not None and channels is not None:
+        from .metadata import apply_metadata_overrides
+        from .tensor import CellStreamTensor
+
+        ten_out, meta_out = res if return_metadata else (res, getattr(res, "metadata", None))
+        c_sel = int(ten_out.shape[2] if ten_out.dim() == 5 else ten_out.shape[1])
+        if meta_out is not None:
+            if isinstance(meta_out, dict):
+                meta_obj = apply_metadata_overrides(
+                    AcquisitionMetadata.from_dict(meta_out), channel_names=channel_names, n_channels=c_sel
+                )
+                meta_out = meta_obj.to_dict()
+                if isinstance(ten_out, CellStreamTensor):
+                    ten_out = CellStreamTensor(ten_out, metadata=meta_obj, copy_metadata=False)
+            else:
+                meta_obj = apply_metadata_overrides(meta_out, channel_names=channel_names, n_channels=c_sel)
+                meta_out = meta_obj
+                if isinstance(ten_out, CellStreamTensor):
+                    ten_out = CellStreamTensor(ten_out, metadata=meta_obj, copy_metadata=False)
+        res = (ten_out, meta_out) if return_metadata else ten_out
+    return res
+
+
+def _load_mask_array_np(fp: Path) -> np.ndarray:
+    """
+    Read a raw integer segmentation mask array from `.tif`/`.tiff`, `.png`, `.npy`
+    (plain array or Cellpose `*_seg.npy` pickled dict), `.nd2`, or `.zarr`.
+    """
+    filename_str = str(fp)
+    ext = fp.suffix.lower()
+    if ext == ".nd2":
+        return np.asarray(nd2.imread(filename_str))
+    if ext in (".tif", ".tiff"):
+        return np.asarray(tifffile.imread(filename_str))
+    if ext == ".png":
+        from PIL import Image
+
+        with Image.open(filename_str) as im:
+            arr = np.asarray(im)
+        if arr.ndim == 3:
+            if arr.shape[-1] == 1:
+                arr = arr[..., 0]
+            elif arr.shape[-1] in (3, 4) and np.array_equal(arr[..., 0], arr[..., 1]) and np.array_equal(arr[..., 0], arr[..., 2]):
+                arr = arr[..., 0]
+            else:
+                raise ValueError(
+                    f"PNG mask '{fp.name}' has non-grayscale shape {tuple(arr.shape)}; expected a 2D integer label image."
+                )
+        return arr
+    if ext == ".npy":
+        try:
+            arr = np.load(filename_str, allow_pickle=False)
+        except ValueError:
+            arr = np.load(filename_str, allow_pickle=True)
+        if arr.dtype == object:
+            obj = arr.item() if arr.ndim == 0 else None
+            if isinstance(obj, dict):
+                if "masks" not in obj or obj["masks"] is None:
+                    raise ValueError(
+                        f"Cellpose/dict .npy mask file '{fp.name}' is missing required key 'masks' "
+                        f"(available keys: {sorted(str(k) for k in obj.keys())})."
+                    )
+                return np.asarray(obj["masks"])
+            raise ValueError(
+                f"Unsupported object array in mask file '{fp.name}': expected integer array or Cellpose dict with 'masks'."
+            )
+        return np.asarray(arr)
+    if ext == ".zarr":
+        z = zarr.open(filename_str, mode="r")
+        if hasattr(z, "shape"):
+            return np.asarray(z[:])
+        for key in ("masks", "masks_3d"):
+            if key in z:
+                return np.asarray(z[key][:])
+        raise ValueError(f"Zarr store '{fp.name}' does not contain a 'masks' or 'masks_3d' array.")
+    raise ValueError(f"Unsupported mask file format: {filename_str}")
 
 
 def load_masks(
@@ -1454,17 +1544,11 @@ def load_masks(
 ) -> torch.Tensor:
     """
     Load 2D static `(Y, X)` or 3D tracked `(T, Y, X)` integer cell/domain segmentation
-    masks from `.tif`, `.tiff`, or `.nd2` and return as a PyTorch tensor.
+    masks from `.tif`, `.tiff`, `.png`, `.npy` (including Cellpose `*_seg.npy` dicts),
+    `.nd2`, or `.zarr` and return as a PyTorch tensor.
     Supports `dtype='int64'` (default), `'auto'` (`uint16` or `int32`), `'uint16'`, `'int32'`.
     """
-    filename_str = str(filename)
-    ext = Path(filename_str).suffix.lower()
-    if ext == ".nd2":
-        data = nd2.imread(filename_str)
-    elif ext in (".tif", ".tiff"):
-        data = tifffile.imread(filename_str)
-    else:
-        raise ValueError(f"Unsupported file format: {filename_str}")
+    data = _load_mask_array_np(Path(filename))
 
     if t_slice is not None and data.ndim >= 3:
         data = data[t_slice]
@@ -2288,14 +2372,84 @@ def export_imagej_hyperstack(
 VALID_IMAGE_EXTS = (".nd2", ".tif", ".tiff", ".zarr")
 
 
+def _is_mask_filename(name: str) -> bool:
+    """Return True if a filename looks like a segmentation mask rather than a raw movie."""
+    low = name.lower()
+    return ("_masks" in low) or ("_cp_masks" in low) or low.endswith("_seg.npy")
+
+
+def _find_mask_for_stem(
+    mask_root: Path,
+    stem: str,
+    base_stem: str,
+    *,
+    mask_pattern: Optional[str] = None,
+    rel_subdir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve a matching mask file in `mask_root` (supporting Cellpose `_cp_masks.*`, `_seg.npy`, and `mask_pattern`)."""
+    search_dirs: List[Path] = []
+    if rel_subdir is not None and str(rel_subdir) not in ("", "."):
+        sub_dir = mask_root / rel_subdir
+        if sub_dir.exists() and sub_dir.is_dir():
+            search_dirs.append(sub_dir)
+    search_dirs.append(mask_root)
+
+    rel_candidates: List[str] = []
+    if mask_pattern:
+        pat = str(mask_pattern).strip()
+        for fmt_vars in ({"stem": stem, "base_stem": base_stem}, {"stem": base_stem, "base_stem": base_stem}):
+            try:
+                formatted = pat.format(**fmt_vars)
+            except KeyError as exc:
+                raise ValueError(
+                    f"Invalid mask_pattern '{mask_pattern}': unknown placeholder {exc}. "
+                    "Supported placeholders: {stem}, {base_stem}."
+                ) from exc
+            if formatted not in rel_candidates:
+                rel_candidates.append(formatted)
+
+    stems_ordered = [stem] if stem == base_stem else [stem, base_stem]
+    for st in stems_ordered:
+        rel_candidates.extend(
+            [
+                f"{st}_cp_masks.tif",
+                f"{st}_cp_masks.tiff",
+                f"{st}_cp_masks.png",
+                f"{st}_seg.npy",
+                f"{st}_masks.tif",
+                f"{st}_masks.tiff",
+                f"{st}_masks.png",
+                f"{st}_masks.npy",
+            ]
+        )
+    for st in stems_ordered:
+        rel_candidates.extend([f"{st}.tif", f"{st}.tiff", f"{st}.png"])
+
+    for sdir in search_dirs:
+        for rel_name in rel_candidates:
+            cand = sdir / rel_name
+            if cand.exists() and cand.is_file():
+                return cand
+    return None
+
+
 def discover_image_and_mask_pairs(
     images_directory: Union[str, os.PathLike],
     masks_directory: Optional[Union[str, os.PathLike]] = None,
+    mask_pattern: Optional[str] = None,
+    include_glob: Optional[str] = None,
+    exclude_glob: Optional[str] = None,
+    recursive: bool = False,
 ) -> List[Tuple[Path, Optional[Path]]]:
     """
     Resolve `(image_path, optional_mask_path)` pairs from a single file, a `.zarr` store,
     a SPIM sequence folder, or a directory containing multiple microscopy datasets.
+
+    Recognizes standard `{stem}_masks.*` as well as Cellpose `{stem}_cp_masks.{tif,tiff,png}`
+    and `{stem}_seg.npy` masks, plus optional `mask_pattern`, `include_glob`, `exclude_glob`,
+    and `recursive` traversal.
     """
+    import fnmatch
     from .metadata import is_spim_sequence_dir
 
     img_root = Path(images_directory)
@@ -2307,17 +2461,37 @@ def discover_image_and_mask_pairs(
     ):
         img_files = [img_root]
     else:
-        img_files = sorted(
-            p
-            for p in img_root.iterdir()
-            if not p.name.startswith("._")
-            and "_masks" not in p.name.lower()
-            and (
-                (p.is_file() and p.suffix.lower() in VALID_IMAGE_EXTS)
-                or (p.is_dir() and p.suffix.lower() == ".zarr")
-                or (p.is_dir() and is_spim_sequence_dir(p))
-            )
-        )
+        collected: List[Path] = []
+
+        def _scan_dir(cur_dir: Path) -> None:
+            for p in sorted(cur_dir.iterdir(), key=lambda x: x.name):
+                if p.name.startswith(".") or p.name.startswith("._"):
+                    continue
+                if p.is_dir():
+                    if p.suffix.lower() == ".zarr" or is_spim_sequence_dir(p):
+                        collected.append(p)
+                    elif recursive:
+                        _scan_dir(p)
+                elif p.is_file():
+                    if _is_mask_filename(p.name):
+                        continue
+                    if p.suffix.lower() in VALID_IMAGE_EXTS:
+                        collected.append(p)
+
+        _scan_dir(img_root)
+
+        def _matches_glob(p: Path, pattern: str) -> bool:
+            rel_s = p.relative_to(img_root).as_posix()
+            return fnmatch.fnmatch(p.name, pattern) or fnmatch.fnmatch(rel_s, pattern)
+
+        if include_glob:
+            inc_pats = [include_glob] if isinstance(include_glob, str) else list(include_glob)
+            collected = [p for p in collected if any(_matches_glob(p, pat) for pat in inc_pats)]
+        if exclude_glob:
+            exc_pats = [exclude_glob] if isinstance(exclude_glob, str) else list(exclude_glob)
+            collected = [p for p in collected if not any(_matches_glob(p, pat) for pat in exc_pats)]
+
+        img_files = sorted(collected, key=lambda x: str(x))
 
     if not img_files:
         raise FileNotFoundError(
@@ -2336,20 +2510,14 @@ def discover_image_and_mask_pairs(
             else:
                 stem = fp.stem
                 base_stem = fp.name.split(".")[0]
-                candidates = [
-                    mask_root / f"{stem}_masks.tif",
-                    mask_root / f"{stem}_masks.tiff",
-                    mask_root / f"{stem}_masks.npy",
-                    mask_root / f"{base_stem}_masks.tif",
-                    mask_root / f"{base_stem}_masks.tiff",
-                    mask_root / f"{stem}.tif",
-                    mask_root / f"{stem}.tiff",
-                    mask_root / f"{base_stem}.tif",
-                ]
-                for cand in candidates:
-                    if cand.exists():
-                        m_path = cand
-                        break
+                rel_sub = fp.parent.relative_to(img_root) if (img_root.is_dir() and fp != img_root) else None
+                m_path = _find_mask_for_stem(
+                    mask_root,
+                    stem,
+                    base_stem,
+                    mask_pattern=mask_pattern,
+                    rel_subdir=rel_sub,
+                )
         pairs.append((fp, m_path))
     return pairs
 
@@ -2359,13 +2527,10 @@ def load_masks_optional(
     downsample_by: Optional[float] = None,
     z_policy: str = "max",
 ) -> Optional[torch.Tensor]:
-    """Load an optional segmentation mask file (`.tif`, `.tiff`, `.npy`, or `.zarr`), returning `None` if omitted."""
+    """
+    Load an optional segmentation mask file (`.tif`, `.tiff`, `.png`, `.npy` including Cellpose
+    `*_seg.npy`, `.nd2`, or `.zarr`), returning `None` if omitted.
+    """
     if mask_path is None:
         return None
-    mp = Path(mask_path)
-    if mp.suffix.lower() == ".npy":
-        arr = np.load(str(mp))
-        if arr.dtype.byteorder not in ("=", "|"):
-            arr = arr.astype(arr.dtype.newbyteorder("="))
-        return torch.from_numpy(np.ascontiguousarray(arr.astype(np.int32, copy=False)))
-    return load_masks(str(mp), downsample_by=downsample_by, z_policy=z_policy)
+    return load_masks(str(mask_path), downsample_by=downsample_by, z_policy=z_policy)

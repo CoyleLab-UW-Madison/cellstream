@@ -360,6 +360,85 @@ class AcquisitionMetadata:
         return out
 
 
+def apply_metadata_overrides(
+    meta: AcquisitionMetadata,
+    *,
+    dt_s: Optional[float] = None,
+    voxel_um: Optional[Union[float, int, Sequence[Optional[float]], Dict[str, Any]]] = None,
+    channel_names: Optional[Sequence[str]] = None,
+    n_channels: Optional[int] = None,
+) -> AcquisitionMetadata:
+    """
+    Apply explicit `[defaults]` / caller metadata overrides (`dt_s`, `voxel_um`, `channel_names`)
+    onto a copy of `AcquisitionMetadata` (e.g., for stripped-header TIFFs or mixed cohorts).
+
+    Raises `ValueError` if `channel_names` length does not match dataset channel count `C`.
+    """
+    out = copy.deepcopy(meta)
+
+    if dt_s is not None:
+        dt_val = float(dt_s)
+        if not math.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(f"dt_s override must be a positive finite number, got {dt_s!r}.")
+        out.dt_s = dt_val
+        out.fs_hz = 1.0 / dt_val
+        T = max(1, int(out.sizes.get("T", 1)))
+        out.timestamps_s = [float(i * dt_val) for i in range(T)]
+        out.duration_s = float(out.timestamps_s[-1]) if T > 1 else 0.0
+
+    if voxel_um is not None:
+        if isinstance(voxel_um, dict):
+            for ax in ("z", "y", "x"):
+                if ax in voxel_um and voxel_um[ax] is not None:
+                    v = float(voxel_um[ax])
+                    if not math.isfinite(v) or v <= 0.0:
+                        raise ValueError(f"voxel_um['{ax}'] override must be positive, got {voxel_um[ax]!r}.")
+                    out.voxel_um[ax] = v
+        elif isinstance(voxel_um, (int, float)) and not isinstance(voxel_um, bool):
+            v = float(voxel_um)
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"voxel_um override must be positive, got {voxel_um!r}.")
+            out.voxel_um["y"] = v
+            out.voxel_um["x"] = v
+        elif isinstance(voxel_um, (list, tuple)):
+            vals = list(voxel_um)
+            if len(vals) == 2:
+                axes_map = (("y", vals[0]), ("x", vals[1]))
+            elif len(vals) == 3:
+                axes_map = (("z", vals[0]), ("y", vals[1]), ("x", vals[2]))
+            else:
+                raise ValueError(
+                    f"voxel_um sequence override must have length 2 ([y, x]) or 3 ([z, y, x]), got {vals!r}."
+                )
+            for ax, raw_v in axes_map:
+                if raw_v is not None:
+                    v = float(raw_v)
+                    if not math.isfinite(v) or v <= 0.0:
+                        raise ValueError(f"voxel_um['{ax}'] override must be positive, got {raw_v!r}.")
+                    out.voxel_um[ax] = v
+        else:
+            raise ValueError(
+                f"Unsupported voxel_um override type {type(voxel_um).__name__}: expected float, [y, x], [z, y, x], or dict."
+            )
+
+    if channel_names is not None:
+        if isinstance(channel_names, str):
+            raise ValueError(
+                f"channel_names override must be a list/sequence of channel names, not a bare string ({channel_names!r})."
+            )
+        names = [str(c).strip() for c in channel_names]
+        C_actual = int(n_channels if n_channels is not None else out.sizes.get("C", 1))
+        if len(names) != C_actual:
+            src_name = Path(out.source_path).name if out.source_path else "<dataset>"
+            raise ValueError(
+                f"channel_names override has length {len(names)} ({names}), "
+                f"but dataset '{src_name}' has C={C_actual} channel(s)."
+            )
+        out.channel_names = names
+
+    return out
+
+
 def _extract_nd2_stim_rois(f: Any) -> List[Dict[str, Any]]:
     """Extract Nikon StimulationROI dicts, preferring raw RoiMetadata_v1 to preserve InnerToOuterRatio."""
     rois_out: List[Dict[str, Any]] = []

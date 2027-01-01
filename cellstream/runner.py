@@ -6,17 +6,23 @@ TOML job configuration loader, parser, and sequential pipeline execution engine.
 
 from __future__ import annotations
 
+import copy
 import difflib
 import glob
+import hashlib
 import importlib
 import inspect
+import json
 import os
 import re
 import shutil
 import tempfile
+import time
+import traceback
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import tomllib
@@ -264,6 +270,15 @@ STAGE_PARAM_SPECS: Dict[str, Set[str]] = {
         "normalize_histogram",
         "normalize_histogram_flag",
         "mean_center",
+        "position",
+        "output_stem",
+        "dt_s",
+        "voxel_um",
+        "channel_names",
+        "mask_pattern",
+        "include_glob",
+        "exclude_glob",
+        "recursive",
     },
     "preprocess": {
         "images_directory",
@@ -1101,6 +1116,7 @@ def load_job_config(
         "crop_output_path",
         "dataframe_output_path",
         "output_path",
+        "sample_sheet",
     }
 
     def resolve_paths(d: Dict[str, Any]) -> None:
@@ -1345,8 +1361,19 @@ def run_job(
     out_dir = fn_kwargs.pop("output", None)
     fn_kwargs.pop("input", None)
     fn_kwargs.pop("name", None)
+    fn_kwargs.pop("enabled", None)
     fn_kwargs.pop("keep_raw_timeseries", None)
     fn_kwargs.pop("output_mode", None)
+    fn_kwargs.pop("merge_tables", None)
+    fn_kwargs.pop("sample_sheet", None)
+    fn_kwargs.pop("split_positions", None)
+    fn_kwargs.pop("preset", None)
+    if job_type not in ("ingest", "manifest"):
+        fn_kwargs.pop("recursive", None)
+    if job_type != "ingest":
+        fn_kwargs.pop("mask_pattern", None)
+        fn_kwargs.pop("include_glob", None)
+        fn_kwargs.pop("exclude_glob", None)
     if job_type == "fft" and "use_gpu" in fn_kwargs:
         use_gpu_flag = bool(fn_kwargs.pop("use_gpu"))
         if "device" not in fn_kwargs:
@@ -1574,23 +1601,583 @@ def _split_streamable_ingest_prefix(jobs: List[Dict[str, Any]]) -> Tuple[List[Di
     return per_movie, list(jobs[split_idx:])
 
 
+class BatchPipelineError(RuntimeError):
+    """Raised at the end of a `--continue-on-error` batch run when one or more movies failed."""
+
+
+@dataclass
+class _BatchWorkItem:
+    """Single movie (or multipoint `.nd2` XY stage position) work item in a batch run."""
+
+    image_path: Path
+    mask_path: Optional[Path]
+    wc_mask_path: Optional[Path]
+    stem: str
+    position: Optional[int] = None
+
+
+def parse_set_override(expr: str) -> Tuple[str, Any]:
+    """
+    Parse a repeatable CLI `--set KEY=VALUE` override string.
+
+    Values are typed via TOML parsing (`tomllib.loads(f"v = {raw}")["v"]`), falling
+    back cleanly to the raw string when unquoted text (e.g., `in_phase`) is supplied.
+    """
+    if "=" not in expr:
+        raise ValueError(f"Invalid --set override '{expr}': expected KEY=VALUE format.")
+    key, raw_val = expr.split("=", 1)
+    key = key.strip()
+    if not key:
+        raise ValueError(f"Invalid --set override '{expr}': empty key before '='.")
+    val_str = raw_val.strip()
+    if tomllib is not None and val_str:
+        try:
+            parsed = tomllib.loads(f"v = {val_str}")["v"]
+            return key, parsed
+        except Exception:
+            pass
+    return key, val_str
+
+
+def parse_shard_spec(shard: Optional[str]) -> Optional[Tuple[int, int]]:
+    """Parse `--shard INDEX/TOTAL` into `(index, total)` with strict bounds checking."""
+    if shard is None or not str(shard).strip():
+        return None
+    s = str(shard).strip()
+    if "/" not in s:
+        raise ValueError(f"Invalid --shard '{shard}': expected 'INDEX/TOTAL' (e.g. '0/4').")
+    idx_s, tot_s = s.split("/", 1)
+    try:
+        idx = int(idx_s.strip())
+        tot = int(tot_s.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid --shard '{shard}': INDEX and TOTAL must be integers.") from exc
+    if tot < 1:
+        raise ValueError(f"Invalid --shard '{shard}': TOTAL must be >= 1.")
+    if idx < 0 or idx >= tot:
+        raise ValueError(f"Invalid --shard '{shard}': INDEX must satisfy 0 <= INDEX < TOTAL ({tot}).")
+    return idx, tot
+
+
+def apply_cli_overrides(
+    config: Dict[str, Any],
+    *,
+    images: Optional[str | Path] = None,
+    masks: Optional[str | Path] = None,
+    output: Optional[str | Path] = None,
+    set_overrides: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Return a copy of `config` with `--images`, `--masks`, `--output`, and repeatable
+    `--set KEY=VALUE` / `--set stage.KEY=VALUE` CLI overrides applied before validation.
+    """
+    out = copy.deepcopy(config)
+    defaults = out.setdefault("defaults", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("Top-level '[defaults]' must be a TOML table/dictionary.")
+    jobs = out.get("jobs", [])
+
+    def _resolve_cwd_path(p_val: str | Path) -> str:
+        p = Path(p_val)
+        return str(p.resolve()) if not p.is_absolute() else str(p)
+
+    if images is not None:
+        resolved_img = _resolve_cwd_path(images)
+        defaults["images"] = resolved_img
+        for j in jobs:
+            if isinstance(j, dict) and "images" in j:
+                j["images"] = resolved_img
+    if masks is not None:
+        resolved_msk = _resolve_cwd_path(masks)
+        defaults["masks"] = resolved_msk
+        for j in jobs:
+            if isinstance(j, dict) and "masks" in j:
+                j["masks"] = resolved_msk
+    if output is not None:
+        resolved_out = _resolve_cwd_path(output)
+        defaults["output"] = resolved_out
+        for j in jobs:
+            if isinstance(j, dict) and "output" in j:
+                j["output"] = resolved_out
+
+    path_keys = {
+        "images",
+        "masks",
+        "whole_cell_masks",
+        "whole_cell_masks_directory",
+        "output",
+        "input",
+        "crop_output_path",
+        "dataframe_output_path",
+        "output_path",
+        "sample_sheet",
+    }
+
+    for expr in set_overrides or []:
+        key, val = parse_set_override(expr)
+        if "." not in key:
+            if key in path_keys and isinstance(val, str):
+                val = _resolve_cwd_path(val)
+            defaults[key] = val
+        else:
+            prefix, subkey = key.split(".", 1)
+            prefix_low = prefix.strip().lower()
+            subkey = subkey.strip()
+            if not subkey:
+                raise ValueError(f"Invalid --set override '{expr}': empty key after '.'.")
+            if subkey in path_keys and isinstance(val, str):
+                val = _resolve_cwd_path(val)
+            if prefix_low == "defaults":
+                defaults[subkey] = val
+            else:
+                matched = [
+                    j
+                    for j in jobs
+                    if isinstance(j, dict)
+                    and (
+                        str(j.get("type", "")).strip().lower() == prefix_low
+                        or str(j.get("name", "")).strip().lower() == prefix_low
+                    )
+                ]
+                if not matched:
+                    avail = sorted(
+                        {str(j.get("type", "")).lower() for j in jobs if isinstance(j, dict) and j.get("type")}
+                        | {str(j.get("name", "")).lower() for j in jobs if isinstance(j, dict) and j.get("name")}
+                    )
+                    raise ValueError(
+                        f"--set override '{expr}' targets unknown stage '{prefix}'. "
+                        f"Available stage targets in config: {', '.join(avail) or '(none)'}"
+                    )
+                for j in matched:
+                    j[subkey] = val
+
+    return out
+
+
+def _compute_pipeline_config_hash(
+    defaults: Dict[str, Any],
+    enabled_jobs: List[Dict[str, Any]],
+    eff_output_mode: str,
+) -> str:
+    """Compute a deterministic SHA256 fingerprint of the effective pipeline configuration."""
+    transient_default_keys = {
+        "images",
+        "masks",
+        "whole_cell_masks",
+        "whole_cell_masks_directory",
+        "output",
+        "input",
+        "include_glob",
+        "exclude_glob",
+        "recursive",
+        "merge_tables",
+        "sample_sheet",
+        "split_positions",
+    }
+    transient_job_keys = {"images", "masks", "whole_cell_masks", "whole_cell_masks_directory", "output", "input", "_implicit", "enabled"}
+    norm_defaults = {k: v for k, v in sorted(defaults.items()) if k not in transient_default_keys}
+    norm_jobs = [
+        {k: v for k, v in sorted(j.items()) if k not in transient_job_keys}
+        for j in enabled_jobs
+    ]
+    payload = {
+        "output_mode": eff_output_mode,
+        "defaults": norm_defaults,
+        "jobs": norm_jobs,
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _discover_batch_work_items(
+    images_src: Union[str, Path],
+    masks_src: Optional[Union[str, Path]] = None,
+    wc_masks_src: Optional[Union[str, Path]] = None,
+    *,
+    mask_pattern: Optional[str] = None,
+    include_glob: Optional[str] = None,
+    exclude_glob: Optional[str] = None,
+    recursive: bool = False,
+    split_positions: bool = True,
+    shard: Optional[Tuple[int, int]] = None,
+) -> List[_BatchWorkItem]:
+    """
+    Discover movies, optionally fan out multipoint `.nd2` (`P > 1`) files into per-position
+    virtual work items (`{stem}_pos{p:03d}`), sort deterministically, and apply `--shard`.
+    """
+    from .io import _find_mask_for_stem, discover_image_and_mask_pairs
+    from .metadata import inspect_file_metadata
+    from .stages import _clean_stem
+
+    pairs = discover_image_and_mask_pairs(
+        images_src,
+        masks_directory=masks_src,
+        mask_pattern=mask_pattern,
+        include_glob=include_glob,
+        exclude_glob=exclude_glob,
+        recursive=recursive,
+    )
+    wc_map = (
+        dict(
+            zip(
+                [p[0] for p in pairs],
+                [
+                    p[1]
+                    for p in discover_image_and_mask_pairs(
+                        images_src,
+                        masks_directory=wc_masks_src,
+                        mask_pattern=mask_pattern,
+                        include_glob=include_glob,
+                        exclude_glob=exclude_glob,
+                        recursive=recursive,
+                    )
+                ],
+            )
+        )
+        if wc_masks_src
+        else {}
+    )
+
+    img_root = Path(images_src)
+    mask_root = Path(masks_src) if masks_src else None
+    wc_root = Path(wc_masks_src) if wc_masks_src else None
+
+    # Disambiguate colliding stems when recursive=True discovers identical filenames in subfolders
+    raw_stems = [_clean_stem(fp) for fp, _ in pairs]
+    stem_counts: Dict[str, int] = {}
+    for st in raw_stems:
+        stem_counts[st] = stem_counts.get(st, 0) + 1
+
+    items: List[_BatchWorkItem] = []
+    for img_fp, mask_fp in pairs:
+        base_stem = _clean_stem(img_fp)
+        rel_sub = img_fp.parent.relative_to(img_root) if (img_root.is_dir() and img_fp != img_root) else None
+        if stem_counts.get(base_stem, 0) > 1 and rel_sub is not None and str(rel_sub) not in ("", "."):
+            prefix = "_".join(rel_sub.parts)
+            eff_stem = f"{prefix}_{base_stem}"
+        else:
+            eff_stem = base_stem
+
+        wc_fp = wc_map.get(img_fp)
+
+        if split_positions and img_fp.is_file() and img_fp.suffix.lower() == ".nd2":
+            try:
+                meta = inspect_file_metadata(img_fp)
+                n_pos = int(meta.sizes.get("P", 1))
+            except Exception:
+                n_pos = 1
+            if n_pos > 1:
+                for p_idx in range(n_pos):
+                    pos_stem = f"{eff_stem}_pos{p_idx:03d}"
+                    pos_mask = mask_fp
+                    if mask_root is not None and mask_root.is_dir():
+                        specific = _find_mask_for_stem(
+                            mask_root,
+                            pos_stem,
+                            pos_stem,
+                            mask_pattern=mask_pattern,
+                            rel_subdir=rel_sub,
+                        )
+                        if specific is not None:
+                            pos_mask = specific
+                    pos_wc = wc_fp
+                    if wc_root is not None and wc_root.is_dir():
+                        specific_wc = _find_mask_for_stem(
+                            wc_root,
+                            pos_stem,
+                            pos_stem,
+                            mask_pattern=mask_pattern,
+                            rel_subdir=rel_sub,
+                        )
+                        if specific_wc is not None:
+                            pos_wc = specific_wc
+                    items.append(
+                        _BatchWorkItem(
+                            image_path=img_fp,
+                            mask_path=pos_mask,
+                            wc_mask_path=pos_wc,
+                            stem=pos_stem,
+                            position=p_idx,
+                        )
+                    )
+                continue
+
+        items.append(
+            _BatchWorkItem(
+                image_path=img_fp,
+                mask_path=mask_fp,
+                wc_mask_path=wc_fp,
+                stem=eff_stem,
+                position=None,
+            )
+        )
+
+    items.sort(key=lambda it: (it.stem, str(it.image_path), -1 if it.position is None else it.position))
+    if shard is not None:
+        shard_idx, shard_total = shard
+        items = [it for i, it in enumerate(items) if i % shard_total == shard_idx]
+    return items
+
+
+def _find_primary_cell_table(out_dir: Path, stem: str) -> Optional[Path]:
+    """Locate the primary single-cell table written for `stem` inside `out_dir`."""
+    candidates = [
+        f"{stem}_fft_cells.parquet",
+        f"{stem}_fft_cells.csv",
+        f"{stem}_cwt_cells.parquet",
+        f"{stem}_cwt_cells.csv",
+        f"{stem}_stft_cells.parquet",
+        f"{stem}_stft_cells.csv",
+        f"{stem}_cells.parquet",
+        f"{stem}_cells.csv",
+    ]
+    for cname in candidates:
+        p = out_dir / cname
+        if p.exists() and p.is_file():
+            return p
+    return None
+
+
+def _collect_item_artifacts(out_dir: Path, stem: str, eff_output_mode: str) -> List[str]:
+    """Collect expected primary output artifact paths produced for `stem` in `out_dir`."""
+    arts: List[str] = []
+    if eff_output_mode in ("compact", "full"):
+        zp = out_dir / f"{stem}.zarr"
+        if zp.exists():
+            arts.append(str(zp.resolve()))
+    for p in sorted(out_dir.glob(f"{stem}_*")):
+        if p.is_file() and p.suffix.lower() in (".parquet", ".csv", ".tsv", ".tif", ".tiff"):
+            arts.append(str(p.resolve()))
+    return arts
+
+
+def _count_cells_for_stem(out_dir: Path, stem: str) -> int:
+    """Count unique cells (preferring `cell_id > 0`) from the primary table for `stem`."""
+    tbl_p = _find_primary_cell_table(out_dir, stem)
+    if tbl_p is None:
+        return 0
+    try:
+        from .io import load_dataframe_safely
+
+        df = load_dataframe_safely(tbl_p)
+        if df is None or len(df) == 0:
+            return 0
+        if "cell_id" in df.columns:
+            cids = df["cell_id"].dropna()
+            fg = cids[cids > 0]
+            return int(fg.nunique()) if len(fg) > 0 else int(cids.nunique())
+        return int(len(df))
+    except Exception:
+        return 0
+
+
+def _check_done_state(state_path: Path, config_sha256: str) -> Optional[Dict[str, Any]]:
+    """
+    Return parsed `.done.json` state dict if valid, config SHA256 matches, AND every
+    recorded primary output artifact still exists on disk; otherwise return `None`.
+    """
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("config_sha256") != config_sha256:
+        return None
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, list) or len(artifacts) == 0:
+        return None
+    for art in artifacts:
+        if not art or not Path(str(art)).exists():
+            return None
+    return data
+
+
+def _write_done_state(
+    state_path: Path,
+    *,
+    config_sha256: str,
+    item: _BatchWorkItem,
+    n_cells: int,
+    artifacts: List[str],
+) -> None:
+    """Atomically persist `<output>/.cellstream_state/<stem>.done.json`."""
+    from . import __version__
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "config_sha256": config_sha256,
+        "cellstream_version": str(__version__),
+        "movie_stem": item.stem,
+        "source_file": item.image_path.name,
+        "position": item.position,
+        "n_cells": int(n_cells),
+        "artifacts": list(artifacts),
+    }
+    tmp_p = state_path.with_suffix(".done.json.tmp")
+    tmp_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_p.replace(state_path)
+
+
+def _write_batch_summary(out_dir: Path, rows: List[Dict[str, Any]]) -> Path:
+    """Write `batch_summary.csv` and print a concise Rich batch summary table."""
+    import pandas as pd
+
+    cols = [
+        "movie_stem",
+        "source_file",
+        "position",
+        "mask_file",
+        "status",
+        "n_cells",
+        "elapsed_s",
+        "peak_ram_mb",
+        "error",
+    ]
+    df = pd.DataFrame(rows, columns=cols)
+    out_csv = out_dir / "batch_summary.csv"
+    df.to_csv(out_csv, index=False)
+
+    tbl = Table(title="Batch Execution Summary", show_header=True, header_style="bold cyan")
+    tbl.add_column("Movie Stem")
+    tbl.add_column("Pos")
+    tbl.add_column("Status")
+    tbl.add_column("Cells", justify="right")
+    tbl.add_column("Elapsed", justify="right")
+    tbl.add_column("Peak RAM", justify="right")
+    tbl.add_column("Error")
+    for r in rows:
+        st = str(r.get("status", ""))
+        st_fmt = (
+            f"[bold green]{st}[/]"
+            if st == "ok"
+            else (f"[yellow]{st}[/]" if st == "skipped" else f"[bold red]{st}[/]")
+        )
+        pos_val = "" if r.get("position") is None or r.get("position") == "" else str(r.get("position"))
+        err_s = str(r.get("error") or "")
+        tbl.add_row(
+            str(r.get("movie_stem", "")),
+            pos_val,
+            st_fmt,
+            str(r.get("n_cells", 0)),
+            f"{float(r.get('elapsed_s', 0.0)):.2f}s",
+            f"{float(r.get('peak_ram_mb', 0.0)):.0f} MB",
+            err_s[:80] + ("..." if len(err_s) > 80 else ""),
+        )
+    console.print(tbl)
+    console.print(f"[dim]Batch summary written to {out_csv}[/]")
+    return out_csv
+
+
+def _merge_cohort_tables(
+    out_dir: Path,
+    items: List[_BatchWorkItem],
+    summary_rows: List[Dict[str, Any]],
+    sample_sheet: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """
+    Merge per-movie single-cell tables into `cohort_cells.parquet` with `movie_stem`,
+    `source_file`, and `position` columns, optionally left-joining `sample_sheet` metadata.
+    """
+    import pandas as pd
+    from .io import load_dataframe_safely, save_dataframe_safely
+
+    status_by_stem = {str(r["movie_stem"]): str(r["status"]) for r in summary_rows}
+    frames: List[pd.DataFrame] = []
+    for item in items:
+        if status_by_stem.get(item.stem) not in ("ok", "skipped"):
+            continue
+        tbl_p = _find_primary_cell_table(out_dir, item.stem)
+        if tbl_p is None:
+            continue
+        df = load_dataframe_safely(tbl_p)
+        if df is None or len(df) == 0:
+            continue
+        df = df.copy()
+        for col_name, col_val in (
+            ("position", item.position),
+            ("source_file", item.image_path.name),
+            ("movie_stem", item.stem),
+        ):
+            if col_name in df.columns:
+                df[col_name] = col_val
+            else:
+                df.insert(0, col_name, col_val)
+        frames.append(df)
+
+    if not frames:
+        console.print("[yellow]Warning: merge_tables=true requested, but no single-cell tables were found to merge.[/]")
+        return None
+
+    cohort = pd.concat(frames, ignore_index=True)
+
+    if sample_sheet is not None:
+        sheet_p = Path(sample_sheet)
+        if not sheet_p.exists():
+            raise FileNotFoundError(f"sample_sheet file not found: {sheet_p}")
+        sheet = load_dataframe_safely(sheet_p)
+        if sheet is not None and len(sheet) > 0:
+            sheet = sheet.copy()
+            # Choose join key cleanly: prefer `movie_stem`, then `source_file`, then `filename`
+            if "movie_stem" in sheet.columns:
+                sheet["_join_key"] = sheet["movie_stem"].astype(str).str.strip()
+                cohort["_join_key"] = cohort["movie_stem"].astype(str).str.strip()
+                drop_cols = ["movie_stem"]
+            elif "source_file" in sheet.columns:
+                sheet["_join_key"] = sheet["source_file"].astype(str).str.strip()
+                cohort["_join_key"] = cohort["source_file"].astype(str).str.strip()
+                drop_cols = ["source_file"]
+            elif "filename" in sheet.columns:
+                raw_fn = sheet["filename"].astype(str).str.strip()
+                # Support matching exact filename OR stem against movie_stem/source_file
+                source_set = set(cohort["source_file"].astype(str))
+                stem_set = set(cohort["movie_stem"].astype(str))
+                if any(v in source_set for v in raw_fn):
+                    sheet["_join_key"] = raw_fn
+                    cohort["_join_key"] = cohort["source_file"].astype(str).str.strip()
+                elif any(v in stem_set for v in raw_fn):
+                    sheet["_join_key"] = raw_fn
+                    cohort["_join_key"] = cohort["movie_stem"].astype(str).str.strip()
+                else:
+                    sheet["_join_key"] = raw_fn.map(lambda s: Path(s).stem)
+                    cohort["_join_key"] = cohort["movie_stem"].astype(str).str.strip()
+                drop_cols = ["filename"]
+            else:
+                raise ValueError(
+                    f"sample_sheet '{sheet_p.name}' must contain a 'movie_stem', 'source_file', or 'filename' column "
+                    f"(found columns: {list(sheet.columns)})."
+                )
+
+            meta_cols = [c for c in sheet.columns if c not in drop_cols and c != "_join_key" and c not in cohort.columns]
+            sheet_dedup = sheet[["_join_key"] + meta_cols].drop_duplicates(subset=["_join_key"], keep="first")
+            cohort = cohort.merge(sheet_dedup, on="_join_key", how="left").drop(columns=["_join_key"])
+
+    saved = save_dataframe_safely(cohort, out_dir / "cohort_cells.parquet")
+    console.print(f"[bold green][OK] Merged {len(frames)} table(s) ({len(cohort)} rows) -> {saved}[/]")
+    return saved
+
+
 def _run_dry_run_preflight(
     jobs: List[Dict[str, Any]],
     defaults: Dict[str, Any],
     eff_output_mode: str,
     check_inputs: bool = True,
+    shard: Optional[Tuple[int, int]] = None,
 ) -> None:
     """
     Validate resolved job chaining and perform real input preflight checks during ``--dry-run``:
-    path existence, `(image, mask)` pair discovery (flagging unmatched movies), header metadata
-    inspection (`axes`, `shape`, `dt_s`, `channels`, `P`), and per-file `MemoryPlan` budgets.
+    path existence, `(image, mask)` pair discovery (including multipoint fan-out & sharding,
+    flagging unmatched movies), header metadata inspection (`axes`, `shape`, `dt_s`, `channels`, `P`),
+    and per-file `MemoryPlan` budgets.
     """
-    from .io import discover_image_and_mask_pairs, plan_memory_strategy
-    from .metadata import inspect_file_metadata
+    from .io import plan_memory_strategy
+    from .metadata import apply_metadata_overrides, inspect_file_metadata
 
     resolved_plan: List[Tuple[int, Dict[str, Any], str, str, Dict[str, Any]]] = []
     previous_output: Optional[str] = None
-    seen_image_inputs: List[Tuple[str, Optional[str], str, Optional[float]]] = []
+    seen_image_inputs: List[Tuple[str, Optional[str], str, Optional[float], Dict[str, Any]]] = []
     seen_image_keys: Set[Tuple[str, Optional[str]]] = set()
 
     for idx, job_entry in enumerate(jobs, start=1):
@@ -1617,7 +2204,7 @@ def _run_dry_run_preflight(
                         seen_image_keys.add(key)
                         z_pol = str(resolved_params.get("z_policy", defaults.get("z_policy", "max")))
                         ds_by = resolved_params.get("downsample_by", defaults.get("downsample_by"))
-                        seen_image_inputs.append((key[0], key[1], z_pol, ds_by))
+                        seen_image_inputs.append((key[0], key[1], z_pol, ds_by, resolved_params))
             elif mode == "zarr":
                 input_zarr = resolved_params.get("input")
                 is_chained = previous_output is not None and str(input_zarr) == str(previous_output)
@@ -1640,19 +2227,29 @@ def _run_dry_run_preflight(
                 previous_output = str(base_p / "ingest_zarr") if job_type == "ingest" else str(img_p.parent)
 
     if check_inputs and seen_image_inputs:
-        for images_src, masks_src, z_pol, ds_by in seen_image_inputs:
+        for images_src, masks_src, z_pol, ds_by, rparams in seen_image_inputs:
             try:
-                pairs = discover_image_and_mask_pairs(images_src, masks_directory=masks_src)
+                work_items = _discover_batch_work_items(
+                    images_src,
+                    masks_src=masks_src,
+                    mask_pattern=rparams.get("mask_pattern", defaults.get("mask_pattern")),
+                    include_glob=rparams.get("include_glob", defaults.get("include_glob")),
+                    exclude_glob=rparams.get("exclude_glob", defaults.get("exclude_glob")),
+                    recursive=bool(rparams.get("recursive", defaults.get("recursive", False))),
+                    split_positions=bool(defaults.get("split_positions", True)),
+                    shard=shard,
+                )
             except FileNotFoundError:
-                pairs = []
+                work_items = []
 
-            if not pairs:
+            if not work_items:
                 console.print(f"[yellow]Preflight warning: no microscopy files discovered in {images_src}[/]")
                 continue
 
-            unmatched = [img_p.name for img_p, msk_p in pairs if masks_src and msk_p is None]
+            unmatched = [it.stem for it in work_items if masks_src and it.mask_path is None]
+            shard_note = f", shard {shard[0]}/{shard[1]}" if shard is not None else ""
             preflight_tbl = Table(
-                title=f"Preflight Input Inspection ({len(pairs)} movie(s))",
+                title=f"Preflight Input Inspection ({len(work_items)} item(s){shard_note})",
                 show_header=True,
                 header_style="bold cyan",
             )
@@ -1664,17 +2261,41 @@ def _run_dry_run_preflight(
             preflight_tbl.add_column("P")
             preflight_tbl.add_column("MemoryPlan")
 
+            dt_ov = defaults.get("dt_s")
+            vx_ov = defaults.get("voxel_um")
+            ch_ov = defaults.get("channel_names")
+
             max_show = 50
-            for img_p, msk_p in pairs[:max_show]:
-                mask_label = msk_p.name if msk_p is not None else ("[yellow]UNMATCHED[/]" if masks_src else "—")
+            for it in work_items[:max_show]:
+                label_name = (
+                    f"{it.image_path.name} [pos {it.position}]"
+                    if it.position is not None
+                    else it.image_path.name
+                )
+                mask_label = (
+                    it.mask_path.name
+                    if it.mask_path is not None
+                    else ("[yellow]UNMATCHED[/]" if masks_src else "—")
+                )
                 try:
-                    meta = inspect_file_metadata(img_p)
+                    meta = inspect_file_metadata(it.image_path)
+                    if dt_ov is not None or vx_ov is not None or ch_ov is not None:
+                        meta = apply_metadata_overrides(
+                            meta,
+                            dt_s=dt_ov,
+                            voxel_um=vx_ov,
+                            channel_names=ch_ov,
+                        )
                     plan = plan_memory_strategy(meta, downsample_by=ds_by, z_policy=z_pol)
                     axes_shape = f"{meta.raw_axes} {meta.raw_shape}"
                     dt_str = f"{meta.dt_s:.4g}s" if meta.dt_s is not None else "?"
                     ch_str = ", ".join(meta.channel_names) if meta.channel_names else str(meta.sizes.get("C", "?"))
                     p_cnt = int(meta.sizes.get("P", 1))
-                    p_str = f"[bold yellow]{p_cnt}[/]" if p_cnt > 1 else "1"
+                    p_str = (
+                        f"[bold yellow]{it.position}/{p_cnt}[/]"
+                        if it.position is not None
+                        else (f"[bold yellow]{p_cnt}[/]" if p_cnt > 1 else "1")
+                    )
                     mem_str = f"{plan.output_float32_bytes / (1024**2):.1f} MB ({plan.recommended_mode})"
                 except Exception as exc:
                     axes_shape = f"[red]inspect error: {exc}[/]"
@@ -1682,14 +2303,14 @@ def _run_dry_run_preflight(
                     ch_str = "?"
                     p_str = "?"
                     mem_str = "—"
-                preflight_tbl.add_row(img_p.name, mask_label, axes_shape, dt_str, ch_str, p_str, mem_str)
+                preflight_tbl.add_row(label_name, mask_label, axes_shape, dt_str, ch_str, p_str, mem_str)
 
             console.print(preflight_tbl)
-            if len(pairs) > max_show:
-                console.print(f"[dim]... and {len(pairs) - max_show} more movie(s) omitted from preflight table.[/]")
+            if len(work_items) > max_show:
+                console.print(f"[dim]... and {len(work_items) - max_show} more item(s) omitted from preflight table.[/]")
             if unmatched:
                 console.print(
-                    f"[bold yellow]Warning: {len(unmatched)} movie(s) have no matching mask in {masks_src}: "
+                    f"[bold yellow]Warning: {len(unmatched)} item(s) have no matching mask in {masks_src}: "
                     f"{', '.join(unmatched[:10])}{'...' if len(unmatched) > 10 else ''}[/]"
                 )
 
@@ -1714,6 +2335,13 @@ def run_pipeline(
     output_mode: Optional[str] = None,
     allow_unknown_keys: bool = False,
     check_inputs: bool = True,
+    images: Optional[str | Path] = None,
+    masks: Optional[str | Path] = None,
+    output: Optional[str | Path] = None,
+    set_overrides: Optional[Sequence[str]] = None,
+    shard: Optional[str] = None,
+    skip_existing: bool = False,
+    continue_on_error: bool = False,
 ) -> None:
     """
     Parse and execute a multi-step job pipeline from a TOML configuration file.
@@ -1736,14 +2364,43 @@ def run_pipeline(
         During `dry_run=True`, check input path existence, pair discovery, metadata headers,
         and memory budgets. Set `False` only when validating schema/chaining of configs
         referencing external archives not present on disk.
+    images, masks, output : str or Path, optional
+        CLI path overrides allowing one shared `.toml` protocol to run across folders.
+    set_overrides : sequence of str, optional
+        Repeatable `KEY=VALUE` or `stage.KEY=VALUE` overrides parsed with TOML value typing.
+    shard : str, optional
+        Deterministic job-array sharding spec `INDEX/TOTAL` (`0 <= INDEX < TOTAL`).
+    skip_existing : bool, default False
+        Skip work items whose `.cellstream_state/<stem>.done.json` matches the effective
+        config SHA256 AND whose recorded primary output artifacts still exist on disk.
+    continue_on_error : bool, default False
+        Isolate per-movie exceptions, record failures in `batch_summary.csv`, process remaining
+        movies, and raise `BatchPipelineError` (non-zero CLI exit) at the end if any failed.
     """
     import gc
+    import psutil
 
-    config = load_job_config(config_path, validate=True, allow_unknown_keys=allow_unknown_keys)
+    shard_tuple = parse_shard_spec(shard)
+
+    # Load raw config, apply CLI overrides BEFORE validation so override typos are caught too
+    config = load_job_config(config_path, validate=False)
+    if images is not None or masks is not None or output is not None or set_overrides:
+        config = apply_cli_overrides(
+            config,
+            images=images,
+            masks=masks,
+            output=output,
+            set_overrides=set_overrides,
+        )
+    validate_pipeline_config(config, allow_unknown_keys=allow_unknown_keys)
+
     defaults = dict(config.get("defaults", {}))
     eff_output_mode = resolve_output_mode(defaults, cli_override=output_mode)
     defaults.pop("keep_raw_timeseries", None)
     defaults.pop("output_mode", None)
+    merge_tables_flag = bool(defaults.get("merge_tables", False))
+    sample_sheet_path = defaults.get("sample_sheet")
+    split_positions_flag = bool(defaults.get("split_positions", True))
     raw_jobs = config.get("jobs", [])
 
     # Filter disabled jobs (`enabled = false`), logging each skipped entry clearly
@@ -1782,7 +2439,7 @@ def run_pipeline(
     jobs = _maybe_prepend_implicit_ingest(enabled_raw_jobs, defaults, eff_output_mode)
 
     if dry_run:
-        _run_dry_run_preflight(jobs, defaults, eff_output_mode, check_inputs=check_inputs)
+        _run_dry_run_preflight(jobs, defaults, eff_output_mode, check_inputs=check_inputs, shard=shard_tuple)
         console.print(f"[bold green][OK] Dry-run preflight finished ({len(jobs)} enabled job(s)).[/]")
         return
 
@@ -1796,24 +2453,24 @@ def run_pipeline(
         for je in jobs
     ]
 
-    # Fast zero-disk-thrashing path: stream 1 movie at a time in RAM when `output_mode` is 'compact' or 'tables'.
-    # When `output_mode == 'tables'` has trailing dataset-level stages (e.g. `manifold` or `custom`),
-    # transient Zarr stores are staged in a TemporaryDirectory and automatically deleted once final tables export.
+    # Per-movie batch orchestrator: handles `compact`, `tables`, and `full` modes uniformly
+    # whenever the pipeline begins with `ingest` (explicit or implicit), providing:
+    #   - multipoint `.nd2` fan-out (`split_positions`)
+    #   - deterministic `--shard INDEX/TOTAL`
+    #   - config-hashed + artifact-verified `--skip-existing`
+    #   - per-movie fault isolation (`--continue-on-error`)
+    #   - `batch_summary.csv` + optional `merge_tables` & `sample_sheet` cohort merging
     per_movie_jobs, trailing_jobs = _split_streamable_ingest_prefix(jobs)
-    can_stream_in_memory = (
-        eff_output_mode in ("compact", "tables")
-        and len(jobs) >= 1
-        and str(jobs[0].get("type", "")).lower() == "ingest"
-    )
+    use_per_movie_batch = len(jobs) >= 1 and str(jobs[0].get("type", "")).lower() == "ingest"
 
-    if can_stream_in_memory:
+    if use_per_movie_batch:
         from .io import (
             _sanitize_metadata,
             flush_memory_zarr_to_disk,
             register_memory_zarr,
             unregister_memory_zarr,
         )
-        from .stages import _clean_stem, discover_image_and_mask_pairs
+        from .stages import _open_group_rw
 
         ingest_entry = {k: v for k, v in jobs[0].items() if k != "_implicit"}
         _, _, ingest_resolved = resolve_job_params(ingest_entry, defaults, None)
@@ -1823,21 +2480,25 @@ def run_pipeline(
         if not images_src or not Path(images_src).exists():
             raise FileNotFoundError(f"Images path not found: {images_src}")
 
-        pairs = discover_image_and_mask_pairs(images_src, masks_directory=masks_src)
-        wc_map = (
-            dict(
-                zip(
-                    [p[0] for p in pairs],
-                    [p[1] for p in discover_image_and_mask_pairs(images_src, masks_directory=wc_masks_src)],
-                )
-            )
-            if wc_masks_src
-            else {}
+        work_items = _discover_batch_work_items(
+            images_src,
+            masks_src=masks_src,
+            wc_masks_src=wc_masks_src,
+            mask_pattern=ingest_resolved.get("mask_pattern", defaults.get("mask_pattern")),
+            include_glob=ingest_resolved.get("include_glob", defaults.get("include_glob")),
+            exclude_glob=ingest_resolved.get("exclude_glob", defaults.get("exclude_glob")),
+            recursive=bool(ingest_resolved.get("recursive", defaults.get("recursive", False))),
+            split_positions=split_positions_flag,
+            shard=shard_tuple,
         )
 
         base_parent = Path(images_src) if Path(images_src).is_dir() else Path(images_src).parent
         out_dir = Path(ingest_resolved.get("output") or (base_parent / "ingest_zarr"))
         out_dir.mkdir(parents=True, exist_ok=True)
+        state_dir = out_dir / ".cellstream_state"
+        config_sha256 = _compute_pipeline_config_hash(defaults, jobs, eff_output_mode)
+
+        use_mem_stream = eff_output_mode in ("compact", "tables")
         need_raw_after_processed = any(str(je.get("type", "")).lower() == "crop_cells" for je in per_movie_jobs)
         need_temp_zarr_for_tables = eff_output_mode == "tables" and len(trailing_jobs) > 0
         temp_zarr_ctx = (
@@ -1846,42 +2507,80 @@ def run_pipeline(
             else None
         )
 
+        shard_msg = f" [shard {shard_tuple[0]}/{shard_tuple[1]}]" if shard_tuple is not None else ""
+        exec_kind = "in-memory" if use_mem_stream else "disk-backed"
         console.print(
-            f"[bold cyan]Streaming {len(pairs)} movie(s) in-memory ({1 + len(per_movie_jobs)} stage(s)/movie, output_mode='{eff_output_mode}')...[/]"
+            f"[bold cyan]Processing {len(work_items)} item(s) ({exec_kind}, {1 + len(per_movie_jobs)} stage(s)/item, output_mode='{eff_output_mode}'{shard_msg})...[/]"
         )
+
+        summary_rows: List[Dict[str, Any]] = []
+        failed_items: List[Tuple[str, str]] = []
+        proc = psutil.Process(os.getpid())
 
         try:
             zarr_stage_dir = Path(temp_zarr_ctx.name) if temp_zarr_ctx is not None else out_dir
 
-            for mov_i, (img_fp, mask_fp) in enumerate(pairs, start=1):
-                stem = _clean_stem(img_fp)
-                virtual_store = zarr_stage_dir / f"{stem}.zarr"
-                console.print(f"\n[bold magenta]━━ Movie [{mov_i}/{len(pairs)}]: {img_fp.name} ━━[/]")
-                mem_root = register_memory_zarr(virtual_store)
+            for mov_i, item in enumerate(work_items, start=1):
+                state_path = state_dir / f"{item.stem}.done.json"
+                pos_lbl = f" [pos {item.position}]" if item.position is not None else ""
+                console.print(f"\n[bold magenta]━━ Item [{mov_i}/{len(work_items)}]: {item.image_path.name}{pos_lbl} ({item.stem}) ━━[/]")
+
+                if skip_existing:
+                    prev_state = _check_done_state(state_path, config_sha256)
+                    if prev_state is not None:
+                        n_cells_prev = int(prev_state.get("n_cells", 0))
+                        console.print(
+                            f"[yellow][SKIP][/] {item.stem} already completed (config hash & outputs verified)."
+                        )
+                        summary_rows.append(
+                            {
+                                "movie_stem": item.stem,
+                                "source_file": item.image_path.name,
+                                "position": "" if item.position is None else item.position,
+                                "mask_file": item.mask_path.name if item.mask_path is not None else "",
+                                "status": "skipped",
+                                "n_cells": n_cells_prev,
+                                "elapsed_s": 0.0,
+                                "peak_ram_mb": round(proc.memory_info().rss / (1024**2), 1),
+                                "error": "",
+                            }
+                        )
+                        continue
+
+                t0_item = time.perf_counter()
+                ram_peak = proc.memory_info().rss / (1024**2)
+                virtual_store = zarr_stage_dir / f"{item.stem}.zarr"
+                mem_root = register_memory_zarr(virtual_store) if use_mem_stream else None
+
                 try:
-                    # Step 1: Ingest this single movie straight into RAM (`mem_root`)
+                    # Step 1: Ingest single item
                     single_ingest = dict(ingest_entry)
-                    single_ingest["images"] = str(img_fp)
+                    single_ingest["images"] = str(item.image_path)
                     single_ingest["output"] = str(zarr_stage_dir)
-                    if mask_fp is not None:
-                        single_ingest["masks"] = str(mask_fp)
+                    single_ingest["output_stem"] = item.stem
+                    if item.position is not None:
+                        single_ingest["position"] = item.position
+                    else:
+                        single_ingest.pop("position", None)
+                    if item.mask_path is not None:
+                        single_ingest["masks"] = str(item.mask_path)
                     else:
                         single_ingest.pop("masks", None)
-                    wc_fp = wc_map.get(img_fp)
-                    if wc_fp is not None:
-                        single_ingest["whole_cell_masks"] = str(wc_fp)
+                    if item.wc_mask_path is not None:
+                        single_ingest["whole_cell_masks"] = str(item.wc_mask_path)
                     else:
                         single_ingest.pop("whole_cell_masks", None)
                         single_ingest.pop("whole_cell_masks_directory", None)
 
                     console.print(
-                        f"[bold blue]Step [1/{total_jobs}]:[/] Processing job type='[yellow]ingest[/]' (in-memory)..."
+                        f"[bold blue]Step [1/{total_jobs}]:[/] Processing job type='[yellow]ingest[/]' ({exec_kind})..."
                     )
                     jtype0, mode0, params0 = resolve_job_params(single_ingest, defaults, None)
                     run_job(jtype0, mode0, params0, dry_run=False)
-                    console.print(f"[bold green][OK] Step [1/{total_jobs}] completed in RAM.[/]")
+                    ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
+                    console.print(f"[bold green][OK] Step [1/{total_jobs}] completed.[/]")
 
-                    # Steps 2..K: Run all per-movie chained stages zero-copy against `mem_root`
+                    # Steps 2..K: Run all per-movie chained stages against `virtual_store`
                     prev_out = str(virtual_store)
                     for s_off, job_entry in enumerate(per_movie_jobs, start=2):
                         j_lbl = job_entry.get("type")
@@ -1893,43 +2592,118 @@ def run_pipeline(
                             j_step["output"] = str(out_dir)
                         jtype, mode, resolved_params = resolve_job_params(j_step, defaults, prev_out)
                         run_job(jtype, mode, resolved_params, dry_run=False)
+                        ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
                         # Free raw_timeseries immediately once `processed` replaces it to cut peak RAM in half
-                        if (not need_raw_after_processed) and ("processed" in mem_root) and ("raw_timeseries" in mem_root):
+                        if (
+                            mem_root is not None
+                            and (not need_raw_after_processed)
+                            and ("processed" in mem_root)
+                            and ("raw_timeseries" in mem_root)
+                        ):
                             del mem_root["raw_timeseries"]
                         console.print(f"[bold green][OK] Step [{s_off}/{total_jobs}] completed.[/]")
 
-                    mem_root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
-                    mem_root.attrs["output_mode"] = eff_output_mode
-                    mem_root.attrs["raw_timeseries_pruned"] = True
+                    if mem_root is not None:
+                        mem_root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
+                        mem_root.attrs["output_mode"] = eff_output_mode
+                        mem_root.attrs["raw_timeseries_pruned"] = True
 
-                    if eff_output_mode == "compact":
-                        flush_memory_zarr_to_disk(
-                            mem_root,
-                            virtual_store,
-                            exclude_keys=("raw_timeseries", "processed"),
-                        )
-                        mb = _dir_size_mb(virtual_store)
-                        console.print(
-                            f"[bold green][OK] Saved compact Zarr:[/] {virtual_store.name} ({mb:.1f} MB, timeseries omitted)"
-                        )
-                    elif need_temp_zarr_for_tables:
-                        flush_memory_zarr_to_disk(
-                            mem_root,
-                            virtual_store,
-                            exclude_keys=("raw_timeseries", "processed"),
-                        )
+                        if eff_output_mode == "compact":
+                            flush_memory_zarr_to_disk(
+                                mem_root,
+                                virtual_store,
+                                exclude_keys=("raw_timeseries", "processed"),
+                            )
+                            mb = _dir_size_mb(virtual_store)
+                            console.print(
+                                f"[bold green][OK] Saved compact Zarr:[/] {virtual_store.name} ({mb:.1f} MB, timeseries omitted)"
+                            )
+                        elif need_temp_zarr_for_tables:
+                            flush_memory_zarr_to_disk(
+                                mem_root,
+                                virtual_store,
+                                exclude_keys=("raw_timeseries", "processed"),
+                            )
+                        else:
+                            console.print(
+                                f"[bold green][OK] output_mode='tables':[/] flat tables/masks saved to {out_dir} (no .zarr written)"
+                            )
                     else:
-                        console.print(
-                            f"[bold green][OK] output_mode='tables':[/] flat tables/masks saved to {out_dir} (no .zarr written)"
+                        # Disk-backed `output_mode='full'`: stamp pipeline metadata onto the written Zarr
+                        if virtual_store.exists():
+                            try:
+                                disk_root = _open_group_rw(virtual_store)
+                                disk_root.attrs["cellstream_pipeline_log"] = _sanitize_metadata(executed_log)
+                                disk_root.attrs["output_mode"] = eff_output_mode
+                            except Exception:
+                                pass
+
+                    # Rescue any per-item sidecar files written to temp staging dir so artifact check sees them
+                    if need_temp_zarr_for_tables and temp_zarr_ctx is not None:
+                        for f_item in Path(temp_zarr_ctx.name).glob(f"{item.stem}_*"):
+                            if f_item.is_file() and not f_item.name.endswith(".zarr"):
+                                dest = out_dir / f_item.name
+                                if not dest.exists():
+                                    shutil.copy2(str(f_item), str(dest))
+
+                    elapsed = time.perf_counter() - t0_item
+                    ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
+                    n_cells = _count_cells_for_stem(out_dir, item.stem)
+                    artifacts = _collect_item_artifacts(out_dir, item.stem, eff_output_mode)
+                    if artifacts:
+                        _write_done_state(
+                            state_path,
+                            config_sha256=config_sha256,
+                            item=item,
+                            n_cells=n_cells,
+                            artifacts=artifacts,
                         )
+                    summary_rows.append(
+                        {
+                            "movie_stem": item.stem,
+                            "source_file": item.image_path.name,
+                            "position": "" if item.position is None else item.position,
+                            "mask_file": item.mask_path.name if item.mask_path is not None else "",
+                            "status": "ok",
+                            "n_cells": n_cells,
+                            "elapsed_s": round(elapsed, 3),
+                            "peak_ram_mb": round(ram_peak, 1),
+                            "error": "",
+                        }
+                    )
+                except Exception as exc:
+                    elapsed = time.perf_counter() - t0_item
+                    ram_peak = max(ram_peak, proc.memory_info().rss / (1024**2))
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    summary_rows.append(
+                        {
+                            "movie_stem": item.stem,
+                            "source_file": item.image_path.name,
+                            "position": "" if item.position is None else item.position,
+                            "mask_file": item.mask_path.name if item.mask_path is not None else "",
+                            "status": "failed",
+                            "n_cells": 0,
+                            "elapsed_s": round(elapsed, 3),
+                            "peak_ram_mb": round(ram_peak, 1),
+                            "error": err_str,
+                        }
+                    )
+                    failed_items.append((item.stem, err_str))
+                    if continue_on_error:
+                        console.print(f"[bold red][ERROR] Item '{item.stem}' failed: {err_str}[/]")
+                        traceback.print_exc()
+                    else:
+                        _write_batch_summary(out_dir, summary_rows)
+                        raise
                 finally:
-                    unregister_memory_zarr(virtual_store)
-                    mem_root.clear()
-                    del mem_root
+                    if mem_root is not None:
+                        unregister_memory_zarr(virtual_store)
+                        mem_root.clear()
+                        del mem_root
                     gc.collect()
 
             # Run any trailing dataset-level stages (e.g., `manifold`, `custom`) over the flushed stores
-            if trailing_jobs:
+            if trailing_jobs and any(r["status"] in ("ok", "skipped") for r in summary_rows):
                 prev_out = str(zarr_stage_dir)
                 base_idx = 1 + len(per_movie_jobs)
                 for t_off, job_entry in enumerate(trailing_jobs, start=1):
@@ -1948,20 +2722,32 @@ def run_pipeline(
         finally:
             if temp_zarr_ctx is not None:
                 # Rescue any flat sidecar tables/masks written next to staged Zarrs before cleanup
-                for item in Path(temp_zarr_ctx.name).iterdir():
-                    if item.is_file() and not item.name.endswith(".zarr"):
-                        dest = out_dir / item.name
+                for f_item in Path(temp_zarr_ctx.name).iterdir():
+                    if f_item.is_file() and not f_item.name.endswith(".zarr"):
+                        dest = out_dir / f_item.name
                         if not dest.exists():
-                            shutil.move(str(item), str(dest))
+                            shutil.move(str(f_item), str(dest))
                 temp_zarr_ctx.cleanup()
                 console.print(
                     f"[dim]Cleaned up transient Zarr staging directory (output_mode='tables'; flat tables remain in {out_dir}).[/]"
                 )
 
+        summary_csv = _write_batch_summary(out_dir, summary_rows)
+
+        if merge_tables_flag or sample_sheet_path:
+            _merge_cohort_tables(out_dir, work_items, summary_rows, sample_sheet=sample_sheet_path)
+
+        if failed_items:
+            raise BatchPipelineError(
+                f"Batch finished with {len(failed_items)}/{len(work_items)} failed item(s): "
+                + ", ".join(f"{st} ({err})" for st, err in failed_items[:5])
+                + f". See {summary_csv}."
+            )
+
         console.print(f"\n[bold green][OK] All {total_jobs} job(s) finished (output_mode='{eff_output_mode}').[/]")
         return
 
-    # Standard stage-by-stage path (used for `output_mode='full'`, or pipelines starting from an existing disk Zarr / non-ingest job)
+    # Standard stage-by-stage path (pipelines starting from an existing disk Zarr or non-ingest macro job)
     previous_output: Optional[str] = None
     touched_zarr_roots: List[str] = []
     preexisting_zarr_stores: Set[str] = set()
