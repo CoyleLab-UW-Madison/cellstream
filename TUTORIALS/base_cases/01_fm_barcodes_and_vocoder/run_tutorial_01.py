@@ -260,8 +260,8 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
     )
 
     # Step 4: Aggregate single-cell Phase Vocoder and Spatial Lock-In measurements inside
-    # every auto-segmented domain, reusing Step 2 `vocoder_maps` directly.
-    raw_df = cs.fft.process_image_cellstreams(
+    # every auto-segmented domain, reusing Step 2 `vocoder_maps` directly (foreground cells only).
+    cell_df = cs.fft.process_image_cellstreams(
         image,
         masks=fm_masks_np,
         carrier_index=CARRIER_CHANNEL,
@@ -273,8 +273,7 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
         image_filename=movie_path.name,
         masks_filename=masks_out_path.name,
         metadata=meta,
-    )
-    cell_df = raw_df[raw_df["cell_id"] > 0].copy().reset_index(drop=True)
+    ).reset_index(drop=True)
     cell_df = cs.compute_mask_geometry(cell_df, fm_masks_np)
 
     table_saved = cs.save_dataframe_safely(cell_df, output_dir / "tutorial_01_fm_cells.parquet")

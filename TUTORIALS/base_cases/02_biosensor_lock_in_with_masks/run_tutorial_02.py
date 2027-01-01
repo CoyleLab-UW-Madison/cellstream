@@ -150,10 +150,10 @@ def save_diagnostic_figure(
 
     # Panel B: Spatial Lock-In coupling amplitude vs raw mean expression.
     ax_b = fig.add_subplot(gs[0, 1])
-    lvl_col = f"channel_{BIOSENSOR_CHANNEL}_levels_mean"
-    li_col = f"channel_{BIOSENSOR_CHANNEL}_lock_in_mean"
-    liz_col = f"channel_{BIOSENSOR_CHANNEL}_lock_in_z_mean"
-    phase_col = f"channel_{BIOSENSOR_CHANNEL}_lock_in_phase_mean"
+    lvl_col = cs.resolve_column_alias(cell_df, "mean_adu", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    li_col = cs.resolve_column_alias(cell_df, "lock_in", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    liz_col = cs.resolve_column_alias(cell_df, "lock_in_z", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    phase_col = cs.resolve_column_alias(cell_df, "lock_in_phase_rad", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
 
     raw_levels = cell_df[lvl_col].to_numpy(dtype=np.float64)
     lock_in_amp = cell_df[li_col].to_numpy(dtype=np.float64)
@@ -309,12 +309,14 @@ def run_tutorial(
         output_path=output_dir / "tutorial_02_lock_in_diagnostic.png",
     )
 
-    freq_med = float(cell_df[f"channel_{CARRIER_CHANNEL}_frequencies_mhz_mean"].median())
-    li_med = float(cell_df[f"channel_{BIOSENSOR_CHANNEL}_lock_in_mean"].median())
-    ph_med_deg = float(
-        np.rad2deg(cell_df[f"channel_{BIOSENSOR_CHANNEL}_lock_in_phase_mean"].median())
-    )
-    n_coupled = int((cell_df[f"channel_{BIOSENSOR_CHANNEL}_lock_in_z_mean"] >= 5.0).sum())
+    freq_col = cs.resolve_column_alias(cell_df, "carrier_freq_mhz", raise_on_missing=True)
+    li_col = cs.resolve_column_alias(cell_df, "lock_in", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    ph_col = cs.resolve_column_alias(cell_df, "lock_in_phase_rad", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    liz_col = cs.resolve_column_alias(cell_df, "lock_in_z", channel=BIOSENSOR_CHANNEL, raise_on_missing=True)
+    freq_med = float(cell_df[freq_col].median())
+    li_med = float(cell_df[li_col].median())
+    ph_med_deg = float(np.rad2deg(cell_df[ph_col].median()))
+    n_coupled = int((cell_df[liz_col] >= 5.0).sum())
     print(
         f"[Step 4] Saved diagnostic plot -> {fig_path.name}\n"
         f"         Summary: n={len(cell_df)} active cells ({n_coupled} with Lock-In Z >= 5), "

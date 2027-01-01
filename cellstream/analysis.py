@@ -260,11 +260,20 @@ def create_dataframe(
     channel_names: Sequence[str] | None = None,
     image_filename: str | None = None,
     masks_filename: str | None = None,
+    *,
+    include_background: bool = False,
 ) -> pd.DataFrame:
     """
     Convert per-cell tensor summaries from `extract_single_cell_data` into a wide-form
-    `pandas.DataFrame` with one row per segmented label (`cell_id`, where `0` is background)
-    and columns `<channel>_<feature>_{mean,sd}` (plus `___<mask_name>` for non-default masks).
+    `pandas.DataFrame` with one row per segmented label (`cell_id`) and columns
+    `<channel>_<feature>_{mean,sd}` (plus `___<mask_name>` for non-default masks).
+
+    Parameters
+    ----------
+    include_background : bool, default False
+        If `False` (default), excludes background label `cell_id == 0` so single-cell
+        tables contain foreground cells (`cell_id >= 1`) only. Set `True` to include
+        row `0` for background diagnostics.
     """
     first_mask_key = next(iter(results))
     first_stat_key = next(iter(results[first_mask_key]))
@@ -274,8 +283,9 @@ def create_dataframe(
         num_channels = results[first_mask_key][first_stat_key].shape[0]
         channel_names = [f"Channel {i}" for i in range(num_channels)]
 
+    row_slice = slice(0, num_cells) if include_background else slice(1, num_cells)
     df_data: dict[str, Any] = {
-        "cell_id": torch.arange(num_cells).detach().cpu().numpy(),
+        "cell_id": torch.arange(num_cells)[row_slice].detach().cpu().numpy(),
         "image_filename": image_filename,
         "mask_filename": masks_filename,
     }
@@ -289,28 +299,73 @@ def create_dataframe(
             stat_suffix = "_sd" if is_sd else "_mean"
             for ch_idx, ch_name in enumerate(channel_names):
                 colname = f"{ch_name}_{base}{stat_suffix}{suffix}"
-                df_data[colname] = tensor[ch_idx].detach().cpu().numpy()
+                df_data[colname] = tensor[ch_idx, row_slice].detach().cpu().numpy()
 
     return pd.DataFrame(df_data)
 
 
 def reshape_to_longform(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Melt a wide-form single-cell `pandas.DataFrame` from `create_dataframe` into tidy
-    long-form with explicit `channel`, `feature`, `stat` (`mean` or `sd`), `mask_type`,
-    and `value` columns.
+    Melt a wide-form single-cell `pandas.DataFrame` from `create_dataframe` or
+    `process_image_cellstreams` into tidy long-form with explicit `channel`,
+    `feature`, `stat` (`mean` or `sd`), `mask_type`, and `value` columns.
     """
-    id_vars = ["cell_id", "image_filename", "mask_filename"]
+    from .io.schema import _parse_channel_metric_col
+
+    candidate_id_vars = [
+        "epoch",
+        "movie_stem",
+        "source_file",
+        "position",
+        "cell_id",
+        "area_px",
+        "n_voxels",
+        "centroid_z",
+        "centroid_y",
+        "centroid_x",
+        "carrier_channel",
+        "carrier_freq_mhz",
+        "carrier_z_score",
+        "carrier_amp",
+        "image_filename",
+        "mask_filename",
+    ]
+    id_vars = [c for c in candidate_id_vars if c in df.columns]
     value_vars = [col for col in df.columns if col not in id_vars]
 
     long_df = df.melt(id_vars=id_vars, value_vars=value_vars, var_name="measurement", value_name="value")
 
-    # Parse `<channel>_<feature>_<mean|sd>[___<mask_type>]` column headers into separate tidy columns
-    pattern = re.compile(r"(?P<channel>.+?)_(?P<feature>.+?)_(?P<stat>mean|sd)(?:___(?P<mask_type>.*))?")
-    extracted = long_df["measurement"].str.extract(pattern)
-    long_df = pd.concat([long_df, extracted], axis=1).drop(columns="measurement")
-    long_df["mask_type"] = long_df["mask_type"].fillna("all")
+    legacy_pat = re.compile(r"^(?P<channel>.+?)_(?P<feature>.+?)_(?P<stat>mean|sd)(?:___(?P<mask_type>.*))?$")
+    channels: list[Any] = []
+    features: list[Any] = []
+    stats_out: list[Any] = []
+    mask_types: list[str] = []
+    for m_str in long_df["measurement"].astype(str).tolist():
+        parsed = _parse_channel_metric_col(m_str)
+        if parsed is not None:
+            ch_p, fam, is_sd, m_sfx = parsed
+            channels.append(ch_p)
+            features.append(fam)
+            stats_out.append("sd" if is_sd else "mean")
+            mask_types.append(m_sfx[3:] if m_sfx.startswith("___") and len(m_sfx) > 3 else "all")
+            continue
+        m_leg = legacy_pat.match(m_str)
+        if m_leg is not None:
+            channels.append(m_leg.group("channel"))
+            features.append(m_leg.group("feature"))
+            stats_out.append(m_leg.group("stat"))
+            mask_types.append(m_leg.group("mask_type") or "all")
+        else:
+            channels.append(np.nan)
+            features.append(m_str)
+            stats_out.append("mean")
+            mask_types.append("all")
 
+    long_df = long_df.drop(columns="measurement")
+    long_df["channel"] = channels
+    long_df["feature"] = features
+    long_df["stat"] = stats_out
+    long_df["mask_type"] = mask_types
     return long_df
 
 

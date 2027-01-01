@@ -143,29 +143,47 @@ def map_data_onto_mask(
     mask: torch.Tensor | Any,
     df: pd.DataFrame,
     column: str,
+    *,
+    background: float = float("nan"),
 ) -> torch.Tensor:
     """
     Paint per-cell scalar measurements from `df[column]` back onto a 2D `(Y, X)` or
-    3D `(T, Y, X)` / `(Z, Y, X)` integer segmentation `mask` via a direct lookup table
-    so single-cell phenotypes can be inspected in situ.
+    3D `(T, Y, X)` / `(Z, Y, X)` integer segmentation `mask` via the shared vectorized
+    LUT implementation (`cellstream.spatial.paint_masks_with_property`).
+
+    Parameters
+    ----------
+    mask : torch.Tensor or array-like
+        Integer segmentation label mask (`0` = background, `>= 1` = cell IDs).
+    df : pandas.DataFrame
+        Single-cell table indexed by `cell_id` (or containing a `'cell_id'` column).
+    column : str
+        Column name to paint (resolves canonical/legacy aliases automatically).
+    background : float, default `np.nan`
+        Fill value for non-cell background pixels and unmapped labels (`np.nan`
+        renders transparent in napari and matplotlib; pass `0.0` for zero fill).
 
     Returns
     -------
     torch.Tensor
         Spatial tensor matching `mask.shape` filled with each cell's `df[column]` value.
     """
-    if "cell_id" in df.columns:
-        df = df.set_index("cell_id")
+    import numpy as np
 
-    mask_cpu = torch.as_tensor(mask).long().cpu()
-    cell_ids = torch.as_tensor(df.index.to_numpy(), dtype=torch.long)
-    values = torch.as_tensor(df[column].to_numpy())
+    from .io import resolve_column_alias
+    from .spatial.overlay import paint_masks_with_property
 
-    # Index a 1D lookup table `lut[label_id] = value` directly with the integer label mask
-    max_id = max(int(mask_cpu.max().item()), int(cell_ids.max().item()) if cell_ids.numel() > 0 else 0)
-    lut = torch.zeros(max_id + 1, dtype=values.dtype)
-    lut[cell_ids] = values
-    return lut[mask_cpu]
+    col_eff = resolve_column_alias(df, column, raise_on_missing=True)
+    assert col_eff is not None
+
+    work = df.set_index("cell_id") if "cell_id" in df.columns else df
+    vals_ser = work[col_eff]
+    raw_dtype = np.asarray(vals_ser.to_numpy()).dtype
+    out_dtype = raw_dtype if (np.issubdtype(raw_dtype, np.floating) or not np.isnan(background)) else np.float32
+    prop_map = dict(zip(work.index.to_numpy(), vals_ser.to_numpy()))
+
+    painted = paint_masks_with_property(mask, prop_map, background=background, dtype=out_dtype)
+    return torch.from_numpy(np.ascontiguousarray(painted))
 
 
 def plot_fm_barcode(

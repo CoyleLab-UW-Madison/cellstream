@@ -105,6 +105,7 @@ def process_image_cellstreams(
     dataframe_output_path: str | None = None,
     min_area: int | float | None = None,
     vocoder: bool = False,
+    include_background: bool = False,
     **kwargs: Any,
 ) -> pd.DataFrame | tuple[Any, ...]:
     """
@@ -166,6 +167,7 @@ def process_image_cellstreams(
                 dataframe_output_path=None,
                 min_area=min_area,
                 vocoder=vocoder,
+                include_background=include_background,
                 **ep_kw,
             )
             if isinstance(res, tuple):
@@ -441,7 +443,13 @@ def process_image_cellstreams(
     )
 
     logger.info("making dataframe...")
-    df_raw = create_dataframe(results, channel_names, image_filename, masks_filename)
+    df_raw = create_dataframe(
+        results,
+        channel_names,
+        image_filename,
+        masks_filename,
+        include_background=include_background,
+    )
     df = canonicalize_cell_table(
         df_raw,
         channel_names=channel_names,
@@ -1060,8 +1068,14 @@ def extract_fft_cell_table_from_store(
     n_ch_eff = int(n_ch) if n_ch is not None else (len(ch_names_cfg) if ch_names_cfg else 0)
     san_ch_names = sanitize_channel_names(ch_names_cfg, n_ch_eff) if n_ch_eff > 0 else None
 
-    df_cells_raw = create_dataframe(sc_res, san_ch_names, image_filename=stem_z, masks_filename="masks")
-    df_cells_raw = df_cells_raw[df_cells_raw["cell_id"] > 0].reset_index(drop=True)
+    df_cells_raw = create_dataframe(
+        sc_res,
+        san_ch_names,
+        image_filename=stem_z,
+        masks_filename="masks",
+        include_background=False,
+    )
+    df_cells_raw = df_cells_raw.reset_index(drop=True)
     # Vectorized O(H*W) cell geometry (`area_px`, `centroid_y`, `centroid_x`)
     m_np = masks_2d.detach().cpu().numpy().astype(np.int64, copy=False)
     max_cid = max(int(m_np.max()), int(df_cells_raw["cell_id"].max()) if len(df_cells_raw) else 0)

@@ -309,3 +309,71 @@ min_voxels = 10
     df3d = read_dataframe_from_zarr_group(root["tables"]["cells"])
     assert df3d is not None and len(df3d) >= 1
     assert {"n_voxels", "centroid_z", "carrier_freq_mhz", "carrier_z_score"} <= set(df3d.columns)
+
+
+def test_include_background_default_false_and_true_at_dataframe_boundary():
+    """`extract_single_cell_data` preserves 0..max_label tensors while `create_dataframe` and `process_image_cellstreams` default to foreground-only (`include_background=False`)."""
+    mov, masks, meta = _make_2ch_osc_movie(T=48, H=24, W=24, dt_s=2.0)
+    img_t = cs.CellStreamTensor(mov, metadata=meta)
+
+    # 1. `extract_single_cell_data` still returns 0..max_label (3 slots: 0, 1, 2)
+    dummy_feats = {"queried_amplitude": torch.ones(2, 24, 24), "queried_z_score": torch.ones(2, 24, 24) * 5.0}
+    sc = cs.extract_single_cell_data({"all": torch.from_numpy(masks)}, dummy_feats)
+    assert sc["all"]["queried_amplitude"].shape == (2, 3)
+
+    # 2. `create_dataframe` defaults to include_background=False -> [1, 2]
+    df_fg = cs.create_dataframe(sc, channel_names=["MinD", "MinE"])
+    assert list(df_fg["cell_id"]) == [1, 2]
+    df_bg = cs.create_dataframe(sc, channel_names=["MinD", "MinE"], include_background=True)
+    assert list(df_bg["cell_id"]) == [0, 1, 2]
+
+    # 3. `process_image_cellstreams` defaults to include_background=False -> [1, 2], opt-in True -> [0, 1, 2]
+    df_proc_fg = cs.fft.process_image_cellstreams(
+        img_t, masks=masks, carrier_index=0, vocoder=True, min_freq_mhz=12.0, max_freq_mhz=90.0
+    )
+    assert list(df_proc_fg["cell_id"]) == [1, 2]
+    df_proc_bg = cs.fft.process_image_cellstreams(
+        img_t, masks=masks, carrier_index=0, vocoder=True, min_freq_mhz=12.0, max_freq_mhz=90.0, include_background=True
+    )
+    assert list(df_proc_bg["cell_id"]) == [0, 1, 2]
+
+    # 4. `reshape_to_longform` parses canonical v0.3 columns cleanly
+    long_df = cs.reshape_to_longform(df_proc_fg)
+    assert {"channel", "feature", "stat", "mask_type", "value"} <= set(long_df.columns)
+    assert "MinD" in set(long_df["channel"].dropna())
+    assert "freq_mhz" in set(long_df["feature"].dropna())
+
+
+def test_unified_vectorized_paint_masks_and_map_data_onto_mask():
+    """`paint_masks_with_property` and `map_data_onto_mask` share one vectorized LUT core with `background=np.nan`."""
+    mask = np.zeros((10, 10), dtype=np.int32)
+    mask[1:4, 1:4] = 1
+    mask[5:9, 5:9] = 4  # intentionally non-contiguous ID!
+    mask[0, 9] = 7      # unmapped label -> should receive background fill
+
+    prop_dict = {"cell_1": 25.5, 4: 42.25}
+    painted_np = cs.paint_masks_with_property(mask, prop_dict)
+    assert isinstance(painted_np, np.ndarray)
+    assert painted_np.dtype == np.float32
+    assert np.isnan(painted_np[0, 0])
+    assert np.isnan(painted_np[0, 9])
+    assert np.allclose(painted_np[1:4, 1:4], 25.5)
+    assert np.allclose(painted_np[5:9, 5:9], 42.25)
+
+    # `map_data_onto_mask` delegates to the same LUT, resolves aliases, returns torch.Tensor with NaN background by default
+    df = pd.DataFrame({"cell_id": [1, 4], "carrier_freq_mhz": [25.5, 42.25], "area_px": [9, 16]})
+    mapped_t = cs.map_data_onto_mask(torch.from_numpy(mask), df, "freq_mhz_mean")
+    assert isinstance(mapped_t, torch.Tensor)
+    assert torch.isnan(mapped_t[0, 0])
+    assert torch.isnan(mapped_t[0, 9])
+    assert np.allclose(mapped_t.numpy()[1:4, 1:4], painted_np[1:4, 1:4])
+    assert np.allclose(mapped_t.numpy()[5:9, 5:9], painted_np[5:9, 5:9])
+
+    # Integer column automatically promotes to float32 when background=np.nan, and respects background=0.0
+    mapped_int_nan = cs.map_data_onto_mask(mask, df, "area_px")
+    assert torch.isnan(mapped_int_nan[0, 0])
+    assert float(mapped_int_nan[2, 2]) == 9.0
+    mapped_zero = cs.map_data_onto_mask(mask, df, "carrier_freq_mhz", background=0.0)
+    assert float(mapped_zero[0, 0]) == 0.0
+    assert float(mapped_zero[6, 6]) == pytest.approx(42.25)
+

@@ -171,10 +171,12 @@ def process_single_dataset(
     cell_df = cs.compute_mask_geometry(cell_df, masks_np)
 
     # Step D: Closed-form 2x2 oblique phase-division unmixing (theta_1 = 0 deg, theta_2 = -34 deg).
-    readout_name = ch_names[READOUT_CHANNEL] if READOUT_CHANNEL < len(ch_names) else f"channel_{READOUT_CHANNEL}"
-    lx = cell_df[f"{readout_name}_lock_in_x_mean"].to_numpy(dtype=np.float32)
-    ly = cell_df[f"{readout_name}_lock_in_y_mean"].to_numpy(dtype=np.float32)
-    lvl = np.maximum(np.abs(cell_df[f"{readout_name}_levels_mean"].to_numpy(dtype=np.float32)), 1e-6)
+    lx_col = cs.resolve_column_alias(cell_df, "lock_in_x", channel=READOUT_CHANNEL, raise_on_missing=True)
+    ly_col = cs.resolve_column_alias(cell_df, "lock_in_y", channel=READOUT_CHANNEL, raise_on_missing=True)
+    lvl_col = cs.resolve_column_alias(cell_df, "mean_adu", channel=READOUT_CHANNEL, raise_on_missing=True)
+    lx = cell_df[lx_col].to_numpy(dtype=np.float32)
+    ly = cell_df[ly_col].to_numpy(dtype=np.float32)
+    lvl = np.maximum(np.abs(cell_df[lvl_col].to_numpy(dtype=np.float32)), 1e-6)
 
     unmixed = cs.unmix_dual_phase(
         lx,
@@ -191,7 +193,8 @@ def process_single_dataset(
     cell_df["seat_2_amp"] = np.asarray(unmixed["seat_2"], dtype=np.float32)
     cell_df["seat_1_dff_pct"] = (100.0 * cell_df["seat_1_amp"].to_numpy(dtype=np.float32) / lvl).astype(np.float32)
     cell_df["seat_2_dff_pct"] = (100.0 * cell_df["seat_2_amp"].to_numpy(dtype=np.float32) / lvl).astype(np.float32)
-    cell_df["seat_2_theta_deg"] = np.full(len(cell_df), SEAT_2_ANGLE_DEG, dtype=np.float32)
+    cell_df["seat_1_angle_deg"] = np.full(len(cell_df), SEAT_1_ANGLE_DEG, dtype=np.float32)
+    cell_df["seat_2_angle_deg"] = np.full(len(cell_df), SEAT_2_ANGLE_DEG, dtype=np.float32)
     cell_df["vif"] = np.broadcast_to(np.asarray(unmixed["vif"], dtype=np.float32), (len(cell_df),)).astype(np.float32)
     return cell_df
 
@@ -199,10 +202,10 @@ def process_single_dataset(
 def apply_live_3ch_unmixing(back_df: pd.DataFrame) -> pd.DataFrame:
     """Demonstrate live per-cell 2x2 unmixing using Ch2 (MinE_DAPI) as the 2nd carrier basis."""
     out = back_df.copy()
-    lx = out["PKA_GFP_475_lock_in_x_mean"].to_numpy(dtype=np.float32)
-    ly = out["PKA_GFP_475_lock_in_y_mean"].to_numpy(dtype=np.float32)
-    lvl = np.maximum(np.abs(out["PKA_GFP_475_levels_mean"].to_numpy(dtype=np.float32)), 1e-6)
-    live_theta2_deg = np.rad2deg(out["MinE_DAPI_lock_in_phase_mean"].to_numpy(dtype=np.float32))
+    lx = out[cs.resolve_column_alias(out, "PKA_GFP_475_lock_in_x", raise_on_missing=True)].to_numpy(dtype=np.float32)
+    ly = out[cs.resolve_column_alias(out, "PKA_GFP_475_lock_in_y", raise_on_missing=True)].to_numpy(dtype=np.float32)
+    lvl = np.maximum(np.abs(out[cs.resolve_column_alias(out, "PKA_GFP_475_mean_adu", raise_on_missing=True)].to_numpy(dtype=np.float32)), 1e-6)
+    live_theta2_deg = np.rad2deg(out[cs.resolve_column_alias(out, "MinE_DAPI_lock_in_phase_rad", raise_on_missing=True)].to_numpy(dtype=np.float32))
 
     # Default `dual_phase_unmix_live_3ch` preset uses live Ch2 phase directly (`seat_2_offset_deg = 0.0`).
     um_live = cs.unmix_dual_phase(
@@ -231,10 +234,12 @@ def save_diagnostic_figure(
     matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
 
-    f_osc = front_df[front_df["MinD_555_queried_z_score_mean"] >= OSC_Z_THRESH].copy()
-    f_low = front_df[front_df["MinD_555_queried_z_score_mean"] < OSC_Z_THRESH].copy()
-    b_osc = back_live_df[back_live_df["MinD_555_queried_z_score_mean"] >= OSC_Z_THRESH].copy()
-    b_low = back_live_df[back_live_df["MinD_555_queried_z_score_mean"] < OSC_Z_THRESH].copy()
+    z_f = cs.resolve_column_alias(front_df, "carrier_z_score", raise_on_missing=True)
+    z_b = cs.resolve_column_alias(back_live_df, "carrier_z_score", raise_on_missing=True)
+    f_osc = front_df[front_df[z_f] >= OSC_Z_THRESH].copy()
+    f_low = front_df[front_df[z_f] < OSC_Z_THRESH].copy()
+    b_osc = back_live_df[back_live_df[z_b] >= OSC_Z_THRESH].copy()
+    b_low = back_live_df[back_live_df[z_b] < OSC_Z_THRESH].copy()
 
     fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.4), dpi=160)
     fig.patch.set_facecolor("white")
@@ -448,8 +453,10 @@ def run_tutorial(output_dir: Path = OUTPUT_DIR) -> dict[str, Any]:
     print("[Step 2] Running live 3-channel Ch2 (MinE_DAPI) dual-phase unmixing on back_seat_pka_3ch...")
     back_live_df = apply_live_3ch_unmixing(back_df)
     n_live_valid = int(back_live_df["live_valid"].sum())
-    b_osc = back_live_df[back_live_df["MinD_555_queried_z_score_mean"] >= OSC_Z_THRESH]
-    f_osc = front_df[front_df["MinD_555_queried_z_score_mean"] >= OSC_Z_THRESH]
+    z_b = cs.resolve_column_alias(back_live_df, "carrier_z_score", raise_on_missing=True)
+    z_f = cs.resolve_column_alias(front_df, "carrier_z_score", raise_on_missing=True)
+    b_osc = back_live_df[back_live_df[z_b] >= OSC_Z_THRESH]
+    f_osc = front_df[front_df[z_f] >= OSC_Z_THRESH]
     print(
         f"  Live 3ch Ch2 guard (min_sep={MIN_SEP_DEG:.0f} deg): {n_live_valid}/{len(back_live_df)} cells valid "
         f"(all {int(b_osc['live_valid'].sum())}/{len(b_osc)} oscillating cells pass)"
@@ -473,12 +480,14 @@ def run_tutorial(output_dir: Path = OUTPUT_DIR) -> dict[str, Any]:
         back_live_df=back_live_df,
         output_path=output_dir / "tutorial_03_dual_phase_diagnostic.png",
     )
+    ph_f = cs.resolve_column_alias(f_osc, "PKA_GFP_475_lock_in_phase_rad", raise_on_missing=True)
+    ph_b = cs.resolve_column_alias(b_osc, "PKA_GFP_475_lock_in_phase_rad", raise_on_missing=True)
     print(
         f"[Step 4] Saved diagnostic plot -> {fig_path.name}\n"
-        f"         Front Seat (Z >= 10, n={len(f_osc)}): median phase={float(np.rad2deg(f_osc['PKA_GFP_475_lock_in_phase_mean'].median())):.1f} deg, "
+        f"         Front Seat (Z >= 10, n={len(f_osc)}): median phase={float(np.rad2deg(f_osc[ph_f].median())):.1f} deg, "
         f"seat_1={float(f_osc['seat_1_amp'].median()):.1f} ADU ({float(f_osc['seat_1_dff_pct'].median()):.2f}%), "
         f"seat_2={float(f_osc['seat_2_amp'].median()):.1f} ADU ({float(f_osc['seat_2_dff_pct'].median()):.2f}%)\n"
-        f"         Back Seat  (Z >= 10, n={len(b_osc)}): median phase={float(np.rad2deg(b_osc['PKA_GFP_475_lock_in_phase_mean'].median())):.1f} deg, "
+        f"         Back Seat  (Z >= 10, n={len(b_osc)}): median phase={float(np.rad2deg(b_osc[ph_b].median())):.1f} deg, "
         f"seat_1={float(b_osc['seat_1_amp'].median()):.1f} ADU ({float(b_osc['seat_1_dff_pct'].median()):.2f}%), "
         f"seat_2={float(b_osc['seat_2_amp'].median()):.1f} ADU ({float(b_osc['seat_2_dff_pct'].median()):.2f}%)"
     )
