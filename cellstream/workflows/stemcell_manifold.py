@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import math
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Union
 
@@ -111,7 +112,7 @@ def run_stemcell_manifold_workflow(
     images_directory: Union[str, Path],
     masks_directory: Optional[Union[str, Path]] = None,
     output: Optional[Union[str, Path]] = None,
-    d_channel: int = 0,
+    carrier_channel: int = 0,
     e_channel: Optional[int] = 1,
     min_freq_mhz: float = 8.0,
     max_freq_mhz: float = 65.0,
@@ -129,17 +130,25 @@ def run_stemcell_manifold_workflow(
     save_pixel_table: bool = False,
     dataframe_output_path: Optional[str] = None,
     device: Optional[str] = None,
+    d_channel: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Execute the stem-cell `(D, E)` Phase Vocoder, iso-frequency FM-barcode
     segmentation, 2D stoichiometry reference manifold demodulation, and aclonal
     spatial synchronization workflow.
     """
+    if d_channel is not None:
+        warnings.warn(
+            "Parameter 'd_channel' in run_stemcell_manifold_workflow is deprecated; use 'carrier_channel' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        carrier_channel = int(d_channel)
     return run_vocoder_atlas_workflow(
         images_directory=images_directory,
         masks_directory=masks_directory,
         output=output,
-        d_channel=d_channel,
+        carrier_channel=carrier_channel,
         e_channel=e_channel,
         min_freq_mhz=min_freq_mhz,
         max_freq_mhz=max_freq_mhz,

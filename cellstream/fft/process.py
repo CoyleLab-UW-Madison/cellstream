@@ -106,6 +106,10 @@ def process_image_cellstreams(
     min_area: int | float | None = None,
     vocoder: bool = False,
     include_background: bool = False,
+    carrier_channel: int | None = None,
+    lock_in: bool | None = None,
+    config: Any = None,
+    lock_in_config: Any = None,
     **kwargs: Any,
 ) -> pd.DataFrame | tuple[Any, ...]:
     """
@@ -135,6 +139,47 @@ def process_image_cellstreams(
         Single-cell wide-form summary `DataFrame` (or a tuple appending `fft_features`,
         `crop_root`, and/or `masks` when requested via boolean flags).
     """
+    from ..configs import FMSegmentConfig, LockInConfig, VocoderConfig
+
+    # Merge optional typed config dataclasses (flat kwargs take priority when provided)
+    if isinstance(config, VocoderConfig):
+        if carrier_channel is None and carrier_index == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+        kwargs.setdefault("min_freq_mhz", config.min_freq_mhz)
+        kwargs.setdefault("max_freq_mhz", config.max_freq_mhz)
+        kwargs.setdefault("detrend_degree", config.detrend_degree)
+        kwargs.setdefault("main_lobe_exclusion_bins", config.main_lobe_exclusion_bins)
+        kwargs.setdefault("subwindow_frac", config.subwindow_frac)
+        kwargs.setdefault("demodulate_envelope", config.demodulate_envelope)
+        kwargs.setdefault("window_mode", config.window_mode)
+        kwargs.setdefault("z_policy", config.z_policy)
+        kwargs.setdefault("compensate_channel_delays", config.compensate_channel_delays)
+    elif isinstance(config, FMSegmentConfig):
+        if carrier_channel is None and carrier_index == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+        for k_f, v_f in config.to_dict().items():
+            if k_f != "carrier_channel" and v_f is not None:
+                kwargs.setdefault(k_f, v_f)
+
+    li_cfg = lock_in_config if isinstance(lock_in_config, LockInConfig) else (
+        config if isinstance(config, LockInConfig) else None
+    )
+    if li_cfg is not None:
+        if lock_in is None:
+            lock_in = bool(li_cfg.lock_in)
+        kwargs.setdefault("phase_mode", li_cfg.phase_mode)
+        kwargs.setdefault("spatial_weight", li_cfg.spatial_weight)
+        kwargs.setdefault("phase_offset_sec", li_cfg.phase_offset_sec)
+        kwargs.setdefault("phase_offset_rad", li_cfg.phase_offset_rad)
+        kwargs.setdefault("phase_offset_deg", li_cfg.phase_offset_deg)
+        kwargs.setdefault("lock_in_smooth_px", li_cfg.lock_in_smooth_px)
+        kwargs.setdefault("compensate_channel_delays", li_cfg.compensate_channel_delays)
+
+    if carrier_channel is not None:
+        carrier_index = int(carrier_channel)
+    if lock_in is not None:
+        kwargs["lock_in"] = bool(lock_in)
+
     # Multi-epoch dispatch (e.g., pre- vs. post-stimulus intervals) sharing a consistent cell mask
     if isinstance(image, dict):
         if len(image) == 0:
@@ -211,7 +256,6 @@ def process_image_cellstreams(
     return_masks = bool(kwargs.pop("return_masks", False))
     vocoder_features_arg = kwargs.pop("vocoder_features", None)
     kwargs.pop("output", None)
-    kwargs.pop("carrier_channel", None)
     from ..compartments import pop_auto_segment_kwargs, resolve_or_auto_segment_masks
     from ..io import canonicalize_cell_table, sanitize_channel_names
     from ..tensor import extract_metadata, sampling_from_metadata
@@ -316,7 +360,7 @@ def process_image_cellstreams(
             device=kwargs.get("device"),
             metadata=resolved_meta,
             compensate_channel_delays=bool(kwargs.get("compensate_channel_delays", True)),
-            carrier_lock_outputs=True,
+            lock_in=True,
             phase_mode=phase_mode_val,
             phase_offset_sec=phase_offset_sec_val,
             phase_offset_rad=phase_offset_rad_val,

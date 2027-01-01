@@ -282,6 +282,7 @@ def segment_isofreq_objects(
     rag_merge: bool = True,
     merge_harmonics: bool = True,
     return_info: bool = False,
+    config: Optional[Any] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """
     Scale-adaptive 2D FM-barcode segmentation from oscillatory frequency and spectral
@@ -294,8 +295,30 @@ def segment_isofreq_objects(
     healing, and enclosed hollow-nucleus filling.
 
     All four primary thresholds (`z_thresh`, `freq_cliff_mhz`, `node_bridge_px`,
-    `min_area_px`) accept either `"auto"` or explicit numeric values.
+    `min_area_px`) accept either `"auto"` or explicit numeric values (or an optional
+    `config: FMSegmentConfig`).
     """
+    from ..configs import FMSegmentConfig
+
+    if isinstance(config, FMSegmentConfig):
+        if z_thresh == "auto" and config.z_thresh != "auto":
+            z_thresh = config.z_thresh
+        if freq_cliff_mhz == "auto" and config.freq_cliff_mhz != "auto":
+            freq_cliff_mhz = config.freq_cliff_mhz
+        if node_bridge_px == "auto" and config.node_bridge_px != "auto":
+            node_bridge_px = config.node_bridge_px
+        if min_area_px == "auto" and config.min_area_px != "auto":
+            min_area_px = config.min_area_px
+        if max_domain_radius_px is None and config.max_domain_radius_px is not None:
+            max_domain_radius_px = config.max_domain_radius_px
+        if min_object_radius_px == 0.0 and config.min_object_radius_px != 0.0:
+            min_object_radius_px = config.min_object_radius_px
+        if fill_holes is True and config.fill_holes is False:
+            fill_holes = False
+        if rag_merge is True and config.rag_merge is False:
+            rag_merge = False
+        if merge_harmonics is True and config.merge_harmonics is False:
+            merge_harmonics = False
     f_raw = freq_mhz.detach().cpu().numpy() if isinstance(freq_mhz, torch.Tensor) else np.asarray(freq_mhz)
     z_raw = z_score.detach().cpu().numpy() if isinstance(z_score, torch.Tensor) else np.asarray(z_score)
     if f_raw.ndim == 3:
@@ -529,6 +552,7 @@ def segment_isofreq_objects_3d(
     df_step_mhz: Optional[float] = None,
     n_band_bins: int = 80,
     return_info: bool = False,
+    config: Optional[Any] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """
     Anisotropic 3D `(Z, Y, X)` iso-frequency domain segmentation: separates adjacent or
@@ -536,6 +560,21 @@ def segment_isofreq_objects_3d(
     watershed boundary recovery while preserving hollow-nucleus perinuclear rings and
     bridging standing-wave nodes in XY.
     """
+    from ..configs import FMSegmentConfig
+
+    if isinstance(config, FMSegmentConfig):
+        if carrier_channel == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+        if z_thresh == "auto" and config.z_thresh != "auto":
+            z_thresh = config.z_thresh
+        if freq_cliff_mhz == "auto" and config.freq_cliff_mhz != "auto":
+            freq_cliff_mhz = config.freq_cliff_mhz
+        if node_bridge_um == 1.8 and config.node_bridge_um != 1.8:
+            node_bridge_um = config.node_bridge_um
+        if min_voxels == 20 and config.min_voxels != 20:
+            min_voxels = config.min_voxels
+        if max_domain_radius_um == 16.0 and config.max_domain_radius_um != 16.0:
+            max_domain_radius_um = config.max_domain_radius_um
     f_arr = freq_mhz.detach().cpu().numpy() if isinstance(freq_mhz, torch.Tensor) else np.asarray(freq_mhz)
     z_arr = z_score.detach().cpu().numpy() if isinstance(z_score, torch.Tensor) else np.asarray(z_score)
     if f_arr.ndim == 4:
@@ -797,6 +836,7 @@ def segment_fm_barcodes(
     save_masks_path: Optional[Union[str, Any]] = None,
     device: Optional[str] = None,
     return_features: bool = False,
+    config: Optional[Any] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """
     General-purpose, mask-free 2D or 3D FM-barcode auto-segmentation.
@@ -835,9 +875,50 @@ def segment_fm_barcodes(
         If `True`, returns `(masks, features_dict)` containing `freq_mhz`, `z_score`,
         `amp_phys`, `intensity_proj`, and `info`.
     """
+    from ..configs import FMSegmentConfig
     from ..spectral import generate_vocoder_features
     from ..tensor import resolve_image_and_metadata
     from ..utils import _coerce_tensor, get_compute_device, normalize_dims
+
+    if isinstance(config, FMSegmentConfig):
+        if carrier_channel == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+        if min_freq_mhz is None and config.min_freq_mhz is not None:
+            min_freq_mhz = config.min_freq_mhz
+        if max_freq_mhz is None and config.max_freq_mhz is not None:
+            max_freq_mhz = config.max_freq_mhz
+        if z_policy == "max" and config.z_policy != "max":
+            z_policy = config.z_policy
+        if z_thresh == "auto" and config.z_thresh != "auto":
+            z_thresh = config.z_thresh
+        if freq_cliff_mhz == "auto" and config.freq_cliff_mhz != "auto":
+            freq_cliff_mhz = config.freq_cliff_mhz
+        if node_bridge_px == "auto" and config.node_bridge_px != "auto":
+            node_bridge_px = config.node_bridge_px
+        if min_area_px == "auto" and config.min_area_px != "auto":
+            min_area_px = config.min_area_px
+        if max_domain_radius_px is None and config.max_domain_radius_px is not None:
+            max_domain_radius_px = config.max_domain_radius_px
+        if min_object_radius_px == 0.0 and config.min_object_radius_px != 0.0:
+            min_object_radius_px = config.min_object_radius_px
+        if fill_holes is True and config.fill_holes is False:
+            fill_holes = False
+        if rag_merge is True and config.rag_merge is False:
+            rag_merge = False
+        if merge_harmonics is True and config.merge_harmonics is False:
+            merge_harmonics = False
+        if node_bridge_um == 1.8 and config.node_bridge_um != 1.8:
+            node_bridge_um = config.node_bridge_um
+        if min_voxels == 20 and config.min_voxels != 20:
+            min_voxels = config.min_voxels
+        if max_domain_radius_um == 16.0 and config.max_domain_radius_um != 16.0:
+            max_domain_radius_um = config.max_domain_radius_um
+        if detrend_degree == 1 and config.detrend_degree != 1:
+            detrend_degree = config.detrend_degree
+        if window_mode == "hann" and config.window_mode != "hann":
+            window_mode = config.window_mode
+        if register is False and config.register:
+            register = True
 
     raw_img, resolved_meta, _ = resolve_image_and_metadata(
         image,

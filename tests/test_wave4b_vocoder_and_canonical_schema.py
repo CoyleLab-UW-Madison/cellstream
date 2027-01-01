@@ -377,3 +377,54 @@ def test_unified_vectorized_paint_masks_and_map_data_onto_mask():
     assert float(mapped_zero[0, 0]) == 0.0
     assert float(mapped_zero[6, 6]) == pytest.approx(42.25)
 
+
+def test_ergonomic_config_dataclasses_and_standardized_param_names():
+    """`VocoderConfig`, `LockInConfig`, and `FMSegmentConfig` work in Python API and share fields with `@register_stage` TOML schemas."""
+    from cellstream.stages import STAGE_PARAM_SPECS
+
+    voc_cfg = cs.VocoderConfig(carrier_channel=0, min_freq_mhz=12.0, max_freq_mhz=90.0)
+    li_cfg = cs.LockInConfig(lock_in=True, phase_mode="in_phase", spatial_weight="carrier")
+    fm_cfg = cs.FMSegmentConfig(carrier_channel=0, min_freq_mhz=12.0, max_freq_mhz=90.0, z_thresh=3.5)
+
+    # Dataclass fields are registered in `@register_stage` TOML parameter schemas
+    assert cs.VocoderConfig.schema_fields() <= STAGE_PARAM_SPECS["vocoder"]
+    assert cs.LockInConfig.schema_fields() <= STAGE_PARAM_SPECS["vocoder"]
+    assert cs.FMSegmentConfig.schema_fields() <= STAGE_PARAM_SPECS["segment_domains"]
+
+    # `from_mapping` resolves deprecated aliases with DeprecationWarning
+    with pytest.warns(DeprecationWarning, match="d_channel"):
+        parsed_voc = cs.VocoderConfig.from_mapping({"d_channel": 1, "min_freq_mhz": 15.0})
+    assert parsed_voc.carrier_channel == 1 and parsed_voc.min_freq_mhz == 15.0
+    with pytest.warns(DeprecationWarning, match="return_lock_in"):
+        parsed_li = cs.LockInConfig.from_mapping({"return_lock_in": True, "phase_mode": "anti_phase"})
+    assert parsed_li.lock_in is True and parsed_li.phase_mode == "anti_phase"
+
+    mov, masks, meta = _make_2ch_osc_movie(T=48, H=24, W=24, dt_s=2.0)
+    img_t = cs.CellStreamTensor(mov, metadata=meta)
+
+    # 1. `generate_vocoder_features` accepts `config=voc_cfg, lock_in_config=li_cfg`
+    v_out = cs.generate_vocoder_features(img_t, config=voc_cfg, lock_in_config=li_cfg)
+    assert "lock_in" in v_out and v_out["_attrs"]["phase_mode"] == "in_phase"
+
+    # Deprecated `carrier_lock_outputs` still works and emits DeprecationWarning
+    with pytest.warns(DeprecationWarning, match="carrier_lock_outputs"):
+        v_dep = cs.generate_vocoder_features(img_t, min_freq_mhz=12.0, max_freq_mhz=90.0, carrier_lock_outputs=True)
+    assert "lock_in" in v_dep
+
+    # 2. `segment_fm_barcodes` accepts `config=fm_cfg`
+    m_cfg = cs.segment_fm_barcodes(img_t, config=fm_cfg, vocoder_features=v_out)
+    assert int(m_cfg.max()) >= 1
+
+    # 3. `process_image_cellstreams` accepts canonical `carrier_channel`, `lock_in`, and `config`/`lock_in_config`
+    df_cfg = cs.fft.process_image_cellstreams(
+        img_t,
+        masks=masks,
+        vocoder=True,
+        vocoder_features=v_out,
+        config=voc_cfg,
+        lock_in_config=li_cfg,
+    )
+    assert list(df_cfg["cell_id"]) == [1, 2]
+    assert "MinE_lock_in" in df_cfg.columns
+
+

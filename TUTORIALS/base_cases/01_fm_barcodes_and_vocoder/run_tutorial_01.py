@@ -225,7 +225,7 @@ def run_tutorial(movie_path: Path = MOVIE_PATH, output_dir: Path = OUTPUT_DIR) -
         min_freq_mhz=MIN_FREQ_MHZ,
         max_freq_mhz=MAX_FREQ_MHZ,
         carrier_channel=CARRIER_CHANNEL,
-        carrier_lock_outputs=True,
+        lock_in=True,
         metadata=meta,
     )
     freq_mhz_map = vocoder_maps["freq_mhz"][CARRIER_CHANNEL].detach().cpu().numpy()

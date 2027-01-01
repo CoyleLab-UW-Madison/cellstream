@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -45,7 +46,7 @@ def run_vocoder_atlas_workflow(
     images_directory: Union[str, Path],
     masks_directory: Optional[Union[str, Path]] = None,
     output: Optional[Union[str, Path]] = None,
-    d_channel: int = 0,
+    carrier_channel: int = 0,
     e_channel: Optional[int] = 1,
     min_freq_mhz: float = 8.0,
     max_freq_mhz: float = 65.0,
@@ -65,11 +66,19 @@ def run_vocoder_atlas_workflow(
     device: Optional[str] = None,
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
+    d_channel: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Run multi-FOV Phase Vocoder feature extraction, iso-frequency cell segmentation,
     2D stoichiometry-to-frequency manifold calibration, and aclonal spatial coherence.
     """
+    if d_channel is not None:
+        warnings.warn(
+            "Parameter 'd_channel' in run_vocoder_atlas_workflow is deprecated; use 'carrier_channel' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        carrier_channel = int(d_channel)
     pairs = discover_image_and_mask_pairs(images_directory, masks_directory=masks_directory)
     out_dir = Path(output) if output else (Path(images_directory).parent / "vocoder_results")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -97,7 +106,7 @@ def run_vocoder_atlas_workflow(
             T, C, H, W = img_t.shape
             img_for_seg = img_t
 
-        d_ch = min(int(d_channel), C - 1)
+        d_ch = min(int(carrier_channel), C - 1)
         has_e = e_channel is not None and 0 <= int(e_channel) < C and int(e_channel) != d_ch
         e_ch = int(e_channel) if has_e else d_ch
 

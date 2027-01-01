@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -18,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from tqdm.auto import tqdm
 
+from ..configs import LockInConfig, VocoderConfig
 from ..metadata import freq_mhz_to_fft_bins
 from ..utils import get_auto_batch_size, normalize_dims
 from ..zstack import project_spectral_across_z
@@ -55,7 +57,8 @@ def generate_vocoder_features(
     device: Optional[str] = None,
     metadata: Optional[Any] = None,
     compensate_channel_delays: bool = True,
-    carrier_lock_outputs: bool = False,
+    lock_in: Optional[bool] = None,
+    carrier_lock_outputs: Optional[bool] = None,
     phase_mode: str = "dual_phase",
     phase_offset_sec: float = 0.0,
     phase_offset_rad: float = 0.0,
@@ -64,6 +67,8 @@ def generate_vocoder_features(
     compact: bool = False,
     include_diagnostics: Optional[bool] = None,
     rich_progress: Any = None,
+    config: Optional[Union[VocoderConfig, LockInConfig]] = None,
+    lock_in_config: Optional[LockInConfig] = None,
 ) -> Dict[str, Any]:
     """
     Compute main-lobe-excluded spectral SNR, 3-point parabolic + 2-subwindow Hann
@@ -72,9 +77,75 @@ def generate_vocoder_features(
 
     Automatically reads `dt_s` and `channel_delays_s` from `CellStreamTensor`,
     `MovieStream`, `LazyMovieStream`, or explicit `metadata` when omitted.
+    Accepts optional typed `config: VocoderConfig` and `lock_in_config: LockInConfig`
+    alongside flat keyword arguments (`carrier_channel`, `lock_in`, etc.).
     """
     from ..tensor import resolve_image_and_metadata
     from ..utils import _coerce_tensor
+
+    # Merge optional VocoderConfig / LockInConfig defaults (explicit non-default flat args take priority)
+    if isinstance(config, VocoderConfig):
+        if carrier_channel == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+        if min_freq_mhz == 5.0 and config.min_freq_mhz != 5.0:
+            min_freq_mhz = config.min_freq_mhz
+        if max_freq_mhz == 100.0 and config.max_freq_mhz != 100.0:
+            max_freq_mhz = config.max_freq_mhz
+        if detrend_degree == 1 and config.detrend_degree != 1:
+            detrend_degree = config.detrend_degree
+        if main_lobe_exclusion_bins == 2 and config.main_lobe_exclusion_bins != 2:
+            main_lobe_exclusion_bins = config.main_lobe_exclusion_bins
+        if exclude_subband_from_bg is True and config.exclude_subband_from_bg is not True:
+            exclude_subband_from_bg = config.exclude_subband_from_bg
+        if subwindow_frac == 0.75 and config.subwindow_frac != 0.75:
+            subwindow_frac = config.subwindow_frac
+        if demodulate_envelope is False and config.demodulate_envelope:
+            demodulate_envelope = config.demodulate_envelope
+        if window_mode == "hann" and config.window_mode != "hann":
+            window_mode = config.window_mode
+        if harmonic_lock_max_bin_diff == 1 and config.harmonic_lock_max_bin_diff != 1:
+            harmonic_lock_max_bin_diff = config.harmonic_lock_max_bin_diff
+        if z_policy == "max" and config.z_policy != "max":
+            z_policy = config.z_policy
+        if compensate_channel_delays is True and config.compensate_channel_delays is False:
+            compensate_channel_delays = False
+        if compact is False and config.compact:
+            compact = True
+        if include_diagnostics is None and config.include_diagnostics is not None:
+            include_diagnostics = config.include_diagnostics
+
+    li_cfg = lock_in_config if isinstance(lock_in_config, LockInConfig) else (
+        config if isinstance(config, LockInConfig) else None
+    )
+    if li_cfg is not None:
+        if lock_in is None and carrier_lock_outputs is None:
+            lock_in = bool(li_cfg.lock_in)
+        if phase_mode == "dual_phase" and li_cfg.phase_mode != "dual_phase":
+            phase_mode = li_cfg.phase_mode
+        if phase_offset_sec == 0.0 and li_cfg.phase_offset_sec != 0.0:
+            phase_offset_sec = li_cfg.phase_offset_sec
+        if phase_offset_rad == 0.0 and li_cfg.phase_offset_rad != 0.0:
+            phase_offset_rad = li_cfg.phase_offset_rad
+        if phase_offset_deg == 0.0 and li_cfg.phase_offset_deg != 0.0:
+            phase_offset_deg = li_cfg.phase_offset_deg
+        if lock_in_smooth_px == 0.0 and li_cfg.lock_in_smooth_px != 0.0:
+            lock_in_smooth_px = li_cfg.lock_in_smooth_px
+        if compensate_channel_delays is True and li_cfg.compensate_channel_delays is False:
+            compensate_channel_delays = False
+
+    if carrier_lock_outputs is not None:
+        if lock_in is None:
+            warnings.warn(
+                "Parameter 'carrier_lock_outputs' in generate_vocoder_features is deprecated; use 'lock_in' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            eff_lock_in = bool(carrier_lock_outputs)
+        else:
+            eff_lock_in = bool(lock_in)
+    else:
+        eff_lock_in = bool(lock_in) if lock_in is not None else False
+    carrier_lock_outputs = eff_lock_in
 
     pm = str(phase_mode).strip().lower()
     if pm == "seat_angle":
@@ -119,7 +190,7 @@ def generate_vocoder_features(
                 device=device,
                 metadata=resolved_meta,
                 compensate_channel_delays=compensate_channel_delays,
-                carrier_lock_outputs=carrier_lock_outputs,
+                lock_in=eff_lock_in,
                 phase_mode=pm,
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,

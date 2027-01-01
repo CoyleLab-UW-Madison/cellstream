@@ -7,6 +7,7 @@ Multi-compartment segmentation, 2D/3D FM barcode domain segmentation,
 
 from __future__ import annotations
 
+from ..configs import FMSegmentConfig
 from .fm_segment import (
     _FM_AUTO_SEG_KEYS,
     _rag_merge_isofreq_2d,
@@ -47,6 +48,7 @@ from .tracking import (
 )
 
 __all__ = [
+    "FMSegmentConfig",
     "build_boundary_shells",
     "build_erosion_cascade",
     "build_nuclear_compartments",

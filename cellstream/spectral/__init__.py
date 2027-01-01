@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from tqdm.auto import tqdm
 
+from ..configs import LockInConfig, VocoderConfig
 from .lag_and_seams import (
     _smooth_rms_envelope,
     detect_perturbation_gap,
@@ -36,7 +37,9 @@ from .vocoder import (
 )
 
 __all__ = [
+    "LockInConfig",
     "VOCODER_DIAGNOSTIC_KEYS",
+    "VocoderConfig",
     "compute_piecewise_coupled_cwt",
     "compute_wave_enhanced_channels_3d",
     "detect_perturbation_gap",

@@ -24,6 +24,7 @@ from ..compartments import (
     segment_oscillatory_foreground,
     track_isofreq_domains_4d,
 )
+from ..configs import FMSegmentConfig
 from ..hilbert import hilbert_transform
 from ..io import (
     load_dataframe_safely,
@@ -162,6 +163,7 @@ def run_compartments_stage(
     writes=["masks", "masks_3d (for 3D)", "<stem>_cells.parquet"],
     key_params=["segment_method", "z_thresh", "freq_cliff_mhz", "min_area_px", "min_voxels"],
     description="Segment 2D or anisotropic 3D iso-frequency oscillatory domains (or oscillatory foreground fallback).",
+    config_cls=FMSegmentConfig,
 )
 def run_segment_domains_stage(
     zarr_path: Union[str, Path],

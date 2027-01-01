@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from . import (
         analysis,
         compartments,
+        configs,
         cwt,
         experimental,
         fft,
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
         track_fm_barcodes,
         track_isofreq_domains_4d,
     )
+    from .configs import FMSegmentConfig, LockInConfig, VocoderConfig
     from .io import (
         LazyMovieStream,
         MemoryPlan,
@@ -174,6 +176,7 @@ _LAZY_SUBMODULES: set[str] = {
     "registration",
     "spectral",
     "compartments",
+    "configs",
     "manifolds",
     "workflows",
     "stages",
@@ -212,6 +215,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "read_cell_table": (".io", "read_cell_table"),
     "resolve_column_alias": (".io", "resolve_column_alias"),
     "to_legacy_columns": (".io", "to_legacy_columns"),
+    # configs
+    "VocoderConfig": (".configs", "VocoderConfig"),
+    "LockInConfig": (".configs", "LockInConfig"),
+    "FMSegmentConfig": (".configs", "FMSegmentConfig"),
     # metadata
     "AcquisitionMetadata": (".metadata", "AcquisitionMetadata"),
     "inspect_file_metadata": (".metadata", "inspect_file_metadata"),
@@ -349,6 +356,7 @@ __all__ = [
     "registration",
     "spectral",
     "compartments",
+    "configs",
     "manifolds",
     "workflows",
     "stages",
@@ -374,6 +382,9 @@ __all__ = [
     "read_cell_table",
     "resolve_column_alias",
     "to_legacy_columns",
+    "VocoderConfig",
+    "LockInConfig",
+    "FMSegmentConfig",
     "AcquisitionMetadata",
     "inspect_file_metadata",
     "build_folder_manifest",

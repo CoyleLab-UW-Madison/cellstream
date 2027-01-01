@@ -635,6 +635,11 @@ def query_fft_features(
     peak_method: str = "normalized_amplitude",
     fft_features_to_process: Sequence[str] | None = None,
     vocoder: bool = False,
+    *,
+    carrier_channel: int | None = None,
+    lock_in: bool | None = None,
+    config: Any = None,
+    lock_in_config: Any = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """
@@ -663,7 +668,37 @@ def query_fft_features(
     dict[str, Any]
         Dictionary of `(C, Y, X)` spatial feature tensors plus `'_attrs'` metadata.
     """
+    from ..configs import LockInConfig, VocoderConfig
     from ..tensor import extract_metadata, sampling_from_metadata
+
+    if isinstance(config, VocoderConfig):
+        kwargs.setdefault("min_freq_mhz", config.min_freq_mhz)
+        kwargs.setdefault("max_freq_mhz", config.max_freq_mhz)
+        kwargs.setdefault("detrend_degree", config.detrend_degree)
+        kwargs.setdefault("main_lobe_exclusion_bins", config.main_lobe_exclusion_bins)
+        kwargs.setdefault("subwindow_frac", config.subwindow_frac)
+        kwargs.setdefault("demodulate_envelope", config.demodulate_envelope)
+        kwargs.setdefault("window_mode", config.window_mode)
+        kwargs.setdefault("compensate_channel_delays", config.compensate_channel_delays)
+        if carrier_channel is None and carrier_index == 0 and config.carrier_channel != 0:
+            carrier_channel = config.carrier_channel
+
+    li_cfg = lock_in_config if isinstance(lock_in_config, LockInConfig) else (
+        config if isinstance(config, LockInConfig) else None
+    )
+    if li_cfg is not None:
+        if lock_in is None:
+            lock_in = bool(li_cfg.lock_in)
+        kwargs.setdefault("phase_mode", li_cfg.phase_mode)
+        kwargs.setdefault("spatial_weight", li_cfg.spatial_weight)
+        kwargs.setdefault("phase_offset_sec", li_cfg.phase_offset_sec)
+        kwargs.setdefault("phase_offset_rad", li_cfg.phase_offset_rad)
+        kwargs.setdefault("phase_offset_deg", li_cfg.phase_offset_deg)
+        kwargs.setdefault("lock_in_smooth_px", li_cfg.lock_in_smooth_px)
+        kwargs.setdefault("compensate_channel_delays", li_cfg.compensate_channel_delays)
+
+    if carrier_channel is not None:
+        carrier_index = int(carrier_channel)
 
     metadata_arg = kwargs.pop("metadata", None)
     acq_meta_arg = kwargs.pop("acquisition_metadata", None)
@@ -680,9 +715,16 @@ def query_fft_features(
     device_arg = kwargs.pop("device", None)
     batch_size_arg = kwargs.pop("batch_size", "auto")
     rich_progress_arg = kwargs.pop("rich_progress", None)
+    ret_li_deprecated = kwargs.pop("return_lock_in", None)
+    if ret_li_deprecated is not None and lock_in is None:
+        warnings.warn(
+            "Parameter 'return_lock_in' in query_fft_features is deprecated; use 'lock_in' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     lock_in_flag = bool(
-        kwargs.pop("lock_in", False)
-        or kwargs.pop("return_lock_in", False)
+        (lock_in if lock_in is not None else False)
+        or bool(ret_li_deprecated)
         or kwargs.pop("return_lock_in_phase", False)
     )
     phase_mode = str(kwargs.pop("phase_mode", "dual_phase")).strip().lower()

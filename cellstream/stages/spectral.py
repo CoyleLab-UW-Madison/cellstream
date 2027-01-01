@@ -16,6 +16,7 @@ import pandas as pd
 import torch
 
 from ..compartments import segment_isofreq_objects_3d, segment_oscillatory_foreground
+from ..configs import LockInConfig, VocoderConfig
 from ..io import (
     load_dataframe_safely,
     read_dataframe_from_zarr_group,
@@ -76,6 +77,7 @@ logger = logging.getLogger(__name__)
         "manifold_bins", "coherence_radius_um", "downsample_by", "save_pixel_table",
         "dataframe_output_path",
     },
+    config_cls=(VocoderConfig, LockInConfig),
     optional_masks=True,
 )
 def run_vocoder_stage(
@@ -127,7 +129,7 @@ def run_vocoder_stage(
             carrier_channel=car_ch,
             z_policy=eff_z,
             device=device,
-            carrier_lock_outputs=want_lock,
+            lock_in=want_lock,
             phase_mode=phase_mode,
             phase_offset_sec=phase_offset_sec,
             phase_offset_rad=phase_offset_rad,
@@ -686,6 +688,7 @@ def run_manifold_stage(
         "save_full_field", "save_processed_timeseries", "save_raw_timeseries",
         "return_masks", "show_progress", "z_policy",
     } | _AUTO_SEGMENT_KWARGS,
+    config_cls=LockInConfig,
     optional_masks=True,
 )
 def run_stft_stage(

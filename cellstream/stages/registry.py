@@ -184,6 +184,7 @@ def register_stage(
     key_params: Sequence[str] = (),
     description: str = "",
     extra_params: Iterable[str] = (),
+    config_cls: Optional[Union[type, Sequence[type]]] = None,
     optional_masks: bool = False,
     dataset_zarr: bool = False,
     aliases: Sequence[str] = (),
@@ -196,7 +197,13 @@ def register_stage(
         mode_list = [str(m).lower() for m in modes]
         eff_folder = folder_target if folder_target is not None else (target if "folder" in mode_list else None)
         eff_zarr = target if "zarr" in mode_list else None
-        all_params = _harvest_fn_params(fn) | set(extra_params)
+        cfg_params: Set[str] = set()
+        if config_cls is not None:
+            cls_seq = (config_cls,) if isinstance(config_cls, type) else tuple(config_cls)
+            for c_cls in cls_seq:
+                if hasattr(c_cls, "schema_fields"):
+                    cfg_params |= set(c_cls.schema_fields())
+        all_params = _harvest_fn_params(fn) | set(extra_params) | cfg_params
         spec = StageSpec(
             name=name,
             category=category,
