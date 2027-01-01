@@ -840,7 +840,7 @@ def query_fft_features(
                 device=device_arg,
                 metadata=resolved_meta,
                 compensate_channel_delays=compensate_channel_delays,
-                carrier_lock_outputs=True,
+                lock_in=True,
                 phase_mode=phase_mode,
                 phase_offset_sec=phase_offset_sec,
                 phase_offset_rad=phase_offset_rad,
